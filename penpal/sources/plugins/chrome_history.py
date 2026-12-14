@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-import shutil
-import sqlite3
-import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
@@ -10,6 +7,7 @@ from typing import Iterator
 from penpal.foundation.desensitizer import desensitize
 from penpal.sources.availability import FILE_MISSING, Availability, check_sqlite, unavailable
 from penpal.foundation.sqlite_rules import is_blocked_sqlite
+from penpal.sources.sqlite_snapshot import open_sqlite_snapshot
 from penpal.store.locators import browser_locator
 from penpal.sources.types import DataSource, DataSourceInstance, SemanticEvent
 
@@ -80,51 +78,39 @@ class ChromeHistorySource(DataSource):
         db_locator = str(history_path.resolve())
 
         def _iter_events() -> Iterator[SemanticEvent]:
-            with tempfile.NamedTemporaryFile(suffix=".db") as tmp:
-                try:
-                    shutil.copy2(history_path, tmp.name)
-                except Exception:
-                    return
-                conn: sqlite3.Connection | None = None
-                try:
-                    conn = sqlite3.connect(f"file:{tmp.name}?mode=ro", uri=True)
-                    cursor = conn.execute(
-                        """
-                        SELECT visits.id, urls.url, urls.title, visits.visit_time
-                        FROM visits
-                        JOIN urls ON visits.url = urls.id
-                        WHERE visits.visit_time BETWEEN ? AND ?
-                        ORDER BY visits.visit_time ASC
-                        """,
-                        (since_us, until_us),
-                    )
-                    rows = cursor.fetchall()
-                except Exception:
-                    return
-                finally:
-                    if conn is not None:
-                        conn.close()
+            # Copy, open and query errors propagate: the scan round fails and its window is retried (H6).
+            with open_sqlite_snapshot(history_path) as conn:
+                rows = conn.execute(
+                    """
+                    SELECT visits.id, urls.url, urls.title, visits.visit_time
+                    FROM visits
+                    JOIN urls ON visits.url = urls.id
+                    WHERE visits.visit_time BETWEEN ? AND ?
+                    ORDER BY visits.visit_time ASC
+                    """,
+                    (since_us, until_us),
+                ).fetchall()
 
-                for visit_id, url, title, visit_time in rows:
-                    if not isinstance(visit_time, (int, float)):
-                        continue
-                    unix_us = int(visit_time) - _WEBKIT_EPOCH_OFFSET_US
-                    event_time = datetime.fromtimestamp(unix_us / 1_000_000, tz=timezone.utc)
-                    full_url = str(url or "")
-                    clean_url = _normalize_url(full_url)
-                    redacted_url = desensitize(clean_url)
-                    intent = str(title or redacted_url)[:200]
-                    yield SemanticEvent(
-                        time=event_time,
-                        source=self.name,
-                        actor="user",
-                        intent=intent,
-                        artifact=redacted_url,
-                        raw_ref=desensitize(f"chrome:visit:{visit_id}"),
-                        privacy_tier=self.privacy_tier,
-                        metadata={"profile": profile, "full_url": desensitize(full_url)},
-                        evidence_locator=browser_locator(db_locator, visit_id),
-                    )
+            for visit_id, url, title, visit_time in rows:
+                if not isinstance(visit_time, (int, float)):
+                    continue
+                unix_us = int(visit_time) - _WEBKIT_EPOCH_OFFSET_US
+                event_time = datetime.fromtimestamp(unix_us / 1_000_000, tz=timezone.utc)
+                full_url = str(url or "")
+                clean_url = _normalize_url(full_url)
+                redacted_url = desensitize(clean_url)
+                intent = str(title or redacted_url)[:200]
+                yield SemanticEvent(
+                    time=event_time,
+                    source=self.name,
+                    actor="user",
+                    intent=intent,
+                    artifact=redacted_url,
+                    raw_ref=desensitize(f"chrome:visit:{visit_id}"),
+                    privacy_tier=self.privacy_tier,
+                    metadata={"profile": profile, "full_url": desensitize(full_url)},
+                    evidence_locator=browser_locator(db_locator, visit_id),
+                )
 
         return _iter_events()
 

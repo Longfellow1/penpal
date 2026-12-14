@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Iterator
 
 from penpal.foundation.sqlite_rules import is_blocked_sqlite
+from penpal.sources.sqlite_snapshot import open_sqlite_snapshot
 from penpal.store.locators import unresolvable_locator
 from penpal.sources.types import DataSource, DataSourceInstance, SemanticEvent
 
@@ -33,11 +34,15 @@ SELECT
     ZENDDATE,
     ZVALUESTRING
 FROM ZOBJECT
-WHERE ZSTARTDATE BETWEEN ? AND ?
+WHERE ZSTARTDATE <= ?
   AND ZSTREAMNAME IN (?, ?, ?, ?)
-ORDER BY ZSTARTDATE
-LIMIT 5000
+  AND (ZSTARTDATE > ? OR (ZSTARTDATE = ? AND Z_PK > ?))
+ORDER BY ZSTARTDATE, Z_PK
+LIMIT ?
 """
+# Rows are read in pages keyed on (ZSTARTDATE, Z_PK); a long window or a first import used to keep
+# only the earliest 5000 rows (review H6).
+_PAGE_SIZE = 5000
 
 
 class KnowledgeCSource(DataSource):
@@ -94,12 +99,26 @@ class KnowledgeCSource(DataSource):
         until_cf = until.astimezone(timezone.utc).timestamp() - _CF_EPOCH_OFFSET_S
 
         def _iter_events() -> Iterator[SemanticEvent]:
-            try:
-                with self._open_readonly_copy(db_path) as conn:
-                    cursor = conn.execute(_READ_SQL, (since_cf, until_cf, *_ALLOWED_STREAMS))
-                    rows = cursor.fetchall()
-            except (sqlite3.OperationalError, sqlite3.DatabaseError, PermissionError, OSError):
-                return
+            # Copy, open and query errors propagate: the scan round fails and its window is retried (H6).
+            rows: list[tuple] = []
+            with open_sqlite_snapshot(db_path) as conn:
+                last_start, last_pk = since_cf, None
+                while True:
+                    page = conn.execute(
+                        _READ_SQL,
+                        (
+                            until_cf,
+                            *_ALLOWED_STREAMS,
+                            last_start,
+                            last_start,
+                            -1 if last_pk is None else last_pk,  # first page: rows starting exactly at since count
+                            _PAGE_SIZE,
+                        ),
+                    ).fetchall()
+                    rows.extend(page)
+                    if len(page) < _PAGE_SIZE:
+                        break
+                    last_start, last_pk = page[-1][2], page[-1][0]
 
             for row in rows:
                 event = _row_to_event(row, privacy_tier=self.privacy_tier, source=self.name)

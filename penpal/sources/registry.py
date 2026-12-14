@@ -135,7 +135,14 @@ def read_all(
     *,
     source: str | None = None,
     persist_raw_events: bool = True,
+    failures: set[str] | None = None,
 ) -> Iterator[SemanticEvent]:
+    """Read every selected plugin over [since, until] and, by default, store what was read.
+
+    ``failures`` (optional) receives the name of every plugin whose read raised or whose events could
+    not all be stored, e.g. because it was paused mid-scan. The scheduler then keeps that plugin's
+    window where it was, so the same span is read again next round instead of being skipped (H6, M5).
+    """
     since_utc = _as_utc(since)
     until_utc = _as_utc(until)
 
@@ -154,15 +161,17 @@ def read_all(
         for instance in instances:
             try:
                 stream = plugin.read(instance, since_utc, until_utc)
-            except Exception as exc:  # pragma: no cover - defensive
+            except Exception as exc:
                 LOGGER.warning("read setup failed for %s (%s): %s", plugin.name, instance.locator, exc)
+                persist_failed.add(plugin.name)
                 continue
             try:
                 for event in stream:
                     if accept_event(plugin.name, event, cleaning_config, deny_hosts):
                         events.append(event)
-            except Exception as exc:  # pragma: no cover - defensive
+            except Exception as exc:
                 LOGGER.warning("read stream failed for %s (%s): %s", plugin.name, instance.locator, exc)
+                persist_failed.add(plugin.name)
 
     try:
         deduped = dedup_events(events, time_window_minutes=cleaning_config.dedup_time_window_minutes)
@@ -173,11 +182,14 @@ def read_all(
     for event in deduped:
         if persist_raw_events:
             try:
-                persist_semantic_event(event)
-            except Exception as exc:  # pragma: no cover - defensive
+                persist_semantic_event(event, raise_when_blocked=True)
+            except Exception as exc:
                 persist_failed.add(event.source)
                 LOGGER.warning("persist semantic event failed source=%s ref=%s: %s", event.source, event.raw_ref, exc)
         yield event
+
+    if failures is not None:
+        failures.update(persist_failed)
 
     # Incremental plugins advance their resume cursor only after storage.
     if persist_raw_events:

@@ -51,7 +51,47 @@ def _default_event_source() -> WorkspaceEventSource:
     return NSWorkspaceEventSource()
 
 
+class ScanWindowStore(Protocol):
+    def load(self, plugin: str) -> datetime | None:
+        ...
+
+    def save(self, plugin: str, until: datetime) -> None:
+        ...
+
+
+class AppStateScanWindows:
+    """Each plugin's last fully stored scan time, in app_state, so a restart resumes there (review H5).
+
+    Storage errors are logged and ignored: the scheduler then behaves as before (in-memory only)."""
+
+    KEY_PREFIX = "sources.scan_window."
+
+    def load(self, plugin: str) -> datetime | None:
+        from penpal.store.repository import get_state
+
+        try:
+            raw = get_state(self.KEY_PREFIX + plugin)
+            value = datetime.fromisoformat(raw) if raw else None
+        except Exception:
+            LOGGER.warning("scan window read failed plugin=%s", plugin, exc_info=True)
+            return None
+        if value is None or value.tzinfo is None:
+            return None
+        return value.astimezone(timezone.utc)
+
+    def save(self, plugin: str, until: datetime) -> None:
+        from penpal.store.repository import set_state
+
+        try:
+            set_state(self.KEY_PREFIX + plugin, until.astimezone(timezone.utc).isoformat())
+        except Exception:
+            LOGGER.warning("scan window write failed plugin=%s", plugin, exc_info=True)
+
+
 class SourcesScheduler:
+    # A plugin that has been down (or the Mac off) for longer than this resumes from this far back.
+    MAX_CATCH_UP = timedelta(days=14)
+
     def __init__(
         self,
         *,
@@ -66,6 +106,7 @@ class SourcesScheduler:
         now_fn: Callable[[], datetime] | None = None,
         monotonic_fn: Callable[[], float] = time.monotonic,
         progress_callback: Callable[[], None] | None = None,
+        window_store: ScanWindowStore | None = None,
     ) -> None:
         self._enabled = bool(enabled)
         self._poll_interval_sec = max(float(poll_interval_sec), 0.05)
@@ -78,6 +119,7 @@ class SourcesScheduler:
         self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
         self._monotonic_fn = monotonic_fn
         self._progress_callback = progress_callback or (lambda: None)
+        self._window_store: ScanWindowStore = window_store if window_store is not None else AppStateScanWindows()
 
         self._running = threading.Event()
         self._stop_event = threading.Event()
@@ -377,22 +419,32 @@ class SourcesScheduler:
                 LOGGER.debug("sources scheduler skip plugin=%s reason=%s (waiting for onboarding)", plugin_name, reason)
                 return
             now = self._as_utc(self._now_fn())
-            with self._lock:
-                since = self._last_success_utc.get(plugin_name)
-            if since is None:
-                since = now - timedelta(seconds=self._poll_interval_sec)
+            since = self._scan_since(plugin_name, now)
 
             events = 0
+            failures: set[str] = set()
             try:
                 for _ in self._read_all_fn(
                     since,
                     now,
                     source=plugin_name,
                     persist_raw_events=True,
+                    failures=failures,
                 ):
                     events += 1
+                if plugin_name in failures:
+                    # Keep the window where it was: the same span is read again next round (H6, M5).
+                    LOGGER.warning(
+                        "sources scheduler scan incomplete plugin=%s reason=%s events=%s since=%s; window kept",
+                        plugin_name,
+                        reason,
+                        events,
+                        since.isoformat(),
+                    )
+                    return
                 with self._lock:
                     self._last_success_utc[plugin_name] = now
+                self._window_store.save(plugin_name, now)
                 LOGGER.info(
                     "sources scheduler scan done plugin=%s reason=%s events=%s since=%s until=%s",
                     plugin_name,
@@ -407,6 +459,16 @@ class SourcesScheduler:
             with self._lock:
                 self._in_flight.discard(plugin_name)
 
+    def _scan_since(self, plugin_name: str, now: datetime) -> datetime:
+        """Resume from the last fully stored scan, also across restarts (H5); first run: one poll interval."""
+        with self._lock:
+            since = self._last_success_utc.get(plugin_name)
+        if since is None:
+            since = self._window_store.load(plugin_name)
+        if since is None:
+            return now - timedelta(seconds=self._poll_interval_sec)
+        return max(since, now - self.MAX_CATCH_UP)
+
     @staticmethod
     def _as_utc(value: datetime) -> datetime:
         if value.tzinfo is None or value.utcoffset() is None:
@@ -414,4 +476,4 @@ class SourcesScheduler:
         return value.astimezone(timezone.utc)
 
 
-__all__ = ["SourcesScheduler", "WorkspaceEventSource"]
+__all__ = ["AppStateScanWindows", "ScanWindowStore", "SourcesScheduler", "WorkspaceEventSource"]

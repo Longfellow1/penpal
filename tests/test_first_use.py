@@ -284,7 +284,7 @@ def test_ac3_denied_permission_leaves_other_sources_importing(home, claude_plugi
 def _recording_scheduler(calls: list, *, gate=None):
     from penpal.sources.scheduler import SourcesScheduler
 
-    def fake_read_all(since, until, *, source=None, persist_raw_events=True):
+    def fake_read_all(since, until, *, source=None, persist_raw_events=True, failures=None):
         calls.append(source)
         return iter(())
 

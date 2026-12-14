@@ -4,6 +4,8 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
+
 from penpal.sources.plugins.knowledgec import KnowledgeCSource
 from penpal.sources.types import DataSourceInstance
 
@@ -150,14 +152,14 @@ def test_knowledgec_read_uses_temp_copy_and_maps_events(monkeypatch, tmp_path: P
     source = KnowledgeCSource()
     instance = DataSourceInstance(plugin="knowledgec", locator=str(db_path), label="macOS 系统活动")
 
-    original_copy2 = __import__("shutil").copy2
+    original_copy = __import__("shutil").copyfile
     copied: list[tuple[str, str]] = []
 
-    def tracking_copy2(src, dst, *args, **kwargs):
+    def tracking_copy(src, dst, *args, **kwargs):
         copied.append((str(src), str(dst)))
-        return original_copy2(src, dst, *args, **kwargs)
+        return original_copy(src, dst, *args, **kwargs)
 
-    monkeypatch.setattr("penpal.sources.plugins.knowledgec.shutil.copy2", tracking_copy2)
+    monkeypatch.setattr("penpal.sources.sqlite_snapshot.shutil.copyfile", tracking_copy)
 
     events = list(
         source.read(
@@ -167,7 +169,7 @@ def test_knowledgec_read_uses_temp_copy_and_maps_events(monkeypatch, tmp_path: P
         )
     )
 
-    assert copied
+    assert copied and all(dst != src for src, dst in copied)  # read from a private copy, never in place
     assert len(events) == 4
     assert events[0].intent == "使用 xinWeChat（600s）"
     assert events[0].artifact == "app:com.tencent.xinWeChat"
@@ -182,19 +184,19 @@ def test_knowledgec_read_uses_temp_copy_and_maps_events(monkeypatch, tmp_path: P
     assert events[3].artifact == "https://example.com/path?q=1"
 
 
-def test_knowledgec_read_returns_empty_on_invalid_sqlite(tmp_path: Path) -> None:
+def test_knowledgec_read_fails_loudly_on_invalid_sqlite(tmp_path: Path) -> None:
+    """An unreadable database fails the scan round so its window is retried, instead of reading as empty (H6)."""
     db_path = tmp_path / "broken.db"
     db_path.write_text("not a sqlite db", encoding="utf-8")
 
     source = KnowledgeCSource()
     instance = DataSourceInstance(plugin="knowledgec", locator=str(db_path), label="broken")
 
-    events = list(
-        source.read(
-            instance,
-            datetime(2026, 4, 28, 0, 0, tzinfo=timezone.utc),
-            datetime(2026, 4, 28, 23, 59, tzinfo=timezone.utc),
+    with pytest.raises(sqlite3.DatabaseError):
+        list(
+            source.read(
+                instance,
+                datetime(2026, 4, 28, 0, 0, tzinfo=timezone.utc),
+                datetime(2026, 4, 28, 23, 59, tzinfo=timezone.utc),
+            )
         )
-    )
-
-    assert events == []

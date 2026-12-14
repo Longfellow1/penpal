@@ -158,6 +158,8 @@ def fix_hint(name: str, reason: str) -> str:
         return "来源文件不存在：先在对应 App 里产生一次记录，或用 penpal source discover 确认路径。"
     if reason == "db_locked":
         return "来源数据库被占用：稍后重试 penpal source import。"
+    if reason == "unsupported_version" and name == "zsh_history":
+        return "zsh 历史没有时间戳：在 ~/.zshrc 加一行 setopt EXTENDED_HISTORY，新开终端后再运行 penpal doctor 复查。"
     if reason == "unsupported_version":
         return "来源格式与当前读取器不兼容：本版本不读取该文件。"
     if reason == PROBE_ERROR:
@@ -179,6 +181,8 @@ def format_import_result(result: ImportResult) -> str:
     resumed = "；从上次游标续传" if result.resumed else ""
     if result.status == "done":
         return f"完成：{result.batches} 批，本次 {result.events} 条{resumed}。"
+    if result.status == "failed" and result.reason == "read_error":
+        return f"读取失败：本次已入库 {result.events} 条，重新运行即可重试{resumed}。"
     if result.status == "failed":
         return f"写入失败：已保留上一批游标，重新运行即可续传{resumed}。"
     return f"中断：{result.batches} 批已入库{resumed}。"

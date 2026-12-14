@@ -1,15 +1,14 @@
 from __future__ import annotations
 
 import json
-import shutil
 import sqlite3
-import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
 from penpal.foundation.approval_store import ApprovalStore
 from penpal.foundation.sqlite_rules import is_blocked_sqlite
+from penpal.sources.sqlite_snapshot import open_sqlite_snapshot
 from penpal.store.locators import unresolvable_locator
 from penpal.sources.types import ContentShape, FIELD_HEURISTICS, DataSource, DataSourceInstance, SemanticEvent
 
@@ -135,83 +134,70 @@ class ApprovedSqliteSource(DataSource):
         instance: DataSourceInstance,
     ) -> Iterator[SemanticEvent]:
         def _iter_events() -> Iterator[SemanticEvent]:
-            with tempfile.NamedTemporaryFile(suffix=".db") as tmp:
-                try:
-                    shutil.copy2(sqlite_path, tmp.name)
-                except Exception:
+            # Copy, open and query errors propagate: the scan round fails and is retried (H6).
+            with open_sqlite_snapshot(sqlite_path) as conn:
+                table = choose_event_table(conn, hint_tables)
+                if table is None:
                     return
 
-                conn: sqlite3.Connection | None = None
-                try:
-                    conn = sqlite3.connect(f"file:{tmp.name}?mode=ro", uri=True)
-                    conn.execute("PRAGMA query_only=ON")
-                    table = choose_event_table(conn, hint_tables)
-                    if table is None:
-                        return
-
-                    columns = choose_columns(conn, table)
-                    time_col = columns.get("time")
-                    text_col = columns.get("text")
-                    id_col = columns.get("id")
-                    if not time_col:
-                        return
-
-                    selected_columns: list[str] = [time_col]
-                    if text_col and text_col not in selected_columns:
-                        selected_columns.append(text_col)
-                    if id_col and id_col not in selected_columns:
-                        selected_columns.append(id_col)
-
-                    where_clause, params = _build_time_filter(time_col, since_utc, until_utc)
-                    select_clause = ", ".join(_quote_identifier(col) for col in selected_columns)
-                    query = (
-                        f"SELECT {select_clause} "
-                        f"FROM {_quote_identifier(table)} "
-                        f"{where_clause} "
-                        f"LIMIT {_READ_LIMIT}"
-                    )
-                    rows = conn.execute(query, params).fetchall()
-                except Exception:
+                columns = choose_columns(conn, table)
+                time_col = columns.get("time")
+                text_col = columns.get("text")
+                id_col = columns.get("id")
+                if not time_col:
                     return
-                finally:
-                    if conn is not None:
-                        conn.close()
 
-                for idx, row in enumerate(rows, start=1):
-                    payload = {selected_columns[pos]: value for pos, value in enumerate(row)}
-                    parsed_time = parse_time_value(payload.get(time_col))
-                    if parsed_time is None:
-                        continue
+                selected_columns: list[str] = [time_col]
+                if text_col and text_col not in selected_columns:
+                    selected_columns.append(text_col)
+                if id_col and id_col not in selected_columns:
+                    selected_columns.append(id_col)
 
-                    parsed_utc = parsed_time.astimezone(timezone.utc)
-                    if parsed_utc < since_utc or parsed_utc > until_utc:
-                        continue
+                where_clause, params = _build_time_filter(time_col, since_utc, until_utc)
+                select_clause = ", ".join(_quote_identifier(col) for col in selected_columns)
+                query = (
+                    f"SELECT {select_clause} "
+                    f"FROM {_quote_identifier(table)} "
+                    f"{where_clause} "
+                    f"LIMIT {_READ_LIMIT}"
+                )
+                rows = conn.execute(query, params).fetchall()
 
-                    row_id = payload.get(id_col) if id_col else None
-                    row_id_or_idx = _row_identifier(row_id, idx)
-                    raw_text = payload.get(text_col) if text_col else None
-                    intent_text = str(raw_text or "").strip()
-                    intent = intent_text[:200] if intent_text else f"{table} row {idx}"
-                    event = ContentShape.TABULAR_ROWS.to_semantic_event(
-                        {
-                            "time": parsed_utc,
-                            "actor": "user",
-                            "intent": intent,
-                            "artifact": f"{instance.label}:{table}:{row_id_or_idx}",
-                            "raw_ref": f"approved_sqlite:{candidate_id}:{table}:{row_id_or_idx}",
-                            "metadata": {
-                                "approved_candidate_id": candidate_id,
-                                "table": table,
-                                "app_hint": app_hint,
-                                "shape": ContentShape.TABULAR_ROWS.value,
-                            },
+            for idx, row in enumerate(rows, start=1):
+                payload = {selected_columns[pos]: value for pos, value in enumerate(row)}
+                parsed_time = parse_time_value(payload.get(time_col))
+                if parsed_time is None:
+                    continue
+
+                parsed_utc = parsed_time.astimezone(timezone.utc)
+                if parsed_utc < since_utc or parsed_utc > until_utc:
+                    continue
+
+                row_id = payload.get(id_col) if id_col else None
+                row_id_or_idx = _row_identifier(row_id, idx)
+                raw_text = payload.get(text_col) if text_col else None
+                intent_text = str(raw_text or "").strip()
+                intent = intent_text[:200] if intent_text else f"{table} row {idx}"
+                event = ContentShape.TABULAR_ROWS.to_semantic_event(
+                    {
+                        "time": parsed_utc,
+                        "actor": "user",
+                        "intent": intent,
+                        "artifact": f"{instance.label}:{table}:{row_id_or_idx}",
+                        "raw_ref": f"approved_sqlite:{candidate_id}:{table}:{row_id_or_idx}",
+                        "metadata": {
+                            "approved_candidate_id": candidate_id,
+                            "table": table,
+                            "app_hint": app_hint,
+                            "shape": ContentShape.TABULAR_ROWS.value,
                         },
-                        source=self.name,
-                        privacy_tier=self.privacy_tier,
-                    )
-                    if event is not None:
-                        event.evidence_locator = unresolvable_locator(self.name)
-                        yield event
+                    },
+                    source=self.name,
+                    privacy_tier=self.privacy_tier,
+                )
+                if event is not None:
+                    event.evidence_locator = unresolvable_locator(self.name)
+                    yield event
 
         return _iter_events()
 
@@ -227,69 +213,56 @@ class ApprovedSqliteSource(DataSource):
         instance: DataSourceInstance,
     ) -> Iterator[SemanticEvent]:
         def _iter_events() -> Iterator[SemanticEvent]:
-            with tempfile.NamedTemporaryFile(suffix=".db") as tmp:
-                try:
-                    shutil.copy2(sqlite_path, tmp.name)
-                except Exception:
-                    return
-
-                conn: sqlite3.Connection | None = None
+            # Copy, open and query errors propagate: the scan round fails and is retried (H6).
+            with open_sqlite_snapshot(sqlite_path) as conn:
                 table_rows: list[tuple[str, list[tuple[Any, Any]]]] = []
-                try:
-                    conn = sqlite3.connect(f"file:{tmp.name}?mode=ro", uri=True)
-                    conn.execute("PRAGMA query_only=ON")
-                    tables = choose_kv_tables(conn, hint_tables)
-                    if not tables:
-                        return
-                    for table in tables:
-                        key_col, value_col = choose_kv_columns(conn, table)
-                        if not key_col or not value_col:
-                            continue
-                        query = (
-                            f"SELECT {_quote_identifier(key_col)}, {_quote_identifier(value_col)} "
-                            f"FROM {_quote_identifier(table)} "
-                            f"LIMIT {_READ_LIMIT}"
-                        )
-                        rows = conn.execute(query).fetchall()
-                        table_rows.append((table, rows))
-                except Exception:
+                tables = choose_kv_tables(conn, hint_tables)
+                if not tables:
                     return
-                finally:
-                    if conn is not None:
-                        conn.close()
+                for table in tables:
+                    key_col, value_col = choose_kv_columns(conn, table)
+                    if not key_col or not value_col:
+                        continue
+                    query = (
+                        f"SELECT {_quote_identifier(key_col)}, {_quote_identifier(value_col)} "
+                        f"FROM {_quote_identifier(table)} "
+                        f"LIMIT {_READ_LIMIT}"
+                    )
+                    rows = conn.execute(query).fetchall()
+                    table_rows.append((table, rows))
 
-                if not table_rows:
-                    return
+            if not table_rows:
+                return
 
-                for table, rows in table_rows:
-                    for idx, row in enumerate(rows, start=1):
-                        if len(row) < 2:
-                            continue
-                        key, value = row[0], row[1]
-                        key_text = _row_identifier(key, idx)
-                        raw_ref = f"approved_sqlite:{candidate_id}:{table}:{key_text}"
-                        event = ContentShape.KV_JSON_BLOB.to_semantic_event(
-                            {
-                                "key": key,
-                                "value": value,
-                                "artifact": f"{instance.label}:{table}:{key_text}",
-                                "raw_ref": raw_ref,
-                                "metadata": {
-                                    "approved_candidate_id": candidate_id,
-                                    "table": table,
-                                    "app_hint": app_hint,
-                                    "shape": ContentShape.KV_JSON_BLOB.value,
-                                },
+            for table, rows in table_rows:
+                for idx, row in enumerate(rows, start=1):
+                    if len(row) < 2:
+                        continue
+                    key, value = row[0], row[1]
+                    key_text = _row_identifier(key, idx)
+                    raw_ref = f"approved_sqlite:{candidate_id}:{table}:{key_text}"
+                    event = ContentShape.KV_JSON_BLOB.to_semantic_event(
+                        {
+                            "key": key,
+                            "value": value,
+                            "artifact": f"{instance.label}:{table}:{key_text}",
+                            "raw_ref": raw_ref,
+                            "metadata": {
+                                "approved_candidate_id": candidate_id,
+                                "table": table,
+                                "app_hint": app_hint,
+                                "shape": ContentShape.KV_JSON_BLOB.value,
                             },
-                            source=self.name,
-                            privacy_tier=self.privacy_tier,
-                        )
-                        if event is None:
-                            continue
-                        if event.time < since_utc or event.time > until_utc:
-                            continue
-                        event.evidence_locator = unresolvable_locator(self.name)
-                        yield event
+                        },
+                        source=self.name,
+                        privacy_tier=self.privacy_tier,
+                    )
+                    if event is None:
+                        continue
+                    if event.time < since_utc or event.time > until_utc:
+                        continue
+                    event.evidence_locator = unresolvable_locator(self.name)
+                    yield event
 
         return _iter_events()
 

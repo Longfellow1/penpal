@@ -82,7 +82,7 @@ def test_scheduler_polls_always_plugins() -> None:
     calls: list[str] = []
     fake_event_source = _FakeWorkspaceEventSource()
 
-    def fake_read_all(since, until, *, source, persist_raw_events=True):
+    def fake_read_all(since, until, *, source, persist_raw_events=True, failures=None):
         _ = since, until, persist_raw_events
         calls.append(source)
         return iter(())
@@ -109,7 +109,7 @@ def test_scheduler_launch_event_triggers_app_running_only() -> None:
     calls: list[str] = []
     fake_event_source = _FakeWorkspaceEventSource()
 
-    def fake_read_all(since, until, *, source, persist_raw_events=True):
+    def fake_read_all(since, until, *, source, persist_raw_events=True, failures=None):
         _ = since, until, persist_raw_events
         calls.append(source)
         return iter(())
@@ -146,7 +146,7 @@ def test_scheduler_debounce_blocks_repeated_triggers(monkeypatch) -> None:
     fake_event_source = _FakeWorkspaceEventSource()
     clock = {"mono": 100.0}
 
-    def fake_read_all(since, until, *, source, persist_raw_events=True):
+    def fake_read_all(since, until, *, source, persist_raw_events=True, failures=None):
         _ = since, until, persist_raw_events
         calls.append(source)
         return iter(())
@@ -185,7 +185,7 @@ def test_scheduler_isolates_plugin_exceptions(monkeypatch) -> None:
     logged_errors: list[str] = []
     fake_event_source = _FakeWorkspaceEventSource()
 
-    def fake_read_all(since, until, *, source, persist_raw_events=True):
+    def fake_read_all(since, until, *, source, persist_raw_events=True, failures=None):
         _ = since, until, persist_raw_events
         calls.append(source)
         if source == "bad_plugin":
@@ -222,7 +222,7 @@ def test_scheduler_quit_and_unlock_events_trigger_expected_plugins() -> None:
     calls: list[str] = []
     fake_event_source = _FakeWorkspaceEventSource()
 
-    def fake_read_all(since, until, *, source, persist_raw_events=True):
+    def fake_read_all(since, until, *, source, persist_raw_events=True, failures=None):
         _ = since, until, persist_raw_events
         calls.append(source)
         return iter(())
@@ -261,7 +261,7 @@ class _FastSource(_FakeSource):
 def test_scheduler_polls_fast_plugins_more_often() -> None:
     calls: list[str] = []
 
-    def fake_read_all(since, until, *, source, persist_raw_events=True):
+    def fake_read_all(since, until, *, source, persist_raw_events=True, failures=None):
         calls.append(source)
         return iter(())
 
@@ -292,7 +292,7 @@ def test_scheduler_single_flight_skips_blocked_scan(fails, monkeypatch) -> None:
     calls: list[str] = []
     fake_event_source = _FakeWorkspaceEventSource()
 
-    def fake_read_all(since, until, *, source, persist_raw_events=True):
+    def fake_read_all(since, until, *, source, persist_raw_events=True, failures=None):
         calls.append(source)
         entered.set()
         assert release.wait(timeout=2)

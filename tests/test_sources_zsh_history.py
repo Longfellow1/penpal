@@ -37,7 +37,9 @@ def test_zsh_discover_and_read_extended_lines(monkeypatch, tmp_path: Path) -> No
     assert event.actor == "user"
     assert event.intent == "git status"
     assert event.artifact == "shell:zsh"
-    assert event.raw_ref == "zsh:line:1"
+    # Keyed on time + command, not the line number, so a rewritten history file does not duplicate rows.
+    assert event.raw_ref.startswith("zsh:cmd:1774855914:")
+    assert event.evidence_line == 1
     assert event.metadata == {"elapsed_seconds": 5}
 
 
