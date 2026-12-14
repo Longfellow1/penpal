@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import tomllib
 from pathlib import Path
@@ -267,13 +268,12 @@ class Config(BaseModel):
 
     @classmethod
     def load(cls) -> "Config":
-        """Load config from ~/.penpal/config.toml or ./config.toml, falling back to defaults."""
+        """Load config from ~/.penpal/config.toml, falling back to defaults (./config.toml only with PENPAL_DEV=1)."""
         from penpal.utils.env import load_dotenv_quiet
         from penpal.utils.paths import get_config_path
 
         load_dotenv_quiet()
-        paths = [get_config_path(), Path("config.toml")]
-        for p in paths:
+        for p in _config_candidates():
             if p.exists():
                 config = read_config(p)
                 # A path still under the legacy ~/.keypulse (the migration marker dir) resolves to ~/.penpal.
@@ -297,11 +297,21 @@ class Config(BaseModel):
         return get_log_path(self.app.log_path)
 
 
+def _config_candidates() -> tuple[Path, ...]:
+    """Where Config.load() looks. The working directory is someone else's: `penpal mcp serve` starts
+    inside the AI host's project, and a config.toml there must not switch off redaction or move the
+    database. A checkout's own config.toml is read only in dev mode (PENPAL_DEV=1)."""
+    from penpal.utils.paths import get_config_path
+
+    if os.environ.get("PENPAL_DEV") == "1":
+        return (get_config_path(), Path("config.toml"))
+    return (get_config_path(),)
+
+
 def config_fingerprint(path: Path | None = None) -> str:
     """Hash the exact config.toml bytes selected by Config.load()."""
     if path is None:
-        candidates = (get_config_path(), Path("config.toml"))
-        path = next((candidate for candidate in candidates if candidate.exists()), None)
+        path = next((candidate for candidate in _config_candidates() if candidate.exists()), None)
     digest = hashlib.sha256()
     if path is None:
         digest.update(b"<missing-config>")
