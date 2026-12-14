@@ -25,7 +25,8 @@ LEGACY_LAUNCHD_LABELS = (
     "com.keypulse.obsidian-sync", "com.keypulse.obsidian-sync-hourly",
 )
 TEARDOWN_TIMEOUT_SEC = 10.0
-RESTART_SUCCESS_TIMEOUT_SEC = 40.0
+# A fresh install's first start (migration, self-check, first core-loop tick) can take ~55 s.
+RESTART_SUCCESS_TIMEOUT_SEC = 90.0
 BOOTSTRAP_ATTEMPTS = 3
 BOOTSTRAP_BACKOFF_SEC = (0.25, 0.5)
 POLL_INTERVAL_SEC = 0.1
