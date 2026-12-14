@@ -46,6 +46,21 @@ def test_system_executable_rejected(tmp_path: Path) -> None:
             find_identity(_tool(DetectRule(cli="printf")), {"HOME": str(tmp_path), "PATH": ""})
 
 
+def test_system_executable_rejected_even_when_it_is_a_symlink(tmp_path: Path, monkeypatch) -> None:
+    # Newer Linux coreutils ship /usr/bin/printf as a symlink into /usr/lib/...; found in a
+    # system directory still means a system tool, wherever the link points.
+    system_bin = tmp_path / "sysbin"
+    elsewhere = tmp_path / "lib" / "coreutils"
+    system_bin.mkdir()
+    elsewhere.mkdir(parents=True)
+    (elsewhere / "printf").write_text("#!/bin/sh\n")
+    (system_bin / "printf").symlink_to(elsewhere / "printf")
+    monkeypatch.setattr("penpal.sources.recipes.identity_gate._SYSTEM_ROOTS", (system_bin,))
+    with patch("penpal.sources.recipes.identity_gate.shutil.which", return_value=str(system_bin / "printf")):
+        with pytest.raises(ValueError, match="identity"):
+            find_identity(_tool(DetectRule(cli="printf")), {"HOME": str(tmp_path), "PATH": ""})
+
+
 def test_symlink_to_sensitive_path_rejected(tmp_path: Path) -> None:
     sensitive = tmp_path / ".ssh"
     sensitive.mkdir()
