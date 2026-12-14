@@ -7,6 +7,12 @@
 
 ## [未发布]
 
+### 新增
+
+- 打包：`pip install penpal-mcp` / `uvx penpal-mcp` 有了 `penpal-mcp` 命令（等同 `penpal mcp serve`），MCP Registry 可以按包名启动。仓库新增 `server.json`，版本精确锁定到这次发布。
+- 打包：PyPI 页面有完整说明、Apache-2.0 许可和 macOS 分类；在 Mac 上直接 `pip install penpal-mcp` 就会带上采集需要的 pyobjc。
+- CI：每个 PR 都会构建 sdist/wheel、跑 `twine check --strict`、校验 `server.json`，并用非可编辑方式安装后启动 `penpal-mcp --help`。
+
 ### 安全
 
 - 实时采集只打码私钥的第一行，私钥正文会入库。现在 PEM、OpenSSH、PGP 私钥整块打码；升级时已存的残留正文一并清掉。
@@ -32,6 +38,12 @@
 - 采集：数据库复制或读取失败、扫描中途被暂停时，这一轮照样记为成功，窗口和游标继续前进，这段数据就跳过了。现在这一轮记为失败，下一轮重读同一段；`penpal sources import` 遇到读取失败会显示"读取失败"而不是"完成"。
 - 采集：knowledgeC 一次最多只取 5000 条，首次导入或长时间没扫时后面的记录被丢掉。现在分页读完。
 - 采集：zsh 默认在终端关闭时才写历史，这些命令带的是输入时的旧时间，以前按时间窗口过滤全部漏掉；多行命令只留第一行；一行坏时间戳会让后面整个文件不再读取。现在按文件字节位置续读新写入的内容，多行命令完整拼接，坏行跳过；history 没开时间戳（未设置 `EXTENDED_HISTORY`）时，来源状态显示"格式不支持"并给出开启方法。
+- MCP：比后台服务新的 MCP 服务器不再升级共用数据库，避免旧版后台服务因此停止记录；会提示先升级并重启后台服务。
+- 安装：`penpal install init` 让后台服务使用当前运行的这个 penpal，不再被 PATH 上的另一个 penpal 抢走；不在 PATH 上的虚拟环境也能装。
+- 隐私：Homebrew 安装生成的默认配置补上和开发版相同的规则（1Password、钥匙串访问、登录窗口不记录；在终端里产生的内容，包括在终端里复制的文字，只记应用和时间）。只影响新安装，已有的配置文件不会被改动。
+- MCP：`serverInfo.version` 报告 Penpal 自己的版本，而不是 MCP SDK 的版本。
+- `penpal doctor`：缺少 macOS 桥接组件时给出对应安装方式的修复命令。
+- 文档：SECURITY.md 的支持版本改为当前发布线；发布说明更正“演练能发现公式缺依赖”的说法，并新增 `scripts/check_formula_deps.py` 检查 tap 公式。
 
 ### 升级须知
 

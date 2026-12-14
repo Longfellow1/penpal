@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import shutil
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -15,9 +16,22 @@ from penpal.utils.env import get_env_compat
 from penpal.utils.paths import get_logs_dir
 
 
+def _running_penpal() -> str:
+    """The penpal script this process was started as, when it was started as penpal."""
+    argv0 = sys.argv[0] if sys.argv else ""
+    return argv0 if argv0 and Path(argv0).name == "penpal" and Path(argv0).is_file() else ""
+
+
 def resolve_penpal_executable() -> Path:
+    """Where launchd and hosts should run penpal from.
+
+    Order: explicit override, the penpal that is running now (so a venv that is not on PATH, or a
+    second penpal earlier on PATH, cannot win), PATH, then the interpreter's own bin directory. PATH
+    stays ahead of the interpreter directory because Homebrew's interpreter lives in a versioned Cellar
+    path that `brew cleanup` deletes, while PATH finds the stable bin/ symlink."""
     override = (get_env_compat("PENPAL_EXECUTABLE", "") or "").strip()
-    candidates = [override, shutil.which("penpal") or ""]
+    beside_python = str(Path(sys.executable).parent / "penpal") if sys.executable else ""
+    candidates = [override, _running_penpal(), shutil.which("penpal") or "", beside_python]
     for candidate in candidates:
         if not candidate:
             continue

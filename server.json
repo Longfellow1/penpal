@@ -1,0 +1,37 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Longfellow1/penpal",
+  "title": "Penpal",
+  "description": "Local-first memory of your Mac activity for AI agents; the database never leaves your Mac.",
+  "version": "0.4.1",
+  "websiteUrl": "https://github.com/Longfellow1/penpal",
+  "repository": {
+    "url": "https://github.com/Longfellow1/penpal",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "penpal-mcp",
+      "version": "0.4.1",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "PENPAL_TOKEN",
+          "description": "Access token from `penpal mcp grant <client>` (shown once). Needs the Penpal daemon from the same release (macOS).",
+          "isRequired": true,
+          "isSecret": true
+        },
+        {
+          "name": "PENPAL_CLIENT",
+          "description": "Client id the token was granted to, e.g. claude.",
+          "isRequired": true
+        }
+      ]
+    }
+  ]
+}

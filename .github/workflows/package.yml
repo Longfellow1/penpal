@@ -1,0 +1,56 @@
+name: package
+
+# Builds what PyPI would receive and installs it the way a user would (not editable), so a
+# packaging break shows up on the PR instead of at release time. Publishes nothing.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade build twine
+          python -m build
+
+      - name: PyPI metadata renders
+        run: python -m twine check --strict dist/*
+
+      - name: server.json matches the Registry schema
+        run: |
+          python -m pip install jsonschema
+          schema_url="$(python -c 'import json; print(json.load(open("server.json"))["$schema"])')"
+          curl -fsSL "$schema_url" -o "$RUNNER_TEMP/server.schema.json"
+          python - "$RUNNER_TEMP/server.schema.json" <<'PY'
+          import json, sys
+          import jsonschema
+          jsonschema.validate(json.load(open("server.json")), json.load(open(sys.argv[1])))
+          print("server.json is valid")
+          PY
+
+      - name: Wheel installs and starts outside the checkout
+        run: |
+          python -m venv "$RUNNER_TEMP/wheel-venv"
+          "$RUNNER_TEMP/wheel-venv/bin/pip" install dist/*.whl
+          "$RUNNER_TEMP/wheel-venv/bin/pip" check
+          cd "$RUNNER_TEMP"
+          export HOME="$RUNNER_TEMP/home"
+          mkdir -p "$HOME"
+          "$RUNNER_TEMP/wheel-venv/bin/penpal-mcp" --help
+          "$RUNNER_TEMP/wheel-venv/bin/penpal" --help > /dev/null
+          version="$("$RUNNER_TEMP/wheel-venv/bin/python" -c 'import penpal; print(penpal.__version__)')"
+          test "$version" = "$(python -c 'import json; print(json.load(open("'"$GITHUB_WORKSPACE"'/server.json"))["version"])')"

@@ -11,7 +11,8 @@ import click
 from penpal.config import Config
 from penpal.i18n import T
 from penpal.mcp.auth import CLIENT_ENV, TOKEN_ENV
-from penpal.store.db import DatabaseSchemaTooNewError, init_db
+from penpal.store.db import DatabaseSchemaTooNewError, init_db, read_schema_version
+from penpal.store.migrations import SCHEMA_VERSION
 
 HOSTS = ("claude", "codex", "cursor", "generic")
 EGRESS_NOTICE = "提示：Penpal 返回给该 AI 的内容会进入它的对话，并可能发送到该 AI 的云端模型服务。"
@@ -127,6 +128,22 @@ def rotate_output_lines(
     return lines
 
 
+def _older_daemon_holds_database(db_path) -> int | None:
+    """Schema of the database when a running daemon of an older release is using it, else None.
+
+    Migrating then would stop that daemon ("schema too new") until it is upgraded, so the MCP
+    server must not migrate. A daemon of this release migrates the database itself on start."""
+    recorded = read_schema_version(db_path)
+    if not recorded or recorded >= SCHEMA_VERSION:
+        return None
+    from penpal.runtime.evaluate import live_daemon_record
+
+    record = live_daemon_record()
+    if record is None or record.database_schema_version >= SCHEMA_VERSION:
+        return None
+    return recorded
+
+
 @mcp_group.command("serve", help="Run the MCP server over stdio (env PENPAL_TOKEN + PENPAL_CLIENT).")
 def serve_command() -> None:
     parent_pid = os.getppid()
@@ -135,6 +152,20 @@ def serve_command() -> None:
 
     cfg = Config.load()
     tools.configure(mask_emails=cfg.privacy.redact_emails)
+    older = _older_daemon_holds_database(cfg.db_path_expanded)
+    if older is not None:
+        click.echo(
+            T(
+                f"Penpal 后台服务比这个 MCP 服务器旧（数据库 v{older}，这里需要 v{SCHEMA_VERSION}）。"
+                "为避免后台停止记录，这里不升级数据库。请先升级并重启后台服务"
+                "（Homebrew：brew upgrade longfellow1/penpal/penpal，然后 penpal restart），再重新打开 AI 助手。",
+                f"The Penpal background service is older than this MCP server (database v{older}, this needs v{SCHEMA_VERSION}). "
+                "To keep it recording, the database is not upgraded here. Upgrade and restart the background service "
+                "(Homebrew: brew upgrade longfellow1/penpal/penpal, then penpal restart), then reopen your AI assistant.",
+            ),
+            err=True,
+        )
+        raise click.exceptions.Exit(1)
     try:
         init_db(cfg.db_path_expanded)
     except DatabaseSchemaTooNewError as exc:

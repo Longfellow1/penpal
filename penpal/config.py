@@ -36,6 +36,27 @@ browser = false
 browser_url = true
 ax_text = false
 ocr = false
+
+# Same defaults as the repository config.toml (tests/test_distribution.py keeps them equal).
+[[policies]]
+scope_type = "app"
+scope_value = "1Password"
+mode = "deny"
+
+[[policies]]
+scope_type = "app"
+scope_value = "Keychain Access"
+mode = "deny"
+
+[[policies]]
+scope_type = "app"
+scope_value = "Terminal"
+mode = "metadata-only"
+
+[[policies]]
+scope_type = "window"
+scope_value = "login"
+mode = "deny"
 """
 _CONFIG_STRING_LINE_RE = re.compile(r'^(\s*[A-Za-z_][\w.-]*\s*=\s*)"([^"\\]*)"(.*)$')
 
