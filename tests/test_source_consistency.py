@@ -9,11 +9,11 @@ from __future__ import annotations
 from penpal.capture.capture_control import CAPTURE_SOURCES
 from penpal.hud.snapshot import SOURCE_GROUP, SOURCE_LABELS
 from penpal.sources.registry import list_sources
-from penpal.store.buckets import DEFAULT_SOURCE_BUCKETS, SITE_HISTORY_SOURCES
+from penpal.store.buckets import APP_HINT_SOURCES, DEFAULT_SOURCE_BUCKETS, SITE_HISTORY_SOURCES
 
 # Sources whose rows get no default bucket: nothing reads them until the user adds a source rule
-# (`penpal rules`). Listed here so that leaving a new source unbucketed is a deliberate choice.
-UNBUCKETED_BY_DESIGN = frozenset({"approved_sqlite", "leveldb_reader"})
+# (`penpal rules`). Listing one here makes leaving a new source unbucketed a deliberate choice.
+UNBUCKETED_BY_DESIGN: frozenset[str] = frozenset()
 
 
 def _plugin_names() -> set[str]:
@@ -26,6 +26,7 @@ def test_every_plugin_has_a_bucket_decision() -> None:
         for name in _plugin_names()
         if name not in DEFAULT_SOURCE_BUCKETS
         and name not in SITE_HISTORY_SOURCES
+        and name not in APP_HINT_SOURCES
         and name not in UNBUCKETED_BY_DESIGN
     )
     assert missing == [], f"add a default bucket (store/buckets.py) or list as unbucketed: {missing}"
@@ -33,9 +34,10 @@ def test_every_plugin_has_a_bucket_decision() -> None:
 
 def test_bucket_tables_name_only_known_sources() -> None:
     known = _plugin_names()
-    stale = sorted((set(DEFAULT_SOURCE_BUCKETS) | SITE_HISTORY_SOURCES | UNBUCKETED_BY_DESIGN) - known)
+    tables = [set(DEFAULT_SOURCE_BUCKETS), set(SITE_HISTORY_SOURCES), set(APP_HINT_SOURCES), set(UNBUCKETED_BY_DESIGN)]
+    stale = sorted(set().union(*tables) - known)
     assert stale == [], f"bucket tables name sources that are not registered: {stale}"
-    both = sorted(set(DEFAULT_SOURCE_BUCKETS) & (SITE_HISTORY_SOURCES | UNBUCKETED_BY_DESIGN))
+    both = sorted(name for name in set().union(*tables) if sum(name in t for t in tables) > 1)
     assert both == [], f"a source has more than one bucket decision: {both}"
 
 
