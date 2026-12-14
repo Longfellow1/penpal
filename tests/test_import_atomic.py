@@ -188,6 +188,13 @@ def test_reload_path_calls_flush(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     row_id = persist_semantic_event(event, async_named_entities=True)
     assert row_id > 0
 
+    # The reload re-execs the installed `penpal`; point it at a stand-in so the test doesn't
+    # depend on a `penpal` entry point being on PATH (it isn't outside an activated venv).
+    fake_penpal = tmp_path / "penpal"
+    fake_penpal.write_text("#!/bin/sh\n")
+    fake_penpal.chmod(0o755)
+    monkeypatch.setenv("PENPAL_EXECUTABLE", str(fake_penpal))
+
     exec_called = False
 
     def _fake_execv(executable: str, args: list[str]) -> None:

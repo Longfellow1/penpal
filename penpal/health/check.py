@@ -66,6 +66,15 @@ def _speaker_mislabel_ratio(checked_at: datetime) -> float:
     return system_count / total
 
 
+def _fallback_db_path() -> Path:
+    """Scratch DB used when the config can't be loaded.
+
+    Kept next to the health report (a per-user runtime dir) instead of a fixed /tmp path, which
+    other users could read or pre-create, and which a newer build could leave at a schema this
+    build refuses to open."""
+    return HEALTH_JSON_PATH.with_name("healthcheck-fallback.db")
+
+
 def run_healthcheck(config_path: str | None = None) -> dict[str, Any]:
     from penpal.foundation.runtime_logs import cap_launchd_output_logs
 
@@ -76,7 +85,7 @@ def run_healthcheck(config_path: str | None = None) -> dict[str, Any]:
 
     checked_at = _utc_now()
     cfg, config_loadable = _load_config(config_path)
-    db_path = cfg.db_path_expanded if config_loadable else Path("/tmp/penpal-healthcheck.db")
+    db_path = cfg.db_path_expanded if config_loadable else _fallback_db_path()
     runtime_status = evaluate(now=checked_at)
     schema_too_new = runtime_status.state == RuntimeState.SCHEMA_TOO_NEW
     conn = None

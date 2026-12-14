@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from penpal.capture import active_app
 
 
@@ -17,6 +19,7 @@ class _FakeApp:
         return self._pid
 
 
+@pytest.mark.macos("talks to AppKit (pyobjc), which only exists on macOS")
 class TestGetActiveApp:
     def setup_method(self):
         active_app.reset_for_test()

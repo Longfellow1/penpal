@@ -39,6 +39,10 @@ def pytest_unconfigure(config):
 
 def pytest_collection_modifyitems(items):
     for item in items:
+        macos = item.get_closest_marker("macos")
+        if macos is not None and sys.platform != "darwin":
+            why = macos.args[0] if macos.args else "needs macOS"
+            item.add_marker(pytest.mark.skip(reason=f"macOS only: {why}"))
         for marker, (env_var, reason) in _OPT_IN_MARKERS.items():
             if marker in item.keywords and os.environ.get(env_var) != "1":
                 item.add_marker(pytest.mark.skip(reason=reason))
@@ -52,6 +56,22 @@ def _isolated_home_and_launchd(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("PENPAL_ISOLATED", "1")
     monkeypatch.setenv("PENPAL_RUNTIME_DISABLE_LAUNCHD_PROBE", "1")
+
+
+@pytest.fixture
+def own_db(tmp_path):
+    """A fresh database for this test alone.
+
+    The store keeps one process-wide connection. A test that writes through it without its own
+    init_db() silently uses whatever database the previous test opened, so it passes in the full
+    suite and fails (DB not initialized) when run alone. Mark such modules with
+    `pytestmark = pytest.mark.usefixtures("own_db")`."""
+    from penpal.store.db import close, init_db
+
+    path = tmp_path / "own.db"
+    init_db(path)
+    yield path
+    close()
 
 
 @pytest.fixture(scope="session", autouse=True)

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import plistlib
+import sys
+import types
 from pathlib import Path
 
 from click.testing import CliRunner
@@ -74,6 +76,10 @@ def test_doctor_text_and_json_report_legacy_files_as_warning(monkeypatch, tmp_pa
     monkeypatch.setattr(capture_health, "permission_report", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(onboarding, "source_problems", lambda _names: [])
     monkeypatch.setattr(registry, "list_sources", lambda: [])
+    # doctor fails its framework checks where pyobjc isn't installed (Linux); this test is about
+    # the legacy-files row, so present stand-ins for the two frameworks it imports.
+    for framework in ("AppKit", "Quartz"):
+        monkeypatch.setitem(sys.modules, framework, sys.modules.get(framework) or types.ModuleType(framework))
     (home / ".penpal").mkdir()
     config_path = home / ".penpal" / "config.toml"
     config_path.write_text("", encoding="utf-8")

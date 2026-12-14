@@ -4,9 +4,11 @@ from __future__ import annotations
 import json
 import sys
 
+import pytest
 from click.testing import CliRunner
 
 from penpal.cli import main
+from penpal.config import Config
 from penpal.mcp.auth import active_grants
 from penpal.mcp.connect import (
     auto_connect,
@@ -15,7 +17,6 @@ from penpal.mcp.connect import (
     list_tools,
 )
 from penpal.store.db import init_db
-from penpal.config import Config
 
 
 def _setup_db():
@@ -447,6 +448,7 @@ def test_four_tools_skill_mappings(tmp_path, monkeypatch):
     assert not (home / ".cline" / "skills").exists()
 
 
+@pytest.mark.macos("the install/launchd commands refuse to run off macOS by design")
 def test_install_failure_does_not_fail_install(tmp_path, monkeypatch):
     """When connect has an unexpected failure during install, install succeeds."""
     _setup_db()
@@ -465,6 +467,7 @@ def test_install_failure_does_not_fail_install(tmp_path, monkeypatch):
     assert "警告" in res.output or "connect_error" in res.output
 
 
+@pytest.mark.macos("the install/launchd commands refuse to run off macOS by design")
 def test_install_init_connect_integration(tmp_path, monkeypatch):
     """Test that install init auto-connects by default and --no-connect skips."""
     _setup_db()
@@ -487,6 +490,7 @@ def test_install_init_connect_integration(tmp_path, monkeypatch):
     assert "penpal" in json.loads(claude_json.read_text(encoding="utf-8"))["mcpServers"]
 
 
+@pytest.mark.macos("the install/launchd commands refuse to run off macOS by design")
 def test_penpal_install_subcommand_default(tmp_path, monkeypatch):
     """Running `penpal install` directly triggers init and auto-connect."""
     _setup_db()

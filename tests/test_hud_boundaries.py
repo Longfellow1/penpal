@@ -8,6 +8,7 @@ import sys
 import textwrap
 from pathlib import Path
 
+import pytest
 
 HUD_DIR = Path(__file__).resolve().parents[1] / "penpal" / "hud"
 LEGACY = ("penpal.pipeline", "penpal.obsidian", "penpal.quality", "penpal.integrations", "penpal.prompts")
@@ -43,6 +44,7 @@ def test_no_hud_module_imports_a_legacy_report_package():
         assert bad == [], f"{path.name} imports {bad}"
 
 
+@pytest.mark.macos("imports the HUD, which is built on AppKit (pyobjc)")
 def test_legacy_packages_do_not_get_loaded_by_the_hud():
     loaded = _loaded("import penpal.hud.app")
     assert [m for m in loaded if m.startswith(LEGACY)] == []

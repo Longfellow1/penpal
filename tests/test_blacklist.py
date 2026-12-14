@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import pytest
 import json
 
 from penpal.capture.manager import CaptureManager
 from penpal.capture.normalizer import normalize_ax_text_event, normalize_browser_tab_event
 from penpal.config import Config
 from penpal.store.models import RawEvent
+
+# Writes go through the shared store connection; give each test its own database so the
+# result doesn't depend on which test ran before it.
+pytestmark = pytest.mark.usefixtures("own_db")
 
 
 def test_blacklisted_exact_bundle_id_matches():

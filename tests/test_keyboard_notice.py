@@ -55,6 +55,7 @@ def test_notice_states_only_what_the_code_does():
     assert "排除" not in text and "excluded" not in text
 
 
+@pytest.mark.macos("the install/launchd commands refuse to run off macOS by design")
 def test_install_init_shows_notice_exactly_once(install_env):
     runner = CliRunner()
     notice = keyboard_notice.notice_text()

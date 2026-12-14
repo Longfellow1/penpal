@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import pytest
 from datetime import datetime, timezone
 
 from penpal.sources import registry
 from penpal.sources.cleaning.config import CleaningConfig
 from penpal.sources.types import DataSource, DataSourceInstance, SemanticEvent
+
+# Writes go through the shared store connection; give each test its own database so the
+# result doesn't depend on which test ran before it.
+pytestmark = pytest.mark.usefixtures("own_db")
 
 
 class _FakeSource(DataSource):
