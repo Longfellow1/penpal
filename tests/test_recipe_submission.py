@@ -59,7 +59,8 @@ content = "body"
     assert result["status"] == "pending_approval"
     assert result["id"] == "orbit"
     assert result["name"] == "Orbit"
-    assert (result["matched_files"], result["parsed_turns"]) == (1, 1)
+    # Nothing on disk was read, so the answer carries no counts (H3).
+    assert "matched_files" not in result and "parsed_turns" not in result
     assert "penpal sources approve" in result["message"]
     start = datetime(2000, 1, 1, tzinfo=timezone.utc)
     end = datetime.max.replace(tzinfo=timezone.utc)
@@ -121,11 +122,20 @@ compression = "none"
 role = "role"
 content = "body"
 '''
+    # The proposal reads nothing, so the symlink into ~/.ssh is only found at approval (H3).
+    monkeypatch.setattr("penpal.cli.sources.get_data_dir", lambda: home / "data")
     result = propose_source_recipe(token, recipe, client="host")
-    assert result["status"] == "rejected" and "sensitive" in result["reason"]
+    assert result["status"] == "pending_approval"
     assert "SYNTHETIC_CANARY" not in json.dumps(result)
+    approve = CliRunner().invoke(sources_group, ["approve", "orbit", "--yes"])
+    assert approve.exit_code != 0 and "sensitive" in approve.output
+    assert "SYNTHETIC_CANARY" not in approve.output
     assert not (home / "data" / "catalog" / "orbit.toml").exists()
-    assert not (home / "data" / "catalog" / "orbit.proposed").exists()
+
+    # A refusal at proposal time is audited without echoing the recipe.
+    bad = recipe.replace("~/.orbit/*.jsonl", "~/*/SYNTHETIC_CANARY.jsonl")
+    rejected = propose_source_recipe(token, bad, client="host")
+    assert rejected["status"] == "rejected" and "SYNTHETIC_CANARY" not in json.dumps(rejected)
     row = get_conn().execute("SELECT decision, reason_code FROM mcp_audit ORDER BY id DESC LIMIT 1").fetchone()
     assert tuple(row) == ("deny", "recipe_rejected")
     close()

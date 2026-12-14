@@ -27,16 +27,23 @@ def propose_source_recipe(token: str | None, recipe_toml: Any, *, client: str | 
     except (ValueError, OSError) as exc:
         reason = str(exc) if isinstance(exc, ValueError) else "recipe storage unavailable"
         # Only fixed gate messages may cross this boundary; never echo caller data.
-        safe = ("identity", "installation identity", "path outside", "sensitive", "wildcards", "file type", "probe ", "user recipe", "该工具由内置插件", "invalid recipe")
+        # Proposal checks are static (nothing on disk is read), so none of these depend on what
+        # is installed or what a file holds.
+        safe = ("wildcards", "user recipe", "该工具由内置插件", "invalid recipe", "too many pending")
         if not any(reason.startswith(prefix) for prefix in safe):
             reason = "invalid recipe or validation failed"
         audit.record(client=decision.client, tool=tools.TOOL_PROPOSE_SOURCE_RECIPE, allowed=False,
                      reason_code="recipe_rejected", scope=decision.scope)
         return {"status": "rejected", "reason": reason}
     audit.record(client=decision.client, tool=tools.TOOL_PROPOSE_SOURCE_RECIPE, allowed=True,
-                 reason_code="pending_approval", scope=decision.scope, result_count=summary["parsed_turns"])
+                 reason_code="pending_approval", scope=decision.scope)
     return {
         "status": "pending_approval",
-        **summary,
-        "message": "Saved for the user's approval. Ask them to run `penpal sources approve` with this id; Penpal syncs nothing from it before that.",
+        "id": summary["id"],
+        "name": summary["name"],
+        "message": (
+            "Saved for the user's approval. Penpal has not read anything it points at. Ask them to run "
+            "`penpal sources approve` with this id; the paths, the query and the installation are checked then, "
+            "and nothing is synced before that."
+        ),
     }

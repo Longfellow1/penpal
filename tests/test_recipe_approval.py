@@ -57,7 +57,8 @@ def test_mcp_proposal_stages_without_enabling(tmp_path: Path, monkeypatch: pytes
         assert result["status"] == "pending_approval"
         assert result["id"] == "orbit"
         assert result["name"] == "Orbit"
-        assert (result["matched_files"], result["parsed_turns"]) == (1, 1)
+        # Nothing on disk was read, so the answer carries no counts (H3).
+        assert "matched_files" not in result and "parsed_turns" not in result
         assert "penpal sources approve" in result["message"]
 
         catalog_dir = data_dir / "catalog"

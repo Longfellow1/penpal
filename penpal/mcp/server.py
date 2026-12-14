@@ -100,7 +100,7 @@ COMMIT_DESCRIPTION = """Save settled facts, preferences, decisions or reusable p
 
 UPDATE_DESCRIPTION = """Change only a memory your tool wrote. action "correct" replaces it with a complete commit_memory item; "revoke" withdraws it; "invalidate" marks it as no longer true. New memories remain unconfirmed until the user runs `penpal memory confirm`; unconfirmed procedures are visible only to their authoring tool, and search results carry confirmed. Requires write access."""
 
-RECIPE_DESCRIPTION = """Teach Penpal to read the chat history of an AI tool it does not read yet. Inspect the tool's local storage yourself, then submit a recipe as TOML text. Penpal validates it deterministically; one that passes returns status pending_approval and is saved for the user, who enables it with `penpal sources approve <id>` (tell them). After approval it syncs incrementally with no model call. Requires write access.
+RECIPE_DESCRIPTION = """Teach Penpal to read the chat history of an AI tool it does not read yet. Inspect the tool's local storage yourself, then submit a recipe as TOML text. Penpal checks its format here and reads nothing it points at; one that passes returns status pending_approval and is saved for the user, who enables it with `penpal sources approve <id>` (tell them). The installation, path and dry-parse rules below are checked at that approval, so a recipe that breaks them is refused there. After approval it syncs incrementally with no model call. Requires write access.
 Format (example):
 id = "orbit"
 name = "Orbit"
