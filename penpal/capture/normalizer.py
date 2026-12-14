@@ -11,18 +11,9 @@ WINDOW_FOCUS_EVENT = "window_focus"
 WINDOW_TITLE_CHANGED_EVENT = "window_title_changed"
 WINDOW_HEARTBEAT_EVENT = "window_heartbeat"
 WINDOW_FOCUS_SESSION_EVENT = "window_focus_session"
-WINDOW_EVENT_TYPES = {
-    WINDOW_FOCUS_EVENT,
-    WINDOW_TITLE_CHANGED_EVENT,
-    WINDOW_HEARTBEAT_EVENT,
-    WINDOW_FOCUS_SESSION_EVENT,
-}
 WINDOW_SESSION_EVENT_TYPES = {
     WINDOW_FOCUS_EVENT,
     WINDOW_TITLE_CHANGED_EVENT,
-}
-WINDOW_PERSISTED_SESSION_EVENT_TYPES = {
-    WINDOW_FOCUS_SESSION_EVENT,
 }
 
 
@@ -34,18 +25,6 @@ def _hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
-def is_window_event_type(event_type: str) -> bool:
-    return event_type in WINDOW_EVENT_TYPES
-
-
-def is_window_session_event_type(event_type: str) -> bool:
-    return event_type in WINDOW_SESSION_EVENT_TYPES
-
-
-def is_window_persisted_session_event_type(event_type: str) -> bool:
-    return event_type in WINDOW_PERSISTED_SESSION_EVENT_TYPES
-
-
 def _semantic_weight_for(source: str) -> float:
     """Return semantic weight by source."""
     weights = {
@@ -53,7 +32,6 @@ def _semantic_weight_for(source: str) -> float:
         "manual": 1.0,
         "browser": 0.85,
         "browser_url": 1.0,
-        "browser_history": 0.9,
         "ax_text": 0.8,
         "ocr_text": 0.4,
         "window_focus_session": 0.2,

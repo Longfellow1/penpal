@@ -31,9 +31,6 @@ class BundleIntegrityCapability(Capability):
     def __init__(self, app_path: Path | None = None):
         self._app_path = app_path
 
-    def with_app_path(self, app_path: Path | None) -> "BundleIntegrityCapability":
-        return BundleIntegrityCapability(app_path=app_path)
-
     def _resolve_app_path(self) -> Path | None:
         if self._app_path is not None:
             return self._app_path

@@ -31,7 +31,6 @@ CAPTURE_SOURCES = frozenset(
         "ax_text",
         "browser",
         "browser_url",
-        "browser_history",
     }
 )
 

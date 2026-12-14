@@ -192,16 +192,6 @@ def _init_watchers(manager):
             supported_browsers=manager.config.browser_url.supported_browsers,
             emit_on_url_change_only=manager.config.browser_url.emit_on_url_change_only,
         )
-    if manager.config.browser_history.enabled:
-        from penpal.capture.watchers.browser_history import BrowserHistoryWatcher
-
-        manager._watchers["browser_history"] = BrowserHistoryWatcher(
-            manager._queue,
-            poll_interval_sec=manager.config.browser_history.poll_interval_sec,
-            enabled=manager.config.browser_history.enabled,
-            copy_to_cache=manager.config.browser_history.copy_to_cache,
-            browsers=manager.config.browser_history.browsers,
-        )
 
 
 def _start_camera_monitor(manager) -> None:

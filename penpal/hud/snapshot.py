@@ -28,7 +28,7 @@ GROUPS: tuple[tuple[str, tuple[str, str]], ...] = (
 SOURCE_GROUP: dict[str, str] = {
     "window": "live", "clipboard": "live", "keyboard_chunk": "live", "ax_text": "live",
     "idle": "live", "manual": "live",
-    "browser": "browser", "browser_url": "browser", "browser_history": "browser",
+    "browser": "browser", "browser_url": "browser",
     "chrome_history": "browser", "safari_history": "browser",
     "claude_code": "ai", "codex_cli": "ai",
     "zsh_history": "dev", "git_log": "dev", "markdown_vault": "dev",
@@ -42,7 +42,6 @@ SOURCE_LABELS: dict[str, tuple[str, str]] = {
     "manual": ("手动保存", "Manual Save"),
     "browser": ("浏览器标签页", "Browser Tabs"),
     "browser_url": ("当前网页地址", "Current URL"),
-    "browser_history": ("浏览器历史", "Browser History"),
     "chrome_history": ("Chrome 历史", "Chrome History"),
     "safari_history": ("Safari 历史", "Safari History"),
     "claude_code": ("Claude Code", "Claude Code"),

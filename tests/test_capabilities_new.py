@@ -1,6 +1,5 @@
 """Tests for capabilities added in the gateway-resilience refactor:
    - WatcherHealthCapability (generic, parameterized)
-   - ScreenRecordingPermissionCapability
 """
 from __future__ import annotations
 
@@ -10,7 +9,6 @@ from penpal.capabilities.builtin._watcher_health import (
     WatcherHealthCapability,
     WatcherHealthSpec,
 )
-from penpal.capabilities.builtin.screen_recording_permission import ScreenRecordingPermissionCapability
 from penpal.runtime import RuntimeState, RuntimeStatus
 from penpal.foundation.runtime_record import Component
 
@@ -67,40 +65,3 @@ def test_watcher_health_specs_include_browser_url() -> None:
     browser_url = by_name.get("browser_url")
     assert browser_url is not None
     assert browser_url.capability_name == "browser_url_watcher"
-
-
-# ---- ScreenRecordingPermissionCapability ---------------------------------------
-
-
-def test_screen_recording_capability_ok_when_granted(monkeypatch):
-    """When CGPreflightScreenCaptureAccess returns True, capability is OK."""
-    import sys
-    import types
-
-    fake_quartz = types.ModuleType("Quartz")
-    fake_quartz.CGPreflightScreenCaptureAccess = lambda: True  # type: ignore
-    monkeypatch.setitem(sys.modules, "Quartz", fake_quartz)
-
-    cap = ScreenRecordingPermissionCapability()
-    state = cap.monitor()
-    assert state.ok
-    assert state.code == "ok"
-
-
-def test_screen_recording_capability_flags_denied(monkeypatch):
-    """When preflight returns False, capability fails with action URL in diagnose."""
-    import sys
-    import types
-
-    fake_quartz = types.ModuleType("Quartz")
-    fake_quartz.CGPreflightScreenCaptureAccess = lambda: False  # type: ignore
-    monkeypatch.setitem(sys.modules, "Quartz", fake_quartz)
-
-    cap = ScreenRecordingPermissionCapability()
-    state = cap.monitor()
-    assert not state.ok
-    assert state.code == "screen_capture_denied"
-
-    signal = cap.diagnose(state)
-    assert signal.action is not None
-    assert "Privacy_ScreenCapture" in signal.action

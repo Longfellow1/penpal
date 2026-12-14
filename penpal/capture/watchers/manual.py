@@ -5,7 +5,7 @@ from penpal.capture.base import BaseWatcher
 class ManualWatcher(BaseWatcher):
     """
     ManualWatcher does not poll anything.
-    Events are injected via CaptureManager.save_manual() → queue.put().
+    `penpal save` writes manual notes to the store directly.
     The _run loop is a no-op keep-alive.
     """
     name = "manual"

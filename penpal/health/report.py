@@ -15,14 +15,3 @@ def write_health_report(path: Path, payload: dict[str, Any]) -> None:
     tmp_path = path.with_name(path.name + ".tmp")
     tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     tmp_path.replace(path)
-
-
-def read_health_report(path: Path = HEALTH_JSON_PATH) -> dict[str, Any]:
-    """Best-effort read of the health report. Returns {} on any failure."""
-    if not path.exists():
-        return {}
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
-    return payload if isinstance(payload, dict) else {}

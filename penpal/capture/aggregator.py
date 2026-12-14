@@ -119,6 +119,3 @@ class Aggregator:
         """Force-close current session with current time."""
         now = datetime.now(timezone.utc).isoformat()
         self._close_current(now)
-
-    def current_session(self) -> Optional[Session]:
-        return self._current_session
