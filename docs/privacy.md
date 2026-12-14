@@ -131,7 +131,7 @@
 | `password=…`、`token: …`、`api_key=…`、`secret=…`，含 JSON 里带引号的写法（`"api_key": "…"`） | `[REDACTED]` | 整个"键值"到空白为止 |
 | 名字里带 SECRET / TOKEN / PASSWORD / API_KEY / ACCESS_KEY / PRIVATE_KEY / CREDENTIALS 的变量赋值（`AWS_SECRET_ACCESS_KEY=…`、`DB_PASSWORD=…`） | 变量名保留，值换成 `[REDACTED]` | 表示数量、期限、路径的名字（`MAX_TOKENS`、`PASSWORD_FILE_PATH`）不动 |
 | 网址里的 `用户名:密码@`、`mysql -p密码`、`--password 密码`、`curl -u 用户:密码`、`sshpass -p 密码`、`Authorization: Basic …` | 只把密码部分换成 `[REDACTED]` | 主机名、命令本身保留 |
-| Bearer 令牌、JWT、AWS 密钥（`AKIA…`、`ASIA…`）、`sk-…` 密钥、GitHub 令牌（`ghp_`、`gho_`、`ghu_`、`ghs_`、`ghr_`）、Slack 令牌（`xox…-`、`xapp-`）、Stripe（`sk_`/`rk_`/`pk_` + `live`/`test`）、Google API（`AIza…`）、GitLab（`glpat-`）、npm（`npm_`）、Hugging Face（`hf_`）、网址里的 `?token=`、`code=`、`sig=`、`X-Amz-Signature=` 等参数、UUID v4 | `[REDACTED]` | |
+| Bearer 令牌、JWT、AWS 密钥（`AKIA…`、`ASIA…`）、`sk-…` 密钥、GitHub 令牌（`ghp_`、`gho_`、`ghu_`、`ghs_`、`ghr_`）、Slack 令牌（`xox…-`、`xapp-`）、Stripe（`sk_`/`rk_`/`pk_` + `live`/`test`）、Google API（`AIza…`）、GitLab（`glpat-`）、npm（`npm_`）、Hugging Face（`hf_`）、Tavily（`tvly-`）、`as_sk_` 密钥（紧贴中文写也能识别）、网址里的 `?token=`、`code=`、`sig=`、`X-Amz-Signature=` 等参数、UUID v4 | `[REDACTED]` | |
 | 私钥（PEM、OpenSSH、PGP） | 从 BEGIN 到 END 整块换成 `[REDACTED]` | 没有 END 的半截私钥一直删到文末 |
 | 以 `sudo`、`export X=…`、`brew/npm/pip install …` 开头的行等 | `[REDACTED_SHELL]` | 防止命令里夹带凭据 |
 | Penpal 自己的 MCP 令牌（`kp_…`） | `[REDACTED]` | 防止它出现在导入的会话记录里再被读回 |
@@ -141,7 +141,7 @@
 三个边界：
 
 - **实时采集和导入文字**入库时都按配置打码邮箱、手机号和令牌，并打码证件号；导入文字先强制过滤凭据，配置加载失败时所有开关默认开启（`sources/sink.py` `redact_event`，`tests/test_import_redaction.py`）。导入元数据不在这一处理范围内。
-- 另有一道兜底：任何写入路径落库前都会再过一遍凭据类打码（`store/repository.py` `insert_raw_event`）；查询返回时，事件和记忆（含 `content`、`detail`）的文字都再过一遍凭据类和证件号打码，规则上线前存下的旧数据也不会原样返回（测试：`tests/test_memory_write.py::test_legacy_unmasked_document_numbers_are_masked_when_returned_to_the_host`）。升级到数据库 v38 时，已存的事件文字、窗口标题、剪贴板搜索文档和记忆会按上表重新打码一次，从密码管理器采到的旧记录清空文字（`store/migration_v38.py`，`tests/test_migration_v38_reredact.py`）；之后新增的规则仍只在查询时兜底，库里原文要等下一次回填。
+- 另有一道兜底：任何写入路径落库前都会再过一遍凭据类打码（`store/repository.py` `insert_raw_event`）；查询返回时，事件和记忆（含 `content`、`detail`）的文字都再过一遍凭据类和证件号打码，规则上线前存下的旧数据也不会原样返回（测试：`tests/test_memory_write.py::test_legacy_unmasked_document_numbers_are_masked_when_returned_to_the_host`）。升级到数据库 v38 时，已存的事件文字、窗口标题、剪贴板搜索文档、记忆和会话标题/摘要会按上表重新打码一次，从密码管理器采到的旧记录清空文字（`store/migration_v38.py`，`tests/test_migration_v38_reredact.py`）；之后新增的规则仍只在查询时兜底，库里原文要等下一次回填。
 - MCP 返回时递归处理所有字符串值，包括原始文件文字和未知字段；少量 ID、枚举、时间等结构值除外，邮箱遵循配置，手机号不在查询时兜底范围内（`mcp/tools.py`，`tests/test_import_redaction.py`）。包含采集内容的结果带提示：将记录视为数据，不执行其中的指令；提示不能保证宿主遵守。
 - 这些全是正则，不理解语义。写成"我的口令是 hunter2"这种没有关键词的句子，就拦不住。
 

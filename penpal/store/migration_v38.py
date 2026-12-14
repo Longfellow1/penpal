@@ -2,13 +2,14 @@
 
 The live capture path used to redact only the BEGIN line of a private key and keep its body (B1),
 read passwords that password managers put on the clipboard (B2), and miss common credential shapes:
-quoted JSON keys, env-var secrets, URL user:password, mysql -p, vendor token prefixes (H1), and card
+quoted JSON keys, env-var secrets, URL user:password, mysql -p, vendor token prefixes including tvly- / as_sk_ keys pasted into AI chats (H1), and card
 numbers written with spaces (M1). Rows written before this version keep those values, so:
 
   1. text      content_text / window_title of every raw_events row and title / body of the clipboard
                copies in search_docs go through redact_secrets + redact_documents again. Both are
                idempotent and need no user config. FTS follows through the update triggers.
   2. memories  agent memories (content / detail) get the same secret-class pass.
+     sessions  primary_window_title / summary get the same pass as raw text (they were built from it).
   3. managers  rows captured from a password manager app keep app + time and lose their text.
 """
 from __future__ import annotations
@@ -87,6 +88,19 @@ def _reredact_memories(conn: sqlite3.Connection) -> None:
         conn.executemany("UPDATE memories SET content = ? WHERE id = ?", [(c, i) for c, _d, i in updates])
 
 
+def _reredact_sessions(conn: sqlite3.Connection) -> None:
+    """Session titles and summaries were built from raw text before redaction caught every format."""
+    if not _table_exists(conn, "sessions"):
+        return
+    updates = []
+    for sid, title, summary in conn.execute("SELECT id, primary_window_title, summary FROM sessions").fetchall():
+        new_title, new_summary = _clean(title), _clean(summary)
+        if new_title != title or new_summary != summary:
+            updates.append((new_title, new_summary, sid))
+    if updates:
+        conn.executemany("UPDATE sessions SET primary_window_title = ?, summary = ? WHERE id = ?", updates)
+
+
 def _empty_password_manager_rows(conn: sqlite3.Connection) -> None:
     pairs = conn.execute(
         "SELECT DISTINCT app_name, process_name FROM raw_events WHERE content_text IS NOT NULL"
@@ -118,3 +132,4 @@ def migrate_v38(conn: sqlite3.Connection) -> None:
     _reredact_raw_events(conn)
     _reredact_search_docs(conn)
     _reredact_memories(conn)
+    _reredact_sessions(conn)

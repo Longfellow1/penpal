@@ -90,9 +90,11 @@ _ENV_SECRET = (
     r"PRIVATE_KEY|CREDENTIALS?)[A-Z0-9_]*\s*[:=]\s*(?P<val>" + _SECRET_VALUE + r")"
 )
 # Vendor tokens with a fixed prefix: GitHub (gho_/ghu_/ghs_/ghr_), Slack (xox?-, xapp-), Stripe
-# secret/restricted/publishable keys, Google API keys, GitLab, npm, Hugging Face, AWS temporary keys.
+# secret/restricted/publishable keys, Google API keys, GitLab, npm, Hugging Face, AWS temporary keys,
+# Tavily (tvly-, tvly-dev-) and as_sk_ keys. The left edge is "no ASCII word character before", not \b,
+# so a key typed straight after Chinese text (密钥tvly-...) is still caught.
 _VENDOR_TOKEN = (
-    r"\b(?:gh[ousr]_[A-Za-z0-9]{30,}|xox[abeprs]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,}|"
+    r"(?<![A-Za-z0-9_])(?:tvly-(?:dev-|prod-)?[A-Za-z0-9]{16,}|as_sk_[A-Za-z0-9]{16,}|gh[ousr]_[A-Za-z0-9]{30,}|xox[abeprs]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,}|"
     r"(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{10,}|AIza[0-9A-Za-z_-]{35}|glpat-[0-9A-Za-z_-]{20,}|"
     r"npm_[A-Za-z0-9]{36}|hf_[A-Za-z0-9]{30,}|ASIA[0-9A-Z]{16})(?![A-Za-z0-9_-])"
 )

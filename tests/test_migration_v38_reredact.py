@@ -93,3 +93,39 @@ def test_v38_is_idempotent_and_leaves_clean_rows_alone(conn):
     conn.commit()
     assert _row(conn, dirty)[0] == after
     assert _row(conn, clean)[0] == "plain notes about tokens and passwords policy"
+
+
+def test_v38_redacts_bare_api_keys_already_stored_everywhere_they_landed(conn):
+    """Keys pasted into AI chats (tvly-, as_sk_, sk-) were stored raw before; v38 cleans every copy."""
+    tavily, as_sk, openai = "tvly-EXAMPLEexample00000", "as_sk_EXAMPLEexample00000", "sk-EXAMPLEexample0000example"
+    turn = _old_row(conn, "ai_tools", f"用 {tavily} 搜一下，备用 {as_sk}，还有 {openai}")
+    conn.execute(
+        "INSERT INTO search_docs(ref_type, ref_id, title, body, created_at) VALUES ('raw_event', ?, ?, ?, '2026-12-01')",
+        (turn, f"key {tavily}", f"body {as_sk}"),
+    )
+    conn.execute(
+        "INSERT INTO memories(type, content, scope, source_tool, evidence_ids, buckets, content_hash, valid_from,"
+        " status, created_at, confidence, source) VALUES ('fact', ?, 'global', 'agy', '[]', '[\"Work\"]', 'h1',"
+        " '2026-12-01', 'active', '2026-12-01', 1.0, 'mcp')",
+        (f"the tavily key is {tavily}",),
+    )
+    conn.execute(
+        "INSERT INTO sessions(id, started_at, ended_at, app_name, primary_window_title, summary, created_at,"
+        " updated_at) VALUES ('s1', '2026-12-01', '2026-12-01', 'agy', ?, ?, '2026-12-01', '2026-12-01')",
+        (f"chat {as_sk}", f"pasted {tavily}"),
+    )
+    conn.commit()
+
+    migrate_v38(conn)
+    conn.commit()
+
+    dump = "\n".join(
+        str(v)
+        for table in ("raw_events", "search_docs", "memories", "sessions")
+        for row in conn.execute(f"SELECT * FROM {table}").fetchall()
+        for v in tuple(row)
+    )
+    for secret in ("EXAMPLEexample00000", "EXAMPLEexample0000example"):
+        assert secret not in dump
+    assert _fts_hits(conn, "EXAMPLEexample00000") == 0
+    assert "搜一下" in _row(conn, turn)[0]
