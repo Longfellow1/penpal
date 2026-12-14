@@ -174,6 +174,42 @@ def is_app_chrome(content: str, window_title: str | None, app_name: str | None) 
     return bool(app and content == app)
 
 
+# Password managers are never captured, whatever the user's blacklist says (review B2): a config that
+# lists its own blacklist replaces the defaults, and that must not re-open these apps.
+PASSWORD_MANAGER_BUNDLE_IDS = frozenset({
+    "com.apple.passwords",
+    "com.apple.keychainaccess",
+    "com.1password.1password",
+    "com.agilebits.onepassword7",
+    "com.agilebits.onepassword-osx",
+    "com.agilebits.onepassword4",
+    "com.bitwarden.desktop",
+    "org.keepassxc.keepassxc",
+    "com.dashlane.mac",
+    "com.lastpass.lp",
+    "me.proton.pass.electron",
+    "in.sinew.enpass-desktop",
+    "com.markmcguill.strongbox.mac",
+})
+# Brand names, matched as a substring of the app name ("1Password 7").
+_PASSWORD_MANAGER_BRANDS = (
+    "1password", "bitwarden", "keepassxc", "keepass", "proton pass", "enpass", "strongbox",
+    "dashlane", "lastpass", "keychain access", "钥匙串访问",
+)
+# Generic names, matched as the whole app name: Apple's Passwords app is "密码" in Chinese.
+_PASSWORD_MANAGER_EXACT_NAMES = frozenset({"passwords", "密码", "密碼"})
+
+
+def is_password_manager(app_name: str | None, process_name: str | None = None) -> bool:
+    bundle = str(process_name or "").strip().casefold()
+    if bundle and bundle in PASSWORD_MANAGER_BUNDLE_IDS:
+        return True
+    name = str(app_name or "").strip().casefold()
+    if not name:
+        return False
+    return name in _PASSWORD_MANAGER_EXACT_NAMES or any(b in name for b in _PASSWORD_MANAGER_BRANDS)
+
+
 def is_blacklisted_app(
     app_name: str | None,
     process_name: str | None,

@@ -39,7 +39,7 @@ def memory_hits(token, client, *keywords):
 def test_migration_backfills_pre_v37_and_is_idempotent(monkeypatch):
     conn = sqlite3.connect(":memory:")
     with monkeypatch.context() as patch:
-        patch.setattr(migrations, "MIGRATIONS", migrations.MIGRATIONS[:-1])
+        patch.setattr(migrations, "MIGRATIONS", migrations.MIGRATIONS[: migrations.MIGRATIONS.index(migrate_v37)])
         migrations.run_migrations(conn)
     for source in ("host", "memmy"):
         conn.execute("""INSERT INTO memories(type, content, scope, source_tool, evidence_ids, buckets,

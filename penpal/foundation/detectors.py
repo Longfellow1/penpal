@@ -35,8 +35,14 @@ def enough_digits(number: str) -> bool:
     return sum(c.isdigit() for c in number) >= 5
 
 
+def card_number_valid(number: str) -> bool:
+    """16-19 digits once spaces / dashes are removed, and the Luhn check holds."""
+    digits = number.replace(" ", "").replace("-", "")
+    return 16 <= len(digits) <= 19 and luhn_valid(digits)
+
+
 # A match is redacted only if its checksum holds: keeps timestamps / order ids out of the net.
-VALIDATORS = {"id_card": valid_id_card, "bank_card": luhn_valid, "passport_context": enough_digits}
+VALIDATORS = {"id_card": valid_id_card, "bank_card": card_number_valid, "passport_context": enough_digits}
 REPLACEMENTS = {
     "id_card": "[ID_CARD]",
     "bank_card": "[BANK_CARD]",
@@ -62,28 +68,96 @@ _DOC_KEYWORD = (
 )
 _DOC_LINK = r"(?:[\s:：#＃=]|是|为|為|(?i:is)\b){0,4}"
 
+# Unicode letters for email local parts (Latin with accents, Greek, Cyrillic). CJK is left out on
+# purpose: "邮箱是alice@x.com" must keep "邮箱是" readable.
+EMAIL_LOCAL_CHARS = r"A-Za-z0-9_.+\-À-ɏͰ-ϿЀ-ӿ"
+
+# Secret values: a quoted string, or a run up to whitespace. Shared by the key=value rules.
+_SECRET_VALUE = r"""(?:"[^"\n]*"|'[^'\n]*'|[^\s"']+)"""
+_SECRET_KEYWORDS = (
+    r"(?:api[_-]?key|access[_-]?key|secret(?:[_-]?key)?|client[_-]?secret|"
+    r"(?:access|refresh|auth|id)[_-]?token|token|password|passwd|pwd)"
+)
+# Variable names that hold credentials (AWS_SECRET_ACCESS_KEY, DB_PASSWORD, github_token): the name stays,
+# the value goes. Names that hold a limit, a count or a location are left alone (MAX_TOKENS,
+# PASSWORD_FILE_PATH, token_count). Case-insensitive, like the rest of the key = value rules.
+_ENV_NOT_SECRET = (
+    r"(?![A-Z0-9_]*(?:TOKENS|_COUNT|_LIMIT|_SIZE|_LEN|_LENGTH|_TTL|_TIMEOUT|_FILE|_PATH|_DIR|_URL|"
+    r"_ENDPOINT|_EXPIR[A-Z]*|_NAME|_TYPE|_HEADER|_MIN|_MAX)\b)"
+)
+_ENV_SECRET = (
+    r"(?i)\b" + _ENV_NOT_SECRET + r"[A-Z][A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|ACCESS_KEY|"
+    r"PRIVATE_KEY|CREDENTIALS?)[A-Z0-9_]*\s*[:=]\s*(?P<val>" + _SECRET_VALUE + r")"
+)
+# Vendor tokens with a fixed prefix: GitHub (gho_/ghu_/ghs_/ghr_), Slack (xox?-, xapp-), Stripe
+# secret/restricted/publishable keys, Google API keys, GitLab, npm, Hugging Face, AWS temporary keys.
+_VENDOR_TOKEN = (
+    r"\b(?:gh[ousr]_[A-Za-z0-9]{30,}|xox[abeprs]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,}|"
+    r"(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{10,}|AIza[0-9A-Za-z_-]{35}|glpat-[0-9A-Za-z_-]{20,}|"
+    r"npm_[A-Za-z0-9]{36}|hf_[A-Za-z0-9]{30,}|ASIA[0-9A-Z]{16})(?![A-Za-z0-9_-])"
+)
+# Passwords on a command line: mysql -pSECRET, --password SECRET, curl -u user:SECRET, sshpass -p SECRET.
+_CLI_PASSWORD = (
+    r"(?:\b(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)\b[^\n]*?\s-p(?P<val>[^\s-]\S*)"
+    r"|--password[ \t]+(?P<val2>[^\s-]\S*)"
+    r"|\bcurl\b[^\n]*?\s(?:-u|--user)[ \t]+[^\s:]+:(?P<val3>\S+)"
+    r"|\bsshpass[ \t]+-p[ \t]*(?P<val4>\S+))"
+)
+# user:password@host in any URL (postgres://, https://, redis://). The host stays readable.
+_URL_USERINFO = r"(?<=//)[^/\s:@\[\]]+:[^@\s/]+(?=@)"
+_BASIC_AUTH = (
+    r"(?i:authorization)\s*:\s*(?i:basic)\s+(?P<val>[A-Za-z0-9+/]{8,}={0,2})"
+    r"|\bBasic[ \t]+(?P<val2>(?=[A-Za-z0-9+/]*[0-9+/=])[A-Za-z0-9+/]{16,}={0,2})"
+)
+_URL_SECRET_PARAMS = (
+    r"(?:token|key|secret|password|access_token|refresh_token|id_token|client_secret|api_?key|"
+    r"code|sig|signature|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|"
+    r"X-Goog-Signature|X-Goog-Credential)"
+)
+# Private key blocks: PEM ("-----BEGIN RSA PRIVATE KEY-----") and PGP ("-----BEGIN PGP PRIVATE KEY BLOCK-----").
+PRIVATE_KEY_HEADER = r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
+
 # Compiled patterns
 PATTERNS: dict[str, re.Pattern] = {
-    "email": re.compile(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+"),
-    "phone_cn": re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"),
+    "email": re.compile(r"[" + EMAIL_LOCAL_CHARS + r"]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+"),
+    # Mainland mobile numbers, with an optional +86 / 0086 prefix and space / dash grouping (3-4-4).
+    "phone_cn": re.compile(r"(?<!\d)(?:(?:\+|00)86[ -]?)?1[3-9]\d(?:[ -]?\d{4}){2}(?!\d)"),
     # \b never matches next to CJK (CJK counts as \w), so use digit lookarounds like phone_cn.
     "id_card": re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)"),
-    "bank_card": re.compile(r"(?<!\d)\d{16,19}(?!\d)"),
+    # Card numbers: a 16-19 digit run, or groups of four split by spaces / dashes (checked with Luhn).
+    "bank_card": re.compile(r"(?<![\d-])(?:\d{16,19}|\d{4}(?:[ -]\d{4}){3}(?:[ -]?\d{1,3})?)(?![\d-])"),
     "passport": re.compile(_DOC_BEFORE + _DOC_NUMBER + _DOC_AFTER),
     # Only the "num" group is redacted, so the keyword stays readable: "护照号是[PASSPORT]".
     "passport_context": re.compile(_DOC_KEYWORD + _DOC_LINK + r"(?P<num>[A-Za-z0-9]{6,12})" + _DOC_AFTER),
-    "api_key": re.compile(r"(?i)(api[_-]?key|token|secret|password|passwd|pwd)\s*[:=]\s*\S+"),
+    # key = value and "key": "value" (JSON / YAML / Python dicts); the whole pair is redacted.
+    # A keyword inside a longer name (DB_PASSWORD) is env_secret's, which keeps the name readable.
+    "api_key": re.compile(r"(?i)(?<![A-Za-z0-9_])" + _SECRET_KEYWORDS + r"""["']?\s*[:=]\s*""" + _SECRET_VALUE),
+    "env_secret": re.compile(_ENV_SECRET),
     "bearer_token": re.compile(r"(?i)bearer\s+[A-Za-z0-9\-._~+/]+=*"),
+    "basic_auth": re.compile(_BASIC_AUTH),
     "jwt": re.compile(r"eyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+"),
     "aws_key": re.compile(r"AKIA[0-9A-Z]{16}"),
-    "url_token": re.compile(r"[?&](token|key|secret|password|access_token)=[^&\s]+"),
-    "private_key": re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    "url_token": re.compile(r"[?&]" + _URL_SECRET_PARAMS + r"=[^&\s#]+"),
+    "url_userinfo": re.compile(_URL_USERINFO),
+    "cli_password": re.compile(_CLI_PASSWORD),
+    "private_key": re.compile(PRIVATE_KEY_HEADER),
     # Enhanced patterns for high-severity secrets
     "uuid_v4": re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"),
     "openai_key": re.compile(r"(?i)sk-[A-Za-z0-9_-]{15,}"),
     "github_pat": re.compile(r"\b(ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{35,})\b"),
     "slack_token": re.compile(r"\bxox[abpr]-[A-Za-z0-9_-]{10,}\b"),
+    "vendor_token": re.compile(_VENDOR_TOKEN),
 }
+
+# Named groups that hold the part to redact; the rest of the match (a key name, a command) stays.
+_VALUE_GROUPS = ("num", "val", "val2", "val3", "val4")
+
+
+def _redaction_span(m: re.Match) -> tuple[int, int]:
+    for name in _VALUE_GROUPS:
+        if name in m.re.groupindex and m.group(name) is not None:
+            return m.span(name)
+    return m.span()
 
 
 def detect(text: str, enabled: dict[str, bool] | None = None) -> list[Detection]:
@@ -94,7 +168,7 @@ def detect(text: str, enabled: dict[str, bool] | None = None) -> list[Detection]
             continue
         check = VALIDATORS.get(name)
         for m in pattern.finditer(text):
-            start, end = m.span("num") if "num" in pattern.groupindex else m.span()
+            start, end = _redaction_span(m)
             if check is not None and not check(text[start:end]):
                 continue
             results.append(

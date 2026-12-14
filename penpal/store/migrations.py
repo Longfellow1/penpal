@@ -20,10 +20,11 @@ from penpal.store.migration_v34 import migrate_v34
 from penpal.store.migration_v35 import migrate_v35
 from penpal.store.migration_v36 import migrate_v36
 from penpal.store.migration_v37 import migrate_v37
+from penpal.store.migration_v38 import migrate_v38
 
 LOGGER = logging.getLogger("penpal.store.migrations")
 
-SCHEMA_VERSION = 37
+SCHEMA_VERSION = 38
 
 MIGRATIONS = [
     # v1
@@ -258,6 +259,8 @@ MIGRATIONS = [
     migrate_v35,
     migrate_v36,
     migrate_v37,
+    # v38 — pre-release privacy fixes: stored text redacted again, password-manager rows emptied (see migration_v38).
+    migrate_v38,
 ]
 
 

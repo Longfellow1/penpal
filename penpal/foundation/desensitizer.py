@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from penpal.foundation.detectors import PATTERNS, detect
+from penpal.foundation.detectors import EMAIL_LOCAL_CHARS, PATTERNS, PRIVATE_KEY_HEADER, detect
 
 # Email masking keeps the domain (useful for "which company / service") and drops the local part:
 # alice.w@gmail.com -> ***@gmail.com. Already-masked "***@x.com" does not match the pattern (the
@@ -12,7 +12,7 @@ from penpal.foundation.detectors import PATTERNS, detect
 EMAIL_MASK_PREFIX = "***@"
 # Service accounts, not people: "git@github.com:org/repo.git" SSH remotes must stay usable.
 _SERVICE_LOCAL_PARTS = frozenset({"git"})
-_EMAIL = re.compile(r"([a-zA-Z0-9_.+-]+)@([a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)")
+_EMAIL = re.compile(r"([" + EMAIL_LOCAL_CHARS + r"]+)@([a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)")
 
 
 def _mask_email_match(m: re.Match) -> str:
@@ -47,6 +47,24 @@ def _redact_shell_lines(text: str) -> str:
     return redacted
 
 
+# The detector only matches the BEGIN line; swallow the whole block (PEM and PGP), up to its END line
+# or, for a truncated paste, the end of the text.
+_PEM_BLOCK = re.compile(
+    PRIVATE_KEY_HEADER + r".*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\Z)", re.DOTALL
+)
+# Rows stored before the live path swallowed whole blocks kept "[REDACTED]" + the key body + the END
+# line. Without its BEGIN line such a body is recognised by the END line: the base64 lines above it go.
+_PEM_TAIL = re.compile(
+    r"(?m)(?:^[ \t]*[A-Za-z0-9+/=]{4,}[ \t]*\r?\n|^[ \t]*\r?\n|^[A-Za-z][A-Za-z-]*: .*\r?\n)*"
+    r"^[ \t]*-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
+)
+
+
+def _redact_key_blocks(text: str) -> str:
+    text = _PEM_BLOCK.sub("[REDACTED]", text)
+    return _PEM_TAIL.sub("[REDACTED]", text)
+
+
 def desensitize(text: str, redact_emails: bool = True, redact_phones: bool = True, redact_tokens: bool = True,
                 redact_shell: bool = True) -> str:
     """Replace sensitive patterns with [REDACTED] / labelled placeholders; emails become ***@domain.
@@ -55,6 +73,9 @@ def desensitize(text: str, redact_emails: bool = True, redact_phones: bool = Tru
     text. Imported chats and git history keep their commands (secrets inside them are still masked)."""
     if not text:
         return text
+    if redact_tokens:
+        # Before anything else: the detector below sees only the BEGIN line, so the key body would survive.
+        text = _redact_key_blocks(text)
     if redact_shell:
         text = _redact_shell_lines(text)
     if redact_emails:
@@ -76,6 +97,11 @@ def desensitize(text: str, redact_emails: bool = True, redact_phones: bool = Tru
         "openai_key": redact_tokens,
         "github_pat": redact_tokens,
         "slack_token": redact_tokens,
+        "env_secret": redact_tokens,
+        "basic_auth": redact_tokens,
+        "url_userinfo": redact_tokens,
+        "cli_password": redact_tokens,
+        "vendor_token": redact_tokens,
     }
     detections = detect(text, enabled)
     if not detections:
@@ -140,12 +166,9 @@ def truncate(text: str, max_length: int) -> str:
 _SECRET_PATTERNS = frozenset({
     "api_key", "bearer_token", "jwt", "aws_key", "url_token",
     "private_key", "openai_key", "github_pat", "slack_token",
+    "env_secret", "basic_auth", "url_userinfo", "cli_password", "vendor_token",
 })
 _ENABLED_SECRETS = {name: name in _SECRET_PATTERNS for name in PATTERNS}
-# The detector only matches the PEM header line; swallow the whole block.
-_PEM_BLOCK = re.compile(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.DOTALL
-)
 
 
 # Penpal's own MCP tokens ("kp_" + token_urlsafe(32)). They end up in host transcripts
@@ -156,7 +179,7 @@ _PENPAL_TOKEN = re.compile(r"\bkp_[A-Za-z0-9_-]{32,}")
 def redact_secrets(text: str) -> str:
     if not text:
         return text
-    text = _PEM_BLOCK.sub("[REDACTED]", text)
+    text = _redact_key_blocks(text)
     text = _PENPAL_TOKEN.sub("[REDACTED]", text)
     detections = detect(text, _ENABLED_SECRETS)
     if not detections:
