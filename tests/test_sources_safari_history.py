@@ -63,14 +63,14 @@ def test_safari_read_uses_temp_copy_and_maps_event(monkeypatch, tmp_path: Path) 
     source = SafariHistorySource()
     instance = DataSourceInstance(plugin="safari_history", locator=str(history.resolve()), label="Safari")
 
-    original_copy2 = __import__("shutil").copy2
+    original_copy = __import__("shutil").copyfile
     copied: list[tuple[str, str]] = []
 
-    def tracking_copy2(src, dst, *args, **kwargs):
+    def tracking_copy(src, dst, *args, **kwargs):
         copied.append((str(src), str(dst)))
-        return original_copy2(src, dst, *args, **kwargs)
+        return original_copy(src, dst, *args, **kwargs)
 
-    monkeypatch.setattr("penpal.sources.plugins.safari_history.shutil.copy2", tracking_copy2)
+    monkeypatch.setattr("penpal.sources.sqlite_snapshot.shutil.copyfile", tracking_copy)
 
     events = list(
         source.read(
@@ -80,7 +80,7 @@ def test_safari_read_uses_temp_copy_and_maps_event(monkeypatch, tmp_path: Path) 
         )
     )
 
-    assert copied
+    assert copied and all(dst != src for src, dst in copied)  # read from a private copy, never in place
     assert len(events) == 1
     event = events[0]
     assert event.source == "safari_history"

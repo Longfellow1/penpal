@@ -238,7 +238,7 @@ def _raw_event_count() -> int:
 def test_wake_rescan_plus_reimport_adds_no_duplicate_rows():
     reads: list[str] = []
 
-    def fake_read_all(since, until, *, source, persist_raw_events):
+    def fake_read_all(since, until, *, source, persist_raw_events, failures=None):
         # The same upstream records every time: first read, then the post-wake rescan re-imports them.
         reads.append(source)
         for n in range(3):

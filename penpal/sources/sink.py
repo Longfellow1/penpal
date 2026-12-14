@@ -71,8 +71,17 @@ def redact_event(event: SemanticEvent) -> SemanticEvent:
     return replace(event, intent=intent)
 
 
-def persist_semantic_event(event: SemanticEvent, *, async_named_entities: bool = True) -> int:
+class SourceWritesBlocked(RuntimeError):
+    """The source was paused or switched off while its events were being stored (review M5)."""
+
+
+def persist_semantic_event(
+    event: SemanticEvent, *, async_named_entities: bool = True, raise_when_blocked: bool = False
+) -> int:
     if not source_writes_allowed(event.source):  # paused or switched off (#28)
+        if raise_when_blocked:
+            # Scans and imports must not commit a cursor past events that were never stored.
+            raise SourceWritesBlocked(event.source)
         return 0
     event = redact_event(event)
     source_id = None

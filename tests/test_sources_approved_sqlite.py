@@ -213,7 +213,7 @@ def test_read_kv_json_blob_reads_all_kv_tables(tmp_path: Path) -> None:
     assert "Cursor:cursorDiskKV:bubble:1" in by_artifact
 
 
-def test_read_uses_tempfile_copy2(monkeypatch, tmp_path: Path) -> None:
+def test_read_uses_a_private_copy(monkeypatch, tmp_path: Path) -> None:
     in_window = int(datetime(2026, 4, 28, 1, 30, tzinfo=timezone.utc).timestamp())
     db_path = tmp_path / "copy2.db"
     _make_db(
@@ -229,14 +229,14 @@ def test_read_uses_tempfile_copy2(monkeypatch, tmp_path: Path) -> None:
     source = ApprovedSqliteSource(approval_store=store)
     instance = source.discover()[0]
 
-    original_copy2 = __import__("shutil").copy2
+    original_copy = __import__("shutil").copyfile
     copied: list[tuple[str, str]] = []
 
-    def tracking_copy2(src, dst, *args, **kwargs):
+    def tracking_copy(src, dst, *args, **kwargs):
         copied.append((str(src), str(dst)))
-        return original_copy2(src, dst, *args, **kwargs)
+        return original_copy(src, dst, *args, **kwargs)
 
-    monkeypatch.setattr("penpal.sources.plugins.approved_sqlite.shutil.copy2", tracking_copy2)
+    monkeypatch.setattr("penpal.sources.sqlite_snapshot.shutil.copyfile", tracking_copy)
 
     events = list(
         source.read(
@@ -246,7 +246,7 @@ def test_read_uses_tempfile_copy2(monkeypatch, tmp_path: Path) -> None:
         )
     )
 
-    assert copied
+    assert copied and all(dst != src for src, dst in copied)  # read from a private copy, never in place
     assert len(events) == 1
 
 

@@ -38,6 +38,7 @@ STATE_RUNNING = "running"
 STATE_DONE = "done"
 STATE_INTERRUPTED = "interrupted"
 STATE_FAILED = "failed"
+READ_ERROR = "read_error"  # ImportResult.reason when part of the source could not be read
 _RESUMABLE_STATES = frozenset({STATE_RUNNING, STATE_INTERRUPTED, STATE_FAILED})
 
 
@@ -45,7 +46,7 @@ _RESUMABLE_STATES = frozenset({STATE_RUNNING, STATE_INTERRUPTED, STATE_FAILED})
 class ImportResult:
     source: str
     status: str  # "done" | "failed" | "skipped" (reason set) | "interrupted" (raised out of import_source)
-    reason: str | None = None  # skip cause: an availability reason code, or "switched_off"
+    reason: str | None = None  # skip cause (availability code or "switched_off"), or READ_ERROR on a failed read
     batches: int = 0  # batches stored and committed in this run
     events: int = 0  # events handed to storage in this run
     resumed: bool = False  # an earlier run stopped here, so this run continued from its saved cursor
@@ -77,7 +78,8 @@ def import_source(
     result = ImportResult(source=name, status=STATE_RUNNING, resumed=resumed)
     cleaning_config = load_cleaning_config()
     deny_hosts = Config.load().privacy.url_deny_hosts
-    stream = _accepted_events(plugin, since, until, cleaning_config, deny_hosts)
+    read_errors: list[str] = []
+    stream = _accepted_events(plugin, since, until, cleaning_config, deny_hosts, read_errors)
     _save_progress(result, STATE_RUNNING)
 
     try:
@@ -89,7 +91,7 @@ def import_source(
             failed = False
             for event in batch:
                 try:
-                    persist_semantic_event(event)
+                    persist_semantic_event(event, raise_when_blocked=True)
                 except Exception as exc:
                     LOGGER.warning("import persist failed source=%s ref=%s: %s", name, event.raw_ref, exc)
                     failed = True
@@ -109,6 +111,12 @@ def import_source(
         _save_progress(result, STATE_INTERRUPTED)
         raise
 
+    if read_errors:
+        _commit(plugin, failed=True)
+        result.status = STATE_FAILED
+        result.reason = READ_ERROR
+        _save_progress(result, STATE_FAILED)
+        return result
     result.status = STATE_DONE
     _save_progress(result, STATE_DONE)
     return result
@@ -143,7 +151,12 @@ def _probe(plugin: DataSource) -> Availability:
 
 
 def _accepted_events(
-    plugin: DataSource, since: datetime, until: datetime, cleaning_config, deny_hosts: list[str]
+    plugin: DataSource,
+    since: datetime,
+    until: datetime,
+    cleaning_config,
+    deny_hosts: list[str],
+    read_errors: list[str],
 ) -> Iterator[SemanticEvent]:
     # Pulled lazily: islice stops this generator right after the last accepted event of a batch, so a
     # live cursor is never ahead of the events that were handed to storage.
@@ -152,10 +165,16 @@ def _accepted_events(
             stream = plugin.read(instance, since, until)
         except Exception as exc:  # pragma: no cover - defensive
             LOGGER.warning("read setup failed for %s (%s): %s", plugin.name, instance.locator, exc)
+            read_errors.append(instance.locator)
             continue
-        for event in stream:
-            if accept_event(plugin.name, event, cleaning_config, deny_hosts):
-                yield event
+        try:
+            for event in stream:
+                if accept_event(plugin.name, event, cleaning_config, deny_hosts):
+                    yield event
+        except Exception as exc:
+            # An unreadable database used to look like an empty one (H6); report it instead.
+            LOGGER.warning("read stream failed for %s (%s): %s", plugin.name, instance.locator, exc)
+            read_errors.append(instance.locator)
 
 
 def _dedup_batch(batch: list[SemanticEvent], cleaning_config) -> list[SemanticEvent]:

@@ -86,11 +86,11 @@ def test_zsh_reads_metafied_chinese_and_strips_continuation(tmp_path):
     events = list(src.read(inst, datetime(2000, 1, 1, tzinfo=timezone.utc), datetime(2999, 1, 1, tzinfo=timezone.utc)))
     intents = [e.intent for e in events]
     assert "git commit -m '修复登录问题'" in intents
-    assert "echo first" in intents                       # trailing continuation backslash removed
+    assert "echo first \nsecond line of the command" in intents  # continuation joined, backslash removed (H7)
     assert not any("�" in i for i in intents)       # no mojibake / replacement characters
 
 
-def test_zsh_first_sync_reads_whole_file_then_only_the_window(tmp_path):
+def test_zsh_first_sync_reads_whole_file_then_only_new_lines(tmp_path):
     path = _zsh_history(tmp_path, [
         b": 1000000000:0;echo ancient command\n",
         b": 1774855916:0;echo recent command\n",
@@ -104,7 +104,12 @@ def test_zsh_first_sync_reads_whole_file_then_only_the_window(tmp_path):
     assert first == ["echo ancient command", "echo recent command"]  # no cursor yet: full re-read
     src.commit_cursors()
     second = [e.intent for e in src.read(inst, since, until)]
-    assert second == ["echo recent command"]                          # cursor set: normal window
+    assert second == []                                               # cursor set: nothing new written
+    src.commit_cursors()
+    with path.open("ab") as handle:                                   # a shell exits and writes an older command
+        handle.write(b": 1000000001:0;echo late command\n")
+    third = [e.intent for e in src.read(inst, since, until)]
+    assert third == ["echo late command"]                             # new bytes are read whatever their time (H7)
 
 
 def test_zsh_resync_is_idempotent_through_the_registry(tmp_path):
