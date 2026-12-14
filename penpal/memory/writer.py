@@ -86,14 +86,22 @@ def writable_target(conn, raw, grant):
     return row
 
 
+# A memory is one short line shown to every connected AI that can see it; evidence carries the rest.
+MAX_CONTENT_CHARS = 500
+MAX_ITEMS_PER_CALL = 20
+
+
 def commit_one(conn, item, grant):
     if not isinstance(item, dict):
         raise ValueError("each item must be an object")
     kind, content, scope = item.get("type"), item.get("content"), item.get("scope")
     if kind not in ("fact", "preference", "decision", "procedure") or scope not in ("global", "project"):
         raise ValueError("invalid type or scope")
-    if not isinstance(content, str) or not content.strip() or '\n' in content or '\r' in content:
+    # splitlines() also breaks on \v, \f, \x1c-\x1e, \x85, \u2028 and \u2029, which renderers show as new lines.
+    if not isinstance(content, str) or not content.strip() or len(content.splitlines()) != 1:
         raise ValueError("content must be one non-empty line")
+    if len(content) > MAX_CONTENT_CHARS:
+        raise ValueError(f"content is longer than {MAX_CONTENT_CHARS} characters; save the gist and cite evidence_ids")
     if redact_secrets(content) != content:
         raise ValueError("content contains a secret")
     content = desensitize(content.strip())
