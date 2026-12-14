@@ -2,23 +2,12 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Callable, Protocol
+from typing import Callable
 
 from penpal.capture.watchers.window import _get_frontmost_app
 
 import logging
 logger = logging.getLogger(__name__)
-
-
-class KeyboardInputSource(Protocol):
-    def start(self, callback: Callable[..., None]) -> bool:
-        ...
-
-    def stop(self) -> None:
-        ...
-
-    def health(self) -> dict:
-        ...
 
 
 def build_keyboard_input_source():

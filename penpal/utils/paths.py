@@ -389,9 +389,5 @@ def get_legacy_venv_dir() -> Path:
     return _guard_penpal_path(Path.home() / ".keypulse" / "venv")
 
 
-def get_ax_spike_dir() -> Path:
-    return _guard_penpal_path(Path.home() / ".penpal" / "spike")
-
-
 def get_wechat_authorization_path() -> Path:
     return _guard_penpal_path(Path.home() / ".penpal" / "wechat-authorized")

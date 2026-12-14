@@ -6,7 +6,6 @@ import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
 
 from penpal.capabilities.base import (
     CAPABILITY_ERROR_CODE,
@@ -102,15 +101,6 @@ class CapabilityRegistry:
             return Signal(level="ok", label="正常", hint="", action=None)
         return chosen.signal
 
-    def find_capability_for_code(self, code: str, *, names: set[str] | None = None) -> Capability | None:
-        for cap in self._caps.values():
-            if names is not None and cap.name not in names:
-                continue
-            error_codes = getattr(cap, "error_codes", None)
-            if isinstance(error_codes, set) and code in error_codes:
-                return cap
-        return None
-
     def get(self, name: str) -> Capability:
         if name not in self._caps:
             raise KeyError(f"capability not found: {name}")
@@ -134,8 +124,3 @@ def get_default_registry() -> CapabilityRegistry:
     if _default_registry is None:
         _default_registry = build_default_registry()
     return _default_registry
-
-
-def set_default_registry_for_tests(registry: Optional[CapabilityRegistry]) -> None:
-    global _default_registry
-    _default_registry = registry

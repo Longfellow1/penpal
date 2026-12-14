@@ -39,7 +39,7 @@ def _load_config(config_path: str | None) -> tuple[Config, bool]:
 
 def _watcher_names(cfg: Config) -> list[str]:
     names: list[str] = []
-    for field_name in ("window", "clipboard", "idle", "manual", "browser", "browser_url", "ax_text", "ocr"):
+    for field_name in ("window", "clipboard", "idle", "manual", "browser", "browser_url", "ax_text"):
         if bool(getattr(cfg.watchers, field_name, False)):
             names.append(field_name)
     return names

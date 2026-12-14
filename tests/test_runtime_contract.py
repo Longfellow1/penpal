@@ -302,7 +302,6 @@ def test_isolated_path_guard_covers_penpal_path_getters(monkeypatch, tmp_path):
         paths.get_hud_record_path,
         paths.get_apps_dir,
         paths.get_legacy_venv_dir,
-        paths.get_ax_spike_dir,
         paths.get_wechat_authorization_path,
     )
     for getter in getters:

@@ -40,7 +40,6 @@ ignore_imports =
     # These capability probes directly check macOS permissions and runtime availability.
     penpal.capabilities.builtin.accessibility_permission -> ApplicationServices
     penpal.capabilities.builtin.appkit_runtime -> AppKit
-    penpal.capabilities.builtin.screen_recording_permission -> Quartz
 
 [importlinter:contract:capture-below-capabilities]
 name = capture must not import capabilities (capabilities -> capture is one-way; no cycle)

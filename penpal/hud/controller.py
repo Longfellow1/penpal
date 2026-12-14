@@ -81,9 +81,6 @@ class HudModelWorker:
         badge = model["tabs"][0].get("badge") if model.get("tabs") else None
         self.main_dispatcher(lambda script=script, badge=badge: self.apply_script(script, badge))
 
-    def _push_current_model(self) -> None:
-        self.push_current_model()
-
     def dispatch(self, action: str, args: Optional[dict] = None) -> None:
         with self._condition:
             self._actions.append((action, args if isinstance(args, dict) else {}))

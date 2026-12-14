@@ -8,5 +8,4 @@ WATCHER_TIERS = {
     "idle": "standard",
     "ax_text": "optional",
     "camera": "optional",
-    "browser_history": "optional",
 }

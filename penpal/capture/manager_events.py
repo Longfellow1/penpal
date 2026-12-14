@@ -36,7 +36,6 @@ _USER_SOURCES = frozenset(
         "manual",
         "browser",
         "browser_url",
-        "browser_history",
         "ax_text",
         "keyboard_chunk",
     }
