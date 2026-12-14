@@ -327,3 +327,10 @@ def test_default_process_runner_accepts_caller_options(monkeypatch):
     control._default_process_runner(["ps"], check=False, capture_output=True, text=True)
 
     assert seen == {"check": False, "capture_output": True, "text": True, "timeout": 10}
+
+
+def test_restart_window_covers_a_cold_first_start():
+    # A fresh install's first start (migration, capability self-check, first core-loop
+    # tick) took ~55 s on a CI macOS runner; slow Macs see the same. The wait for a new
+    # generation must cover that, or restart/install reports a healthy start as failed.
+    assert control.RESTART_SUCCESS_TIMEOUT_SEC >= 90.0
