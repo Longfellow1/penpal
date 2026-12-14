@@ -5,6 +5,20 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [未发布]
+
+### 安全
+
+- 实时采集只打码私钥的第一行，私钥正文会入库。现在 PEM、OpenSSH、PGP 私钥整块打码；升级时已存的残留正文一并清掉。
+- 从密码管理器复制的密码会进剪贴板记录。现在带"隐藏"标记的复制一律不读；Apple「密码」、1Password、KeePassXC、Proton Pass 等密码管理器不论配置如何都不采集。
+- 补上常见凭据格式：JSON 里带引号的键、`AWS_SECRET_ACCESS_KEY=` 这类变量、网址里的 `用户名:密码@`、`mysql -p密码`、`curl -u`、GitHub / Slack / Stripe / Google / GitLab / npm / Hugging Face / Tavily（`tvly-`）/ `as_sk_` 令牌（紧贴中文写的也能认出）、`code=` / `sig=` 等网址参数。
+- 键盘片段在切换 App 时立即切段，不再把前一个 App 里打的字记到后一个 App 名下。
+- 带空格或横线的银行卡号、带 `+86` 的手机号、带重音或西里尔字母的邮箱用户名也会打码。
+
+### 升级须知
+
+- 数据库升级到 v38：已存的文字按新规则重新打码一次，数据量大时首次启动会多花几秒；升级前会自动留一份备份。升级后旧版本会停下等待，不会改动新数据库。
+
 ## [0.4.1] - 2026-10-28
 
 完整说明见 `docs/releases/v0.4.1.md`。

@@ -39,6 +39,8 @@ class KeyboardChunkBuffer:
         self._app_name: str | None = None
         self._window_title: str | None = None
         self._process_name: str | None = None
+        # Chunks closed by an app switch, waiting for the next flush_if_due.
+        self._ready: list = []
 
     def add_text(
         self,
@@ -48,6 +50,11 @@ class KeyboardChunkBuffer:
         now: float,
         process_name: str | None = None,
     ) -> None:
+        if self._parts and (app_name, process_name) != (self._app_name, self._process_name):
+            # Typing moved to another app: close the chunk under the app it was typed in (review H2).
+            event = self._flush()
+            if event is not None:
+                self._ready.append(event)
         if self._started_at is None:
             self._started_at = now
         self._last_input_at = now
@@ -59,10 +66,13 @@ class KeyboardChunkBuffer:
     def discard(self) -> None:
         """Drop buffered text without emitting it (used while paused or switched off)."""
         self._parts.clear()
+        self._ready.clear()
         self._started_at = None
         self._last_input_at = None
 
     def flush_if_due(self, now: float):
+        if self._ready:
+            return self._ready.pop(0)
         if self._started_at is None or self._last_input_at is None:
             return None
         if (now - self._last_input_at) < self._silence_sec and (now - self._started_at) < self._force_flush_sec:

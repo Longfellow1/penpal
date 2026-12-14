@@ -16,6 +16,7 @@ from penpal.foundation.capture_hygiene import (
     PAGE_SCOPED_STREAMS,
     capture_gate,
     is_blacklisted_app,
+    is_password_manager,
     is_system_overlay,
     is_terminal_app,
     host_matches_denylist as _host_matches_denylist,
@@ -220,6 +221,8 @@ def _retry_storage_call(manager, operation, *args):
 
 def _is_blacklisted(manager, event: RawEvent) -> bool:
     privacy = manager.config.privacy
+    if is_password_manager(event.app_name, event.process_name):
+        return True  # not configurable: an emptied blacklist must not re-open password managers
     chat = chat_app_key(event.app_name, event.process_name)
     if chat is not None:
         # Chat apps are excluded by default (D19). An explicit opt-in overrides the default blacklist
