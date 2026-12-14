@@ -13,11 +13,17 @@ from penpal.mcp.connect import auto_connect, disconnect_all, disconnect_tool, li
 @click.option("--auto", is_flag=True, default=False, help="自动检测已安装的 AI 工具并写入 MCP 配置及技能文件")
 @click.option("--list", "list_mode", is_flag=True, default=False, help="列出各工具接入状态")
 @click.option("--dry-run", is_flag=True, default=False, help="演练模式，不写任何文件")
-def connect_cmd(auto: bool, list_mode: bool, dry_run: bool) -> None:
+@click.option(
+    "--allow-write",
+    is_flag=True,
+    default=False,
+    help="同时允许这些 AI 写入记忆（commit_memory 等）；默认只读",
+)
+def connect_cmd(auto: bool, list_mode: bool, dry_run: bool, allow_write: bool) -> None:
     """Connect AI tools to Penpal MCP or list statuses."""
     if not auto and not list_mode:
         console.print("请指定 --auto 自动接入，或 --list 查看接入状态。")
-        console.print("用法: penpal connect --auto [--dry-run] | penpal connect --list")
+        console.print("用法: penpal connect --auto [--allow-write] [--dry-run] | penpal connect --list")
         return
 
     if list_mode:
@@ -44,16 +50,23 @@ def connect_cmd(auto: bool, list_mode: bool, dry_run: bool) -> None:
         return
 
     if auto:
-        results = auto_connect(dry_run=dry_run)
+        results = auto_connect(dry_run=dry_run, allow_write=allow_write)
         if not results:
             console.print("未检测到任何已安装的 AI 工具。")
             return
 
+        any_read_only = False
         for r in results:
+            if r.status in ("connected", "already_connected"):
+                any_read_only = any_read_only or "write" not in r.operations
             if r.status == "connected":
-                console.print(f"[green]✓[/green] 已接入 {r.tool_name} ({r.tool_id}) -> {r.config_path}")
+                console.print(
+                    f"[green]✓[/green] 已接入 {r.tool_name} ({r.tool_id})，{permission_label(r.operations)} -> {r.config_path}"
+                )
             elif r.status == "already_connected":
-                console.print(f"[green]✓[/green] {r.tool_name} ({r.tool_id}): 已接入（配置未变）")
+                console.print(
+                    f"[green]✓[/green] {r.tool_name} ({r.tool_id}): 已接入，{permission_label(r.operations)}（配置未变）"
+                )
             elif r.status == "dry_run":
                 console.print(f"[cyan][演练][/cyan] {r.tool_name} ({r.tool_id}) -> {r.config_path}")
             elif r.status == "manual":
@@ -62,6 +75,15 @@ def connect_cmd(auto: bool, list_mode: bool, dry_run: bool) -> None:
                 console.print(f"[red]✗[/red] {r.tool_name} ({r.tool_id}): {r.message}")
             elif r.status == "unsupported":
                 console.print(f"[dim]· {r.tool_name} ({r.tool_id}): {r.message}[/dim]")
+        if any_read_only:
+            console.print(WRITE_HINT)
+
+
+WRITE_HINT = "只读的 AI 能查记忆但不能写；要让它们也能记东西，运行 `penpal connect --auto --allow-write`。"
+
+
+def permission_label(operations) -> str:
+    return "读写" if "write" in (operations or ()) else "只读"
 
 
 @main.command("disconnect", help="撤销 AI 工具的 Penpal MCP 接入并恢复原配置。")

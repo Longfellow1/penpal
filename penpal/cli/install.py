@@ -308,17 +308,27 @@ def install_init(no_launchd, no_load, force_config, force_launchd, no_connect, p
         try:
             from penpal.mcp.connect import auto_connect
 
+            from penpal.cli.connect import WRITE_HINT, permission_label
+
             connect_results = auto_connect()
-            connected_names = [r.tool_name for r in connect_results if r.status in ("connected", "already_connected")]
+            connected = [r for r in connect_results if r.status in ("connected", "already_connected")]
+            connected_names = [r.tool_name for r in connected]
             failed_msgs = [f"{r.tool_name}: {r.error}" for r in connect_results if r.status == "parse_error"]
+            any_read_only = any("write" not in r.operations for r in connected)
             if plain:
                 if connected_names:
                     print(f"connect=connected:{','.join(connected_names)}")
+                    print("connect_permissions=" + ",".join(
+                        f"{r.tool_id}:{'read,write' if 'write' in r.operations else 'read'}" for r in connected
+                    ))
                 if failed_msgs:
                     print(f"connect_failed={';'.join(failed_msgs)}")
             else:
                 if connected_names:
-                    console.print(f"[green]已自动接入 AI 工具：{', '.join(connected_names)}[/green]")
+                    labelled = ", ".join(f"{r.tool_name}（{permission_label(r.operations)}）" for r in connected)
+                    console.print(f"[green]已自动接入 AI 工具：{labelled}[/green]")
+                    if any_read_only:
+                        console.print(WRITE_HINT)
                 if failed_msgs:
                     console.print(f"[yellow]部分 AI 工具接入失败：{'; '.join(failed_msgs)}[/yellow]")
         except Exception as exc:

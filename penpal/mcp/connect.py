@@ -8,7 +8,8 @@ import re
 import shutil
 import tempfile
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
@@ -18,8 +19,10 @@ from penpal.mcp.auth import (
     CLIENT_ENV,
     TOKEN_ENV,
     active_grants,
+    OPERATIONS,
     create_grant,
     revoke_grants,
+    revoke_other_grants,
     revoke_token,
 )
 from penpal.mcp.cli import _penpal_executable
@@ -86,6 +89,7 @@ class ConnectResult:
     config_path: str = ""
     message: str = ""
     error: str | None = None
+    operations: tuple[str, ...] = ()
 
 
 @dataclass
@@ -554,6 +558,45 @@ class _ConnectPlan:
     backup_path: str | None
     original_existed: bool
     is_manual_takeover: bool
+    scope: "_GrantScope" = field(default_factory=lambda: _GrantScope(operations=("read",)))
+
+
+@dataclass(frozen=True)
+class _GrantScope:
+    operations: tuple[str, ...]
+    buckets: tuple[str, ...] | None = None
+    sources: tuple[str, ...] | None = None
+    expires_at: datetime | None = None
+
+
+def _grants_of(tool_id: str) -> list[dict]:
+    return [g for g in active_grants() if g.get("client_id") == tool_id]
+
+
+def _grant_scope(existing: list[dict], *, allow_write: bool) -> _GrantScope:
+    """The scope a connect grant gets. With no grant yet: read-only unless the user asked for write.
+    Taking over or upgrading: keep what the user already granted (categories, sources, expiry and
+    operations), adding write only when they asked for it. Never widen anything silently."""
+    if not existing:
+        return _GrantScope(operations=OPERATIONS if allow_write else ("read",))
+    ops = {"read"} | {op for g in existing for op in g.get("operations") or ()}
+    if allow_write:
+        ops.add("write")
+    buckets = tuple(dict.fromkeys(b for g in existing for b in g.get("buckets") or ())) or None
+    if any(g.get("sources") is None for g in existing):
+        sources = None
+    else:
+        sources = tuple(dict.fromkeys(s for g in existing for s in g["sources"])) or None
+    expiries = [g.get("expires_at") for g in existing]
+    expires_at = None
+    if expiries and all(expiries):
+        expires_at = max(datetime.fromisoformat(e) for e in expiries)
+    return _GrantScope(
+        operations=tuple(op for op in OPERATIONS if op in ops),
+        buckets=buckets,
+        sources=sources,
+        expires_at=expires_at,
+    )
 
 
 def _discover_connect_candidates(
@@ -563,6 +606,7 @@ def _discover_connect_candidates(
     dry_run: bool,
     exe: str,
     states: dict[str, ToolState],
+    allow_write: bool = False,
 ) -> list[_ConnectPlan | ConnectResult]:
     """Select tools that need a grant; report tools that need no grant in place."""
     items: list[_ConnectPlan | ConnectResult] = []
@@ -624,7 +668,8 @@ def _discover_connect_candidates(
 
         # Check existing state and active grant
         existing_state = states.get(tool.id)
-        active_grant_present = _has_active_grant(tool.id)
+        existing_grants = _grants_of(tool.id)
+        active_grant_present = bool(existing_grants)
         is_already_set = _check_file_has_penpal(config_expanded, tool.mcp.style)
 
         # Detect manual configuration takeover
@@ -681,7 +726,9 @@ def _discover_connect_candidates(
                 backup_path = str(b_file)
 
         # If already configured and managed by connect with active grant, check idempotency
-        if existing_state and active_grant_present and is_already_set and not is_manual_takeover:
+        has_write = any("write" in (g.get("operations") or ()) for g in existing_grants)
+        wants_upgrade = allow_write and not has_write
+        if existing_state and active_grant_present and is_already_set and not is_manual_takeover and not wants_upgrade:
             _write_skill_file(tool.id, env=env)
             items.append(
                 ConnectResult(
@@ -690,6 +737,7 @@ def _discover_connect_candidates(
                     status="already_connected",
                     config_path=str(config_expanded),
                     message=f"已接入，配置未变: {config_expanded}",
+                    operations=_grant_scope(existing_grants, allow_write=False).operations,
                 )
             )
             continue
@@ -705,6 +753,7 @@ def _discover_connect_candidates(
                 backup_path=backup_path,
                 original_existed=original_existed,
                 is_manual_takeover=is_manual_takeover,
+                scope=_grant_scope(existing_grants, allow_write=allow_write),
             )
         )
     return items
@@ -757,7 +806,14 @@ def _create_grant_and_persist(
     exe: str,
     env: Mapping[str, str] | None,
 ) -> tuple[ConnectResult, ToolState | None]:
-    token = create_grant(client_id=plan.tool_id, operations=["read", "write"])
+    scope = plan.scope
+    token = create_grant(
+        client_id=plan.tool_id,
+        operations=scope.operations,
+        buckets=scope.buckets,
+        sources=scope.sources,
+        expires_at=scope.expires_at,
+    )
     config_written = False
     stage = "config"
     try:
@@ -797,7 +853,9 @@ def _create_grant_and_persist(
             written_hash=written_hash,
             skill_path=str(skill_path) if skill_path else None,
             skill_created=skill_created,
-            took_over_manual=plan.is_manual_takeover,
+            took_over_manual=plan.is_manual_takeover or bool(
+                states.get(plan.tool_id) and states[plan.tool_id].took_over_manual
+            ),
         )
         _save_all_states({**states, plan.tool_id: new_state})
     except Exception as exc:
@@ -810,12 +868,19 @@ def _create_grant_and_persist(
         f"已接管现有手动配置: {plan.config_path}"
         if plan.is_manual_takeover else f"成功接入: {plan.config_path}"
     )
+    # The new grant is in the config now; any older grant of this AI (a hand-made one we took over, or
+    # the read-only one an upgrade replaced) would only linger as a second live token.
+    try:
+        revoke_other_grants(plan.tool_id, token)
+    except Exception as exc:
+        LOGGER.warning("revoking older grants failed for %s: %s", plan.tool_id, type(exc).__name__)
     return ConnectResult(
         tool_id=plan.tool_id,
         tool_name=plan.tool_name,
         status="connected",
         config_path=str(plan.config_path),
         message=msg,
+        operations=scope.operations,
     ), new_state
 
 
@@ -824,13 +889,14 @@ def _auto_connect_locked(
     dry_run: bool,
     catalog_dir: Path | None,
     env: Mapping[str, str] | None,
+    allow_write: bool = False,
 ) -> list[ConnectResult]:
     states = _load_all_states()
     results: list[ConnectResult] = []
     exe = _penpal_executable()
 
     for item in _discover_connect_candidates(
-        catalog_dir=catalog_dir, env=env, dry_run=dry_run, exe=exe, states=states
+        catalog_dir=catalog_dir, env=env, dry_run=dry_run, exe=exe, states=states, allow_write=allow_write
     ):
         if isinstance(item, ConnectResult):
             results.append(item)
@@ -848,11 +914,15 @@ def auto_connect(
     dry_run: bool = False,
     catalog_dir: Path | None = None,
     env: Mapping[str, str] | None = None,
+    allow_write: bool = False,
 ) -> list[ConnectResult]:
-    """Auto-connect all detected AI tools to Penpal MCP."""
+    """Auto-connect all detected AI tools to Penpal MCP. Read-only unless allow_write; an AI that
+    already has a grant keeps its scope (allow_write only adds write)."""
     try:
         with _connect_state_lock():
-            return _auto_connect_locked(dry_run=dry_run, catalog_dir=catalog_dir, env=env)
+            return _auto_connect_locked(
+                dry_run=dry_run, catalog_dir=catalog_dir, env=env, allow_write=allow_write
+            )
     except FileLockTimeout:
         LOGGER.warning("connect state lock timeout")
         return [

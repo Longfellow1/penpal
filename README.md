@@ -56,8 +56,10 @@ curl -fsSL https://raw.githubusercontent.com/Longfellow1/penpal/main/install.sh 
 # 2. 检查系统权限：缺哪个、该给哪个程序授权、去哪个设置面板，doctor 都会列出来
 penpal doctor
 
-# 3. 授权一个 AI，并按提示把配置加进去（命令会直接打印 Claude Code / Codex / Cursor 的配置）
-penpal mcp grant claude --buckets Work,Personal
+# 3. 看看哪些 AI 已接入。install init 会自动接入本机检测到的 AI，默认只读（能查，不能写记忆）
+penpal connect --list
+# 想让它们也能记东西（commit_memory 等），再明确加写权限
+penpal connect --auto --allow-write
 ```
 
 然后在 Claude Code 里正常提问，比如"我昨天下午在研究什么"。
@@ -99,7 +101,7 @@ daemon 单独写入轮转的 `penpal.log`（5 MiB，最多 3 个备份）。laun
 | `update_memory` | 修正、撤回或作废一条记忆 |
 | `propose_source_recipe` | 为 Penpal 还没在读的 AI 工具提交读取配方，校验通过后开始采集 |
 
-读写分开授权：只读授权只能查，后三个工具需要写权限。`penpal connect --auto` 接入时给读写；`penpal mcp grant` 默认只读，加 `--operations read,write` 才能写。记忆只存在本机。查到的内容会进入该 AI 的对话，可能发送到它的云端服务。授权时按分类（Work / Personal / Private / Financial）限定，`penpal mcp audit` 能看到谁在什么时候调用过哪个工具、结果有几条，不记录查询内容。
+读写分开授权：只读授权只能查，后三个工具需要写权限。`penpal connect --auto` 接入时默认只读，加 `--allow-write` 才给写；接管你手动配过的 AI 时保留原来的权限和分类；`penpal mcp grant` 默认只读，加 `--operations read,write` 才能写。记忆只存在本机。查到的内容会进入该 AI 的对话，可能发送到它的云端服务。授权时按分类（Work / Personal / Private / Financial）限定，`penpal mcp audit` 能看到谁在什么时候调用过哪个工具、结果有几条，不记录查询内容。
 
 注意：Work 包含 Claude Code / Codex 里的全部对话，也可能包含私人项目。查看已导入的项目和当前分桶用 `penpal rules projects`；要把项目归到 Personal，按项目目录名执行 `penpal rules add --scope project --value <项目目录名> --bucket Personal`，再运行 `penpal rules rebucket` 更新已有记录。
 
