@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
+import tempfile
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -452,26 +454,29 @@ def _update_config_file(
     if current_bytes != expected_bytes:
         raise ConcurrentModificationError("配置文件正被其他程序修改，请稍后重试")
 
-    orig_mode = None
-    if path.is_file():
-        try:
-            orig_mode = path.stat().st_mode & 0o777
-        except OSError as exc:
-            LOGGER.debug("stat mode failed: %s", type(exc).__name__)
-    target_mode = orig_mode if orig_mode is not None else 0o600
+    # The file now holds a read-write token: owner-only, whatever it was before.
+    _write_config_atomically(path, new_text.encode("utf-8"), 0o600)
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = path.with_suffix(f"{path.suffix}.tmp")
-    temp_path.write_text(new_text, encoding="utf-8")
+
+def _write_config_atomically(path: Path, data: bytes, mode: int) -> None:
+    """Replace a host config file without a window where others can read it.
+
+    Writes to the symlink's target when the config is a link (dotfiles managers), so the link
+    survives, and creates the temp file 0600 from the start instead of chmod-ing it afterwards."""
+    target = path.resolve() if path.is_symlink() else path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
     try:
-        temp_path.chmod(target_mode)
-    except OSError as exc:
-        LOGGER.debug("chmod temp_path failed: %s", type(exc).__name__)
-    temp_path.replace(path)
-    try:
-        path.chmod(target_mode)
-    except OSError as exc:
-        LOGGER.debug("chmod path failed: %s", type(exc).__name__)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            try:
+                os.fchmod(stream.fileno(), mode)
+            except OSError as exc:
+                LOGGER.debug("fchmod temp config failed: %s", type(exc).__name__)
+        os.replace(temp_name, target)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
 
 
 def _remove_penpal_from_file(path: Path, style: str) -> None:
@@ -492,19 +497,7 @@ def _remove_penpal_from_file(path: Path, style: str) -> None:
         orig_mode = path.stat().st_mode & 0o777
     except OSError as exc:
         LOGGER.debug("stat mode failed: %s", type(exc).__name__)
-    target_mode = orig_mode if orig_mode is not None else 0o600
-
-    temp_path = path.with_suffix(f"{path.suffix}.tmp")
-    temp_path.write_text(new_text, encoding="utf-8")
-    try:
-        temp_path.chmod(target_mode)
-    except OSError as exc:
-        LOGGER.debug("chmod temp_path failed: %s", type(exc).__name__)
-    temp_path.replace(path)
-    try:
-        path.chmod(target_mode)
-    except OSError as exc:
-        LOGGER.debug("chmod path failed: %s", type(exc).__name__)
+    _write_config_atomically(path, new_text.encode("utf-8"), orig_mode if orig_mode is not None else 0o600)
 
 
 def _check_file_has_penpal(path: Path, style: str) -> bool:
@@ -728,17 +721,7 @@ def _restore_config_bytes(path: Path, original_bytes: bytes | None, original_mod
     if original_bytes is None:
         path.unlink(missing_ok=True)
         return
-    temp_path = path.with_suffix(f"{path.suffix}.rollback")
-    try:
-        temp_path.write_bytes(original_bytes)
-        if original_mode is not None:
-            try:
-                temp_path.chmod(original_mode)
-            except OSError as exc:
-                LOGGER.debug("chmod rollback temp failed: %s", type(exc).__name__)
-        temp_path.replace(path)
-    finally:
-        temp_path.unlink(missing_ok=True)
+    _write_config_atomically(path, original_bytes, original_mode if original_mode is not None else 0o600)
 
 
 def _rollback_connect(
