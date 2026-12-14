@@ -9,7 +9,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 ROOT_FILES = {
-    ".gitignore", ".importlinter", "AGENTS.md", "BRAIN.md", "CHANGELOG.md",
+    ".gitignore", ".importlinter", "AGENTS.md", "BRAIN.md", "CHANGELOG.md", "CLA.md",
     "CLAUDE.md", "CODE_OF_CONDUCT.md", "CONTRIBUTING.md", "LICENSE", "Makefile",
     "README.en.md", "README.md", "SECURITY.md", "TESTING.md", "app_main.py",
     "config.toml", "install.sh", "llms.txt", "pyproject.toml", "setup_app.py",

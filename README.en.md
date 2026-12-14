@@ -153,7 +153,9 @@ Website blocking covers the host and its subdomains. After a change, run `penpal
 
 ## License
 
-Apache 2.0, see [LICENSE](LICENSE).
+Apache 2.0, see [LICENSE](LICENSE). Please read [CLA.md](CLA.md) before contributing.
+
+**Trademarks**: "Penpal" and the Penpal logo are trademarks of Harland. The Apache License 2.0 does not grant permission to use them (see section 6 of the LICENSE). You may use, modify and distribute the code under the license; if you distribute a modified version, please use your own name and logo and do not imply that it comes from or is endorsed by this project. Stating factually that your work is "based on Penpal" is fine.
 
 ## Author
 
