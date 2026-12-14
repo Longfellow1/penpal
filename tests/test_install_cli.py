@@ -4,6 +4,7 @@ import json
 import plistlib
 from pathlib import Path
 
+import pytest
 from click.testing import CliRunner
 
 from penpal.cli import install as cli
@@ -67,6 +68,7 @@ def test_install_script_homebrew_path_uses_qualified_names_and_uninstalls_old_fo
     assert uninstall_idx < untap_idx
 
 
+@pytest.mark.macos("the install/launchd commands refuse to run off macOS by design")
 def test_install_launchd_writes_plists_with_absolute_keypulse_path(monkeypatch, tmp_path):
     executable = tmp_path / "bin" / "penpal"
     executable.parent.mkdir(parents=True)
@@ -96,6 +98,7 @@ def test_install_launchd_writes_plists_with_absolute_keypulse_path(monkeypatch, 
     assert payload["StandardOutPath"] == str(tmp_path / ".penpal" / "logs" / "daemon.log")
 
 
+@pytest.mark.macos("the install/launchd commands refuse to run off macOS by design")
 def test_install_launchd_removes_legacy_obsidian_plists(monkeypatch, tmp_path):
     executable = tmp_path / "bin" / "penpal"
     executable.parent.mkdir(parents=True)
@@ -242,6 +245,7 @@ def test_doctor_accepts_mcp_configs_already_using_penpal(monkeypatch, tmp_path):
     assert "legacy_mcp_config=" not in result.output
 
 
+@pytest.mark.macos("the install/launchd commands refuse to run off macOS by design")
 def test_install_launchd_preserves_custom_plist_without_force(monkeypatch, tmp_path):
     executable = tmp_path / "bin" / "penpal"
     executable.parent.mkdir(parents=True)
@@ -263,6 +267,7 @@ def test_install_launchd_preserves_custom_plist_without_force(monkeypatch, tmp_p
     assert custom.read_text(encoding="utf-8") == "custom plist"
 
 
+@pytest.mark.macos("the install/launchd commands refuse to run off macOS by design")
 def test_install_init_creates_runtime_without_overwriting_config(monkeypatch, tmp_path):
     executable = tmp_path / "bin" / "penpal"
     executable.parent.mkdir(parents=True)
@@ -298,6 +303,7 @@ def test_executable_path_keeps_homebrew_symlink_not_versioned_cellar(monkeypatch
     assert cli._penpal_executable_path() == link
 
 
+@pytest.mark.macos("the install/launchd commands refuse to run off macOS by design")
 def test_install_launchd_replaces_own_plist_pinned_to_cellar_without_force(monkeypatch, tmp_path):
     executable = tmp_path / "bin" / "penpal"
     executable.parent.mkdir(parents=True)
@@ -321,6 +327,7 @@ def test_install_launchd_replaces_own_plist_pinned_to_cellar_without_force(monke
     assert plistlib.loads(stale.read_bytes())["ProgramArguments"][0] == str(executable)
 
 
+@pytest.mark.macos("the install/launchd commands refuse to run off macOS by design")
 def test_install_launchd_replaces_own_plist_from_an_older_template_without_force(monkeypatch, tmp_path):
     # Upgrading after the template changed (e.g. KeepAlive) must not stop `penpal install init`.
     executable = tmp_path / "bin" / "penpal"
@@ -346,6 +353,7 @@ def test_install_launchd_replaces_own_plist_from_an_older_template_without_force
     assert plistlib.loads(older.read_bytes())["KeepAlive"] == {"SuccessfulExit": False}
 
 
+@pytest.mark.macos("the install/launchd commands refuse to run off macOS by design")
 def test_install_launchd_preserves_a_plist_naming_another_job_without_force(monkeypatch, tmp_path):
     executable = tmp_path / "bin" / "penpal"
     executable.parent.mkdir(parents=True)
@@ -368,6 +376,7 @@ def test_install_launchd_preserves_a_plist_naming_another_job_without_force(monk
     assert foreign.read_bytes() == before
 
 
+@pytest.mark.macos("the install/launchd commands refuse to run off macOS by design")
 def test_install_init_with_load_reloads_healthcheck_with_replace_even_when_unchanged(monkeypatch, tmp_path):
     from penpal.runtime.control import ControlResult
 
@@ -417,6 +426,7 @@ def _install_init_with_loaded_jobs(monkeypatch, tmp_path):
     monkeypatch.setattr("penpal.cli.install._launchd_load_plist", lambda path, **kwargs: True)
 
 
+@pytest.mark.macos("the install/launchd commands refuse to run off macOS by design")
 def test_install_init_stops_legacy_hud_and_reopens_app_when_present(monkeypatch, tmp_path):
     _install_init_with_loaded_jobs(monkeypatch, tmp_path)
     bundle = tmp_path / "Applications" / "Penpal.app"
@@ -433,6 +443,7 @@ def test_install_init_stops_legacy_hud_and_reopens_app_when_present(monkeypatch,
     assert "penpal app install" not in result.output
 
 
+@pytest.mark.macos("the install/launchd commands refuse to run off macOS by design")
 def test_install_init_stops_legacy_hud_and_prints_notice_when_app_absent(monkeypatch, tmp_path):
     _install_init_with_loaded_jobs(monkeypatch, tmp_path)
     opened: list[Path] = []
@@ -448,6 +459,7 @@ def test_install_init_stops_legacy_hud_and_prints_notice_when_app_absent(monkeyp
     assert "penpal app install" in result.output
 
 
+@pytest.mark.macos("the install/launchd commands refuse to run off macOS by design")
 def test_install_init_native_launcher_sets_daemon_program_arguments_and_prints_notice(monkeypatch, tmp_path):
     executable = tmp_path / "bin" / "penpal"
     executable.parent.mkdir(parents=True)
@@ -488,6 +500,7 @@ def test_install_init_native_launcher_sets_daemon_program_arguments_and_prints_n
     assert "python3.13" in result.output
 
 
+@pytest.mark.macos("the install/launchd commands refuse to run off macOS by design")
 def test_install_init_fallback_keeps_stable_entry_and_warns(monkeypatch, tmp_path):
     executable = tmp_path / "bin" / "penpal"
     executable.parent.mkdir(parents=True)
@@ -516,6 +529,7 @@ def test_install_init_fallback_keeps_stable_entry_and_warns(monkeypatch, tmp_pat
     assert "权限列表将显示为 Python" in result.output or "permission list will show Python" in result.output
 
 
+@pytest.mark.macos("the install/launchd commands refuse to run off macOS by design")
 def test_install_uninstall_removes_bundle_and_stamp(monkeypatch, tmp_path):
     apps_dir = tmp_path / "Applications"
     bundle = apps_dir / "Penpal.app"
@@ -547,6 +561,7 @@ def test_install_uninstall_removes_bundle_and_stamp(monkeypatch, tmp_path):
     assert "fake permission denied" in result.output
 
 
+@pytest.mark.macos("the install/launchd commands refuse to run off macOS by design")
 def test_install_init_no_load_does_not_cleanup_legacy_hud(monkeypatch, tmp_path):
     executable = tmp_path / "bin" / "penpal"
     executable.parent.mkdir(parents=True)
@@ -567,6 +582,7 @@ def test_install_init_no_load_does_not_cleanup_legacy_hud(monkeypatch, tmp_path)
     assert called == []
 
 
+@pytest.mark.macos("the install/launchd commands refuse to run off macOS by design")
 def test_install_legacy_unload_and_healthcheck_failures_use_simplified_chinese(monkeypatch, tmp_path):
     from penpal.runtime.control import ControlResult
 
@@ -598,6 +614,7 @@ def test_install_legacy_unload_and_healthcheck_failures_use_simplified_chinese(m
     assert "無法" not in result.output
 
 
+@pytest.mark.macos("the install/launchd commands refuse to run off macOS by design")
 def test_install_init_app_build_failure_warns_and_keeps_stable_entry(monkeypatch, tmp_path):
     from penpal.app_bundle import AppBundleError
 

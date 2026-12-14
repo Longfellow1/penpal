@@ -4,7 +4,10 @@ import plistlib
 from pathlib import Path
 
 import pytest
-from AppKit import NSURL
+
+# Discovery asks LaunchServices through AppKit (pyobjc), which only exists on macOS.
+NSURL = pytest.importorskip("AppKit", reason="macOS only: needs AppKit (pyobjc)").NSURL
+
 
 from penpal.capture.watchers.browser import DEFAULT_SUPPORTED_BROWSERS
 from penpal.capture.watchers.browser_discovery import discover_http_handler_apps

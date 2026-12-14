@@ -29,6 +29,21 @@ jobs:
           path: eval-report.json
           if-no-files-found: ignore
 
+  pytest-linux:
+    # Same suite without pyobjc. Tests that need macOS itself carry @pytest.mark.macos("why") or
+    # importorskip("AppKit") and show up as skipped with that reason; everything else must pass here
+    # too, so a red run on either job means a real problem, not "it's just Linux".
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install (no macOS extras)
+        run: pip install -e ".[dev]"
+      - name: Full test suite
+        run: python -m pytest -q -rs
+
   py311-import:
     # requires-python is >=3.11 but the suite runs on 3.12; catch 3.12-only syntax cheaply.
     runs-on: macos-latest

@@ -537,19 +537,22 @@ start_previous_hud() {
       tail -20 "$log" || true
       return 0
     fi
-    if (( SECONDS + 10 >= deadline )); then
-      # A HUD that writes the runtime record self-reloads on upgrade instead of being closed (0.4.0 and later).
-      if grep -Eq "\"pid\": $pid[,}]" "$HOME/.penpal/run/hud.json" 2>/dev/null; then
-        printf 'previous release HUD has a runtime record (pid=%s); legacy_hud_closed does not apply\n' "$pid"
-        PREVIOUS_HUD_PID="$pid"
-        return 0
-      fi
-      LEGACY_HUD_PID="$pid"
-      printf 'previous release HUD running: pid=%s\n' "$pid"
+    # A HUD that writes the runtime record self-reloads on upgrade instead of being closed (0.4.0 and later).
+    # Poll for the record over the whole window: on a slow runner it can appear after 10 s, and deciding
+    # early mislabelled a self-reloading HUD as a legacy one that install.sh must close.
+    if _hud_has_runtime_record "$pid"; then
+      printf 'previous release HUD has a runtime record (pid=%s); legacy_hud_closed does not apply\n' "$pid"
+      PREVIOUS_HUD_PID="$pid"
       return 0
     fi
     sleep 1
   done
+  LEGACY_HUD_PID="$pid"
+  printf 'previous release HUD running without a runtime record after 20 s: pid=%s\n' "$pid"
+}
+
+_hud_has_runtime_record() {
+  grep -Eq "\"pid\": $1[,}]" "$HOME/.penpal/run/hud.json" 2>/dev/null
 }
 
 check_legacy_hud_closed() {
@@ -560,6 +563,12 @@ check_legacy_hud_closed() {
   fi
   if [[ -z "$LEGACY_HUD_PID" ]]; then
     printf 'SKIP legacy_hud_closed: the previous release HUD did not start on this runner\n'
+    return 0
+  fi
+  if _hud_has_runtime_record "$LEGACY_HUD_PID"; then
+    # The record showed up only after the probe window: it is a self-reloading HUD after all.
+    printf 'SKIP legacy_hud_closed: the previous release HUD wrote its runtime record late and self-reloads\n'
+    command kill "$LEGACY_HUD_PID" 2>/dev/null || true
     return 0
   fi
   local state

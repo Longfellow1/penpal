@@ -65,6 +65,8 @@ Penpal 有多个常驻进程：后台服务（launchd）、健康检查 job、HU
 - 不写按墙钟时间计数的断言（慢机器会抖）；等"条件成立"，并设上限。
 - 外部命令（launchctl、ps、系统 API）通过可注入的探针调用，测试里替换掉。
 - 测试不依赖本机语言（CI 是英文环境，本机多为中文）：断言用 `T(中文, 英文)` 求值，或让被测代码显式传入语言。出口的语言是约定的一部分：HUD 固定中文，MCP 给宿主的提示固定英文，CLI 跟随系统语言。
+- 测试不依赖平台：CI 同时跑 macOS 和 Linux。只能在 macOS 上跑的测试（要 AppKit/pyobjc、launchd、`install` 命令）标 `@pytest.mark.macos("原因")`，整个文件都要 AppKit 的在文件头 `pytest.importorskip("AppKit", reason=...)`；在 Linux 上显示为带原因的跳过。只是缺一个可执行文件或框架检查的，注入替身（如 `PENPAL_EXECUTABLE`），不要跳过。
+- 测试不依赖执行顺序：每个测试文件单独跑也要全绿。要写库的测试用自己的库（`own_db` 夹具或 `init_db(tmp_path / ...)`），不要借上一个测试留下的连接；不要用固定的 `/tmp/...` 路径。
 - 提交前：`python -m pytest -q` 全绿，`lint-imports` 和 `ruff check penpal tests scripts evals` 通过。
 
 ## 7. 发布整洁度（公开仓库）

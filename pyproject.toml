@@ -71,6 +71,7 @@ markers = [
     "slow: opt-in performance benchmarks; set PENPAL_RUN_SLOW=1",
     "system_smoke: opt-in tests that call real macOS system commands; set PENPAL_RUN_SYSTEM_SMOKE=1",
     "integration: real local-process runtime scenarios in isolated HOME",
+    "macos(reason): needs macOS itself (AppKit/pyobjc, launchd, the install commands); skipped elsewhere with that reason",
 ]
 
 [tool.ruff]

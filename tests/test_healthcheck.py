@@ -204,6 +204,22 @@ def test_healthcheck_reports_config_load_failure(monkeypatch, tmp_path):
     assert any(alert["code"] == "CONFIG_LOAD_FAILED" for alert in result["alerts"])
 
 
+def test_healthcheck_config_failure_uses_a_private_fallback_db(monkeypatch, tmp_path):
+    """With no loadable config the check still needs a scratch DB. It must live next to the
+    health report, not at a fixed /tmp path that other runs (or other users) share: a leftover
+    file there from a newer build made this check crash with DatabaseSchemaTooNewError."""
+    out_path = tmp_path / "health.json"
+    monkeypatch.setattr("penpal.health.check.Config.load", lambda: (_ for _ in ()).throw(RuntimeError("bad config")))
+    monkeypatch.setattr("penpal.health.check.HEALTH_JSON_PATH", out_path)
+    check = __import__("penpal.health.check", fromlist=["run_healthcheck"])
+
+    assert check._fallback_db_path() == tmp_path / "healthcheck-fallback.db"
+    result = check.run_healthcheck()
+
+    assert result["integrity"]["config_loadable"] is False
+    assert (tmp_path / "healthcheck-fallback.db").exists()
+
+
 def test_healthcheck_flags_missing_watchers(monkeypatch, tmp_path):
     db_path = tmp_path / "penpal.db"
     vault_path = tmp_path / "vault"

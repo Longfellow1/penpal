@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import pytest
 from penpal.capture.manager import CaptureManager
 from penpal.capture.normalizer import normalize_keyboard_chunk_event
 from penpal.capture.normalizer import normalize_manual_event
 from penpal.config import Config
+
+# Writes go through the shared store connection; give each test its own database so the
+# result doesn't depend on which test ran before it.
+pytestmark = pytest.mark.usefixtures("own_db")
 
 
 def test_manager_wires_keyboard_chunk_watcher_when_enabled():

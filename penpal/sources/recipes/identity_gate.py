@@ -67,8 +67,14 @@ def find_identity(tool: ToolRecipe, env: Mapping[str, str] | None = None) -> Ide
         if rule.cli and Path(rule.cli).name == rule.cli and _valid_name(rule.cli):
             executable = shutil.which(rule.cli, path=lookup.get("PATH", ""))
             if executable:
-                resolved = Path(executable).resolve()
-                if not any(resolved == root or resolved.is_relative_to(root) for root in _SYSTEM_ROOTS):
+                found = Path(executable).absolute()
+                # Check where it was found as well as where it points: a symlink in /usr/bin
+                # (newer Linux coreutils) is still a system tool.
+                if not any(
+                    path == root or path.is_relative_to(root)
+                    for path in (found, found.resolve())
+                    for root in _SYSTEM_ROOTS
+                ):
                     if chat_app_key(rule.cli) is None:
                         return Identity((rule.cli,))
         if rule.app_bundle and _valid_name(rule.app_bundle):
