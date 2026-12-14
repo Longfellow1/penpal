@@ -30,7 +30,7 @@ SOURCE_GROUP: dict[str, str] = {
     "idle": "live", "manual": "live",
     "browser": "browser", "browser_url": "browser",
     "chrome_history": "browser", "safari_history": "browser",
-    "claude_code": "ai", "codex_cli": "ai",
+    "claude_code": "ai", "codex_cli": "ai", "ai_tools": "ai",
     "zsh_history": "dev", "git_log": "dev", "markdown_vault": "dev",
 }
 SOURCE_LABELS: dict[str, tuple[str, str]] = {
@@ -46,6 +46,7 @@ SOURCE_LABELS: dict[str, tuple[str, str]] = {
     "safari_history": ("Safari 历史", "Safari History"),
     "claude_code": ("Claude Code", "Claude Code"),
     "codex_cli": ("Codex", "Codex"),
+    "ai_tools": ("其他 AI 工具", "Other AI Tools"),
     "zsh_history": ("终端命令", "Shell History"),
     "git_log": ("Git 提交", "Git Log"),
     "markdown_vault": ("笔记库", "Notes Vault"),
