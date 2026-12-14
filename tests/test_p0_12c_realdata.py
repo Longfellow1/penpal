@@ -325,7 +325,10 @@ def test_resolution_order_user_rule_over_config_over_preset(tmp_path, monkeypatc
     from penpal.store.models import Policy
     from penpal.store.repository import insert_policy
 
-    cfg = tmp_path / "config.toml"
+    from penpal.utils.paths import get_config_path
+
+    cfg = get_config_path()  # the user's config; the working directory is no longer read
+    cfg.parent.mkdir(parents=True, exist_ok=True)
     cfg.write_text('[buckets.site_defaults]\n"github.com" = "Personal"\n"corp.example" = "Work"\n')
     buckets.reset_cache()
     init_db(tmp_path / "kp.db")

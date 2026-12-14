@@ -69,7 +69,10 @@ def test_history_rows_follow_the_site_at_insert(tmp_path):
 
 
 def test_history_resolution_order_rule_over_config_over_preset(tmp_path):
-    cfg = tmp_path / "config.toml"
+    from penpal.utils.paths import get_config_path
+
+    cfg = get_config_path()  # the user's config; the working directory is no longer read
+    cfg.parent.mkdir(parents=True, exist_ok=True)
     cfg.write_text('[buckets.site_defaults]\n"github.com" = "Personal"\n')
     buckets.reset_cache()
     init_db(tmp_path / "kp.db")
