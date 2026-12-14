@@ -323,97 +323,148 @@ def _check_toml_has_penpal(raw_text: str) -> bool:
         return False
 
 
+_YAML_HEADER = re.compile(r"^mcp_servers[ \t]*:(?P<rest>[^\r\n]*)(?P<eol>\r?\n|$)", re.MULTILINE)
+
+
+def _yaml_doc(yaml_mod: Any, text: str) -> dict:
+    try:
+        parsed = yaml_mod.safe_load(text) if text.strip() else None
+    except Exception as exc:
+        raise ConfigParseError(f"YAML 解析失败: {exc}") from exc
+    if parsed is None:
+        return {}
+    if not isinstance(parsed, dict):
+        raise ConfigParseError("YAML 根节点必须为字典")
+    return parsed
+
+
+def _yaml_value_part(rest: str) -> str:
+    """What follows `mcp_servers:` on its own line, with a trailing comment dropped."""
+    return re.sub(r"(^|[ \t])#.*$", "", rest).strip()
+
+
+def _yaml_child_indent(text: str, body_start: int) -> str | None:
+    """Indent of the first entry under mcp_servers, or None when the block has no entries."""
+    for line in text[body_start:].splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = line[: len(line) - len(line.lstrip(" \t"))]
+        return indent or None
+    return None
+
+
+def _yaml_strip_penpal_entry(text: str) -> str:
+    """Drop the penpal entry (and its nested lines) from the block under mcp_servers, at whatever indent."""
+    header = _YAML_HEADER.search(text)
+    if not header:
+        return text
+    body_start = header.end()
+    indent = _yaml_child_indent(text, body_start)
+    if indent is None:
+        return text
+    lines = text[body_start:].splitlines(keepends=True)
+    kept: list[str] = []
+    in_penpal = False
+    for i, line in enumerate(lines):
+        bare = line.rstrip("\r\n")
+        stripped = bare.strip()
+        line_indent = len(bare) - len(bare.lstrip(" \t"))
+        if stripped and line_indent == 0 and not stripped.startswith("#"):
+            kept.extend(lines[i:])  # back at the top level: the rest of the file stays as it is
+            break
+        if re.match(rf"^{re.escape(indent)}penpal[ \t]*:", bare):
+            in_penpal = True
+            continue
+        if in_penpal:
+            if not stripped or line_indent > len(indent):
+                continue
+            in_penpal = False
+        kept.append(line)
+    return text[:body_start] + "".join(kept)
+
+
 def _update_yaml_content(raw_text: str, tool_id: str, exe: str, token: str) -> str:
+    """Add or replace the penpal server under mcp_servers, editing the text so comments and layout stay.
+    The result is checked by parsing it: every other key and server must come through unchanged, or the
+    file is left alone (ConfigParseError)."""
     yaml_mod = _get_yaml_module()
     if yaml_mod is None:
         raise ConfigParseError("缺少 YAML 解析库，跳过")
 
-    if raw_text.strip():
-        try:
-            parsed = yaml_mod.safe_load(raw_text)
-            if parsed is not None and not isinstance(parsed, dict):
-                raise ConfigParseError("YAML 根节点必须为字典")
-        except Exception as exc:
-            raise ConfigParseError(f"YAML 解析失败: {exc}") from exc
+    before = _yaml_doc(yaml_mod, raw_text)
+    servers = before.get("mcp_servers")
+    if servers is not None and not isinstance(servers, dict):
+        raise ConfigParseError("mcp_servers 不是字典，未改动，请手动添加 Penpal")
+    entry = {"command": exe, "args": ["mcp", "serve"], "env": {TOKEN_ENV: token, CLIENT_ENV: tool_id}}
+    expected = {**before, "mcp_servers": {**{k: v for k, v in (servers or {}).items() if k != "penpal"}, "penpal": entry}}
+
+    newline = "\r\n" if "\r\n" in raw_text else "\n"
+
+    def block(indent: str) -> str:
+        step = indent
+        lines = [
+            f"{indent}penpal:",
+            f"{indent}{step}command: {json.dumps(exe)}",
+            f"{indent}{step}args:",
+            f'{indent}{step}{step}- "mcp"',
+            f'{indent}{step}{step}- "serve"',
+            f"{indent}{step}env:",
+            f"{indent}{step}{step}{TOKEN_ENV}: {json.dumps(token)}",
+            f"{indent}{step}{step}{CLIENT_ENV}: {json.dumps(tool_id)}",
+        ]
+        return newline.join(lines) + newline
+
+    header = _YAML_HEADER.search(raw_text)
+    if "mcp_servers" not in before or not header:
+        prefix = raw_text
+        if prefix and not prefix.endswith("\n"):
+            prefix += newline
+        new_text = prefix + "mcp_servers:" + newline + block("  ")
     else:
-        parsed = None
+        value = _yaml_value_part(header.group("rest"))
+        if value not in ("", "{}"):
+            raise ConfigParseError("mcp_servers 用了行内写法，未改动，请手动添加 Penpal")
+        cleaned = _yaml_strip_penpal_entry(raw_text)
+        header = _YAML_HEADER.search(cleaned)
+        eol = header.group("eol") or newline
+        indent = _yaml_child_indent(cleaned, header.end()) if value == "" else None
+        header_line = cleaned[header.start(): header.end() - len(header.group("eol"))]
+        new_header = ("mcp_servers:" if value == "{}" else header_line) + eol
+        new_text = cleaned[: header.start()] + new_header + block(indent or "  ") + cleaned[header.end():]
 
-    penpal_lines = [
-        "  penpal:",
-        f"    command: {json.dumps(exe)}",
-        "    args:",
-        '      - "mcp"',
-        '      - "serve"',
-        "    env:",
-        f"      {TOKEN_ENV}: {json.dumps(token)}",
-        f"      {CLIENT_ENV}: {json.dumps(tool_id)}",
-    ]
-    penpal_block = "\n".join(penpal_lines) + "\n"
-
-    if not raw_text.strip() or parsed is None:
-        new_text = "mcp_servers:\n" + penpal_block
-    else:
-        mcp_match = re.search(r"^mcp_servers\s*:\s*(\{\})?", raw_text, re.MULTILINE)
-        if not mcp_match:
-            prefix = raw_text
-            if prefix and not prefix.endswith("\n"):
-                prefix += "\n"
-            new_text = prefix + "mcp_servers:\n" + penpal_block
-        else:
-            cleaned = _remove_yaml_penpal(raw_text)
-            mcp_match2 = re.search(r"^mcp_servers\s*:\s*(\{\})?[ \t]*\n?", cleaned, re.MULTILINE)
-            if mcp_match2:
-                insert_pos = mcp_match2.end()
-                if mcp_match2.group(1):
-                    start_pos = mcp_match2.start()
-                    new_text = cleaned[:start_pos] + "mcp_servers:\n" + penpal_block + cleaned[insert_pos:]
-                else:
-                    new_text = cleaned[:insert_pos] + penpal_block + cleaned[insert_pos:]
-            else:
-                new_text = cleaned + "\nmcp_servers:\n" + penpal_block
-
-    # Validate updated YAML
-    try:
-        yaml_mod.safe_load(new_text)
-    except Exception as exc:
-        raise ConfigParseError(f"写入后 YAML 验证失败: {exc}") from exc
+    if _yaml_doc(yaml_mod, new_text) != expected:
+        raise ConfigParseError("写入后 YAML 校验不一致，未改动，请手动添加 Penpal")
     return new_text
 
 
 def _remove_yaml_penpal(raw_text: str) -> str:
-    lines = raw_text.splitlines(keepends=True)
-    out: list[str] = []
-    in_mcp_servers = False
-    in_penpal = False
+    yaml_mod = _get_yaml_module()
+    new_text = _yaml_strip_penpal_entry(raw_text)
+    if yaml_mod is None:
+        return new_text
+    try:
+        before = _yaml_doc(yaml_mod, raw_text)
+    except ConfigParseError:
+        return raw_text
+    servers = before.get("mcp_servers")
+    expected = dict(before)
+    if isinstance(servers, dict):
+        expected["mcp_servers"] = {k: v for k, v in servers.items() if k != "penpal"}
+    try:
+        after = _yaml_doc(yaml_mod, new_text)
+    except ConfigParseError:
+        after = None
+    if after is not None and _same_without_empty_servers(after, expected):
+        return new_text
+    # Text editing could not do it cleanly: write the parsed config back without Penpal (comments are lost,
+    # but no other setting changes).
+    return yaml_mod.safe_dump(expected, sort_keys=False, allow_unicode=True)
 
-    for line in lines:
-        if re.match(r"^mcp_servers\s*:", line):
-            in_mcp_servers = True
-            in_penpal = False
-            out.append(line)
-            continue
-        if in_mcp_servers:
-            if re.match(r"^[^\s#]", line):
-                in_mcp_servers = False
-                in_penpal = False
-                out.append(line)
-                continue
-            if re.match(r"^[ \t]{2}penpal\s*:", line):
-                in_penpal = True
-                continue
-            if in_penpal:
-                if re.match(r"^[ \t]{3,}", line) or re.match(r"^\s*$", line):
-                    continue
-                else:
-                    in_penpal = False
-                    out.append(line)
-                    continue
-            out.append(line)
-        else:
-            out.append(line)
 
-    result = "".join(out)
-    return result
+def _same_without_empty_servers(a: dict, b: dict) -> bool:
+    def norm(d: dict) -> dict:
+        return {**d, "mcp_servers": d.get("mcp_servers") or {}} if "mcp_servers" in d else d
+    return norm(a) == norm(b)
 
 
 def _check_yaml_has_penpal(raw_text: str) -> bool:
