@@ -42,6 +42,8 @@ TOOL_COMMIT_MEMORY = "commit_memory"
 TOOL_UPDATE_MEMORY = "update_memory"
 TOOL_PROPOSE_SOURCE_RECIPE = "propose_source_recipe"
 EXCERPT_CHARS = 400
+# New memories are capped at 500 characters on write; older or imported rows are cut here.
+MEMORY_CONTENT_CHARS = 2000
 EVIDENCE_NOT_FOUND = {"status": "not_found", "message": "No evidence with this id is available to this client."}
 SOURCE_UNAVAILABLE_MESSAGE = "原始出处已不可访问 / original source is no longer accessible"
 # Sources whose events have no openable original by design (stored with available=0, locator
@@ -51,6 +53,10 @@ NOT_RESOLVABLE_MESSAGES = {
     "approved_sqlite": "用户授权的第三方数据库行，不提供原文回溯 / rows from a user-approved third-party database have no openable original",
 }
 NOT_RESOLVABLE_DEFAULT = "该来源没有可打开的原始出处 / this source has no openable original"
+
+def _cut(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit] + "…"
+
 
 _MATCH_REASON = "keyword match"
 SENTENCE_KEYWORD_MESSAGE = (
@@ -324,7 +330,7 @@ def _search(grant: Grant, keywords: Any, time_range: Any, sources: Any, limit: A
                 matched = [term for term in terms if term.casefold() in text]
                 if not matched or not visible(row, search_grant):
                     continue
-                memory_hits.append({"id": f"mem_{row['id']}", "kind": "memory", "content": row["content"],
+                memory_hits.append({"id": f"mem_{row['id']}", "kind": "memory", "content": _cut(row["content"], MEMORY_CONTENT_CHARS),
                                     "detail": (row["detail"] or "")[:2000], "type": row["type"],
                                     "scope": row["scope"], "project": row["project"],
                                     "source_tool": row["source_tool"], "created_at": row["created_at"],

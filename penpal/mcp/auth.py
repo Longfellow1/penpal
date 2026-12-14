@@ -154,6 +154,17 @@ def revoke_token(token: str) -> int:
     return cur.rowcount
 
 
+def revoke_other_grants(client_id: str, keep_token: str) -> int:
+    """Revoke every active grant of the client except the one behind keep_token (the whitelist stays)."""
+    conn = get_conn()
+    cur = conn.execute(
+        "UPDATE access_grants SET revoked_at = ? WHERE client_id = ? AND revoked_at IS NULL AND token_hash != ?",
+        (_now().isoformat(), client_id, hash_token(keep_token)),
+    )
+    conn.commit()
+    return cur.rowcount
+
+
 def rotate_grant(client_id: str) -> str:
     """Issue a new token for the client's active grant (same row, same scope); the old token stops
     working at once because only one hash is ever kept per grant. Returns the new plaintext token."""

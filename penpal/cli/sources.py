@@ -85,7 +85,15 @@ def approve_command(ctx: click.Context, id: str, yes: bool, note: str) -> None:
     click.echo(T(f"提案文件：{proposed}", f"Proposal file: {proposed}"))
     click.echo(T("将读取的路径：", "Paths/globs to read:"))
     for history in recipe.history:
-        click.echo(f"  - {history.glob}")
+        click.echo(f"  - {history.glob}  ({history.format})")
+        if history.query:
+            click.echo(T("    查询：", "    Query: ") + history.query)
+        mapping = ", ".join(f"{target} ← {field}" for target, field in history.fields.items())
+        click.echo(T("    字段：", "    Fields: ") + mapping)
+    click.echo(T(
+        "批准后才会校验安装身份和路径，并试读一次；校验不过不会启用。",
+        "Approving checks the installation and paths and test-reads once; nothing is enabled if that fails.",
+    ))
     if not yes and not click.confirm(T("确认批准并启用该配方？", "Approve and enable this recipe?"), default=False):
         return
     try:

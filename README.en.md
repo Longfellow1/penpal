@@ -56,8 +56,10 @@ curl -fsSL https://raw.githubusercontent.com/Longfellow1/penpal/main/install.sh 
 # 2. Check system permissions: doctor lists what's missing, which program to grant, and which Settings pane
 penpal doctor
 
-# 3. Grant an AI access and add the printed config (it prints Claude Code / Codex / Cursor config)
-penpal mcp grant claude --buckets Work,Personal
+# 3. See which AIs are connected. install init connects the AIs it finds, read-only by default (they can search, not write memories)
+penpal connect --list
+# To let them save memories too (commit_memory and friends), add write explicitly
+penpal connect --auto --allow-write
 ```
 
 Then ask Claude Code as usual, for example "What was I researching yesterday afternoon?"
@@ -99,7 +101,7 @@ The daemon alone writes the rotating `penpal.log` (5 MiB with up to 3 backups). 
 | `update_memory` | Correct, withdraw or invalidate a memory |
 | `propose_source_recipe` | Submit a reading recipe for an AI tool Penpal does not read yet; it starts syncing once the recipe passes validation |
 
-Read and write are granted separately: a read-only grant can only search, and the last three tools need write access. `penpal connect --auto` grants read and write; `penpal mcp grant` is read-only unless you add `--operations read,write`. Memories stay on your machine. Whatever is returned enters that AI's conversation and may be sent to its cloud service. Grants are scoped by category (Work / Personal / Private / Financial). `penpal mcp audit` shows which client called which tool when, and how many results came back; query text is not logged.
+Read and write are granted separately: a read-only grant can only search, and the last three tools need write access. `penpal connect --auto` grants read-only unless you add `--allow-write`; when it takes over an AI you set up by hand it keeps that grant's permission and categories; `penpal mcp grant` is read-only unless you add `--operations read,write`. Memories stay on your machine. Whatever is returned enters that AI's conversation and may be sent to its cloud service. Grants are scoped by category (Work / Personal / Private / Financial). `penpal mcp audit` shows which client called which tool when, and how many results came back; query text is not logged.
 
 Note: Work includes every conversation in Claude Code and Codex, including private projects. Run `penpal rules projects` to see imported projects and their current buckets. To move a project to Personal, use its project folder name with `penpal rules add --scope project --value <project-folder> --bucket Personal`, then run `penpal rules rebucket` to update stored events.
 

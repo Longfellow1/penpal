@@ -96,11 +96,11 @@ def _result(payload: dict) -> CallToolResult:
     )
 
 
-COMMIT_DESCRIPTION = """Save settled facts, preferences, decisions or reusable procedures, one line each; skip guesses, credentials, logs and code. New memories remain unconfirmed until the user runs `penpal memory confirm`; unconfirmed procedures are visible only to their authoring tool, and search results carry confirmed. A tool may supersede only memories it wrote. Requires write access; on permission_denied tell the user and do not retry."""
+COMMIT_DESCRIPTION = """Save settled facts, preferences, decisions or reusable procedures, one line of at most 500 characters each and at most 20 per call; skip guesses, credentials, logs and code. New memories remain unconfirmed until the user runs `penpal memory confirm`; unconfirmed procedures are visible only to their authoring tool, and search results carry confirmed. A tool may supersede only memories it wrote. Requires write access; on permission_denied tell the user and do not retry."""
 
 UPDATE_DESCRIPTION = """Change only a memory your tool wrote. action "correct" replaces it with a complete commit_memory item; "revoke" withdraws it; "invalidate" marks it as no longer true. New memories remain unconfirmed until the user runs `penpal memory confirm`; unconfirmed procedures are visible only to their authoring tool, and search results carry confirmed. Requires write access."""
 
-RECIPE_DESCRIPTION = """Teach Penpal to read the chat history of an AI tool it does not read yet. Inspect the tool's local storage yourself, then submit a recipe as TOML text. Penpal validates it deterministically; one that passes returns status pending_approval and is saved for the user, who enables it with `penpal sources approve <id>` (tell them). After approval it syncs incrementally with no model call. Requires write access.
+RECIPE_DESCRIPTION = """Teach Penpal to read the chat history of an AI tool it does not read yet. Inspect the tool's local storage yourself, then submit a recipe as TOML text. Penpal checks its format here and reads nothing it points at; one that passes returns status pending_approval and is saved for the user, who enables it with `penpal sources approve <id>` (tell them). The installation, path and dry-parse rules below are checked at that approval, so a recipe that breaks them is refused there. After approval it syncs incrementally with no model call. Requires write access.
 Format (example):
 id = "orbit"
 name = "Orbit"
@@ -120,7 +120,7 @@ _MEMORY_ITEM_SCHEMA = {
     "properties": {
         "type": {"enum": ["fact", "preference", "decision", "procedure"]},
         "scope": {"enum": ["global", "project"]},
-        "content": {"type": "string", "description": "One line; no credentials."},
+        "content": {"type": "string", "maxLength": 500, "description": "One line of at most 500 characters; no credentials."},
         "project": {"type": "string", "description": "Required when scope is project: the current repository or project name."},
         "evidence_ids": {"type": "array", "items": {"type": "string"},
                          "description": "Optional evd_ IDs from search_context results the memory came from."},
@@ -230,7 +230,7 @@ def build_server(
     @server.tool(description=COMMIT_DESCRIPTION)
     def commit_memory(
         items: Annotated[Any, Field(json_schema_extra={
-            "type": "array", "items": _MEMORY_ITEM_SCHEMA, "minItems": 1,
+            "type": "array", "items": _MEMORY_ITEM_SCHEMA, "minItems": 1, "maxItems": 20,
             "description": "Memories to save, one line each."})],
     ) -> CallToolResult:
         return _result(memory_tools.commit_memory(token_provider(), items, client=client_provider()))

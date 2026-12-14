@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 import json
 import sqlite3
+import time
 import plistlib
 import re
 import shutil
@@ -150,14 +151,19 @@ def check_path(path: Path, identity: Identity, home: Path) -> None:
     raise ValueError("path outside identity-derived roots")
 
 
+def _static_parts(glob: str, lookup: Mapping[str, str]) -> tuple[str, ...]:
+    """The glob's path parts, refusing wildcards anywhere but the file name. Touches no files."""
+    parts = Path(expand_vars_and_tilde(glob, lookup)).parts
+    if any(any(char in part for char in "*?[") for part in parts[:-1]):
+        raise ValueError("wildcards in directory components are not supported for user recipes")
+    return parts
+
+
 def check_recipe_paths(tool: ToolRecipe, identity: Identity, env: Mapping[str, str] | None = None) -> None:
     lookup = os.environ if env is None else env
     home = Path(lookup.get("HOME") or str(Path.home()))
     for history in tool.history:
-        expanded = expand_vars_and_tilde(history.glob, lookup)
-        parts = Path(expanded).parts
-        if any(any(char in part for char in "*?[") for part in parts[:-1]):
-            raise ValueError("wildcards in directory components are not supported for user recipes")
+        parts = _static_parts(history.glob, lookup)
         static = []
         for part in parts:
             if any(char in part for char in "*?["):
@@ -168,6 +174,11 @@ def check_recipe_paths(tool: ToolRecipe, identity: Identity, env: Mapping[str, s
 
 MAX_PROBE_BYTES = 10 * 1024 * 1024
 MAX_PROBE_LINES = 10000
+# A recipe's SQL is untrusted until the user approves it, and even then a recursive CTE can spin
+# forever; the probe gives up after this long.
+PROBE_TIMEOUT_SECONDS = 5.0
+# Proposals from AI hosts wait for the user; cap how many can pile up.
+MAX_PENDING_PROPOSALS = 20
 
 
 def validate_binding(tool: ToolRecipe, env: Mapping[str, str] | None = None) -> None:
@@ -207,8 +218,15 @@ def validate_recipe(tool: ToolRecipe, env: Mapping[str, str] | None = None) -> t
                     with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) as conn:
                         conn.execute("PRAGMA query_only=ON")
                         conn.row_factory = sqlite3.Row
+                        deadline = time.monotonic() + PROBE_TIMEOUT_SECONDS
+                        conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 10_000)
                         query = history.query.strip().rstrip(";")
-                        rows = conn.execute(f"SELECT * FROM ({query}) LIMIT {MAX_PROBE_LINES + 1}").fetchall()
+                        try:
+                            rows = conn.execute(f"SELECT * FROM ({query}) LIMIT {MAX_PROBE_LINES + 1}").fetchall()
+                        except sqlite3.OperationalError as exc:
+                            if time.monotonic() > deadline:
+                                raise ValueError("probe query took too long") from exc
+                            raise
                     if len(rows) > MAX_PROBE_LINES:
                         raise ValueError("probe row limit exceeded")
                     records = (dict(row) for row in rows)
@@ -261,13 +279,36 @@ def _write_atomic(directory: Path, path: Path, text: str) -> None:
             os.unlink(name)
 
 
+def _static_check(content: str, env: Mapping[str, str] | None = None) -> ToolRecipe:
+    """Checks that need nothing from disk: schema, shape, built-in conflicts, glob shape."""
+    from penpal.sources.recipes.catalog import load_catalog, load_recipe_from_string
+
+    tool = load_recipe_from_string(content)
+    if tool.adapter or not tool.readable or not tool.history:
+        raise ValueError("user recipe must contain readable histories and no adapter")
+    if any(t.id == tool.id and t.adapter for t in load_catalog()):
+        raise ValueError("该工具由内置插件采集，格式变化随版本修复")
+    lookup = os.environ if env is None else env
+    for history in tool.history:
+        _static_parts(history.glob, lookup)
+    return tool
+
+
 def propose_recipe(content: str, *, data_dir: Path | None = None, env: Mapping[str, str] | None = None, summary: dict | None = None) -> ToolRecipe:
-    tool, files, turns = _validate_recipe_content(content, env)
+    """Stage a recipe for the user's approval without reading anything it points at.
+
+    The identity, path and probe checks all look at the disk, and their outcome would tell the
+    proposer what is installed or what a file holds, so they run at `penpal sources approve`
+    (save_recipe), after the user has seen the paths and the query."""
+    tool = _static_check(content, env)
     directory = _ensure_catalog_dir(data_dir)
     proposed = directory / (tool.id + ".proposed")
+    pending = [path for path in directory.glob("*.proposed") if path != proposed]
+    if not proposed.exists() and len(pending) >= MAX_PENDING_PROPOSALS:
+        raise ValueError("too many pending recipes; ask the user to approve or reject some first")
     _write_atomic(directory, proposed, content)
     if summary is not None:
-        summary.update(id=tool.id, name=tool.name, matched_files=files, parsed_turns=turns)
+        summary.update(id=tool.id, name=tool.name)
     return tool
 
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 from penpal.mcp import audit
 from penpal.mcp.auth import check_access
 from penpal.mcp.tools import TOOL_COMMIT_MEMORY, TOOL_UPDATE_MEMORY, permission_denied
-from penpal.memory.writer import Denied, commit_one, writable_target
+from penpal.memory.writer import MAX_ITEMS_PER_CALL, Denied, commit_one, writable_target
 from penpal.store.db import get_conn
 
 
@@ -31,6 +31,8 @@ def commit_memory(token, items, *, client=None):
     def action(conn, grant):
         if not isinstance(items, list) or not items:
             raise ValueError("items must be a non-empty list")
+        if len(items) > MAX_ITEMS_PER_CALL:
+            raise ValueError(f"at most {MAX_ITEMS_PER_CALL} items per call")
         return {"items": [commit_one(conn, item, grant) for item in items]}
     return _run(token, client, TOOL_COMMIT_MEMORY, action)
 
