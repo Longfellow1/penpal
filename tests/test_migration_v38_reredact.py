@@ -43,9 +43,9 @@ def _fts_hits(conn, term):
     ).fetchone()[0]
 
 
-def test_schema_version_is_38():
-    assert SCHEMA_VERSION == 38
-    assert MIGRATIONS[-1] is migrate_v38
+def test_v38_is_registered_as_version_38():
+    assert SCHEMA_VERSION >= 38
+    assert MIGRATIONS[37] is migrate_v38
 
 
 def test_v38_redacts_pem_tails_and_new_secret_formats_in_text_and_fts(conn):

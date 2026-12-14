@@ -18,7 +18,10 @@ Resolution order for an event:
      ax_text / clipboard / window / keyboard rows of a browser take the URL of the nearest browser_url
      row of the same browser at or before them,
      within SITE_LOOKBACK (10 minutes); with none they stay at the app level.
-  4. otherwise None: an unmapped plugin source is never auto-placed in a shareable bucket (PRD:
+  4. Plugins that read a store the user approved for one app (APP_HINT_SOURCES: approved_sqlite,
+     leveldb_reader) are classified like that app's capture rows, by the app in
+     metadata_json["app_hint"]; with no hint they are Personal.
+  5. otherwise None: an unmapped plugin source is never auto-placed in a shareable bucket (PRD:
      uncertain origin must not default to a low-sensitivity bucket), so no grant can read it.
 
 The bucket is stamped on the row at ingest; changing rules is not retroactive until
@@ -60,6 +63,11 @@ SITE_LOOKBACK = timedelta(minutes=10)
 # Browser-history plugins (D28): every row is one visit with its own URL in metadata_json["url"]. They
 # are bucketed by site like browser_url, with no app-level default (see resolve_bucket).
 SITE_HISTORY_SOURCES = frozenset({"chrome_history", "safari_history"})
+# Plugins that read a store the user approved app by app (an app's SQLite database, an app's LevelDB
+# folder). Their rows have no app_name; the approved app is in metadata_json["app_hint"]. They are
+# bucketed like that app's capture rows (classify_capture_app), so an approved Cursor or ChatGPT store
+# lands in Work, a banking app's in Financial, an opted-in chat app's in Private, any other in Personal.
+APP_HINT_SOURCES = frozenset({"approved_sqlite", "leveldb_reader"})
 
 _overrides: Optional[dict[str, str]] = None
 _app_overrides: Optional[dict[str, str]] = None
@@ -132,6 +140,25 @@ def url_from_metadata(metadata_json: Optional[str]) -> Optional[str]:
         return None
     url = payload.get("url") if isinstance(payload, dict) else None
     return url if isinstance(url, str) and url.strip() else None
+
+
+def app_hint_from_metadata(metadata_json: Optional[str]) -> Optional[str]:
+    if not metadata_json or "app_hint" not in metadata_json:
+        return None
+    try:
+        payload = json.loads(metadata_json)
+    except (TypeError, ValueError):
+        return None
+    hint = payload.get("app_hint") if isinstance(payload, dict) else None
+    return hint.strip() if isinstance(hint, str) and hint.strip() else None
+
+
+def effective_app_name(source: Optional[str], app_name: Optional[str], metadata_json: Optional[str]) -> Optional[str]:
+    """The app a row is bucketed by: its app_name, or for APP_HINT_SOURCES rows without one, the
+    approved app recorded in metadata_json["app_hint"]."""
+    if source in APP_HINT_SOURCES and not (app_name or "").strip():
+        return app_hint_from_metadata(metadata_json)
+    return app_name
 
 
 def _parse_ts(value: Optional[str]) -> Optional[datetime]:
@@ -408,6 +435,8 @@ def resolve_bucket(
             if site:
                 return site
         return classify_capture_app(app_name, process_name, app_overrides)
+    if default is None and source in APP_HINT_SOURCES:
+        return classify_capture_app(app_name, process_name, app_overrides)
     return default
 
 
@@ -428,6 +457,7 @@ def resolve_for_event(
         url = url_from_metadata(metadata_json)
         if url is None and source in SITE_INHERIT_SOURCES:
             url = nearest_browser_url(conn, app_name, process_name, ts_start, window_title)
+    app_name = effective_app_name(source, app_name, metadata_json)
     return resolve_bucket(
         source, app_name, process_name, rules=load_bucket_rules(conn),
         project=project_from_metadata_json(metadata_json), url=url,
@@ -454,7 +484,8 @@ def reapply_buckets(conn: sqlite3.Connection, *, only_missing: bool = False) -> 
             if url is None and row["source"] in SITE_INHERIT_SOURCES:
                 url = timeline.lookup(row["app_name"], row["process_name"], row["ts_start"], row["window_title"])
         new = resolve_bucket(
-            row["source"], row["app_name"], row["process_name"], rules=rules, overrides=overrides,
+            row["source"], effective_app_name(row["source"], row["app_name"], row["metadata_json"]),
+            row["process_name"], rules=rules, overrides=overrides,
             project=project_from_metadata_json(row["metadata_json"]),
             app_overrides=app_overrides, url=url, site_overrides=site_overrides,
         )
