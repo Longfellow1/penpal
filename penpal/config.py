@@ -270,7 +270,6 @@ class Config(BaseModel):
     def load(cls) -> "Config":
         """Load config from ~/.penpal/config.toml, falling back to defaults (./config.toml only with PENPAL_DEV=1)."""
         from penpal.utils.env import load_dotenv_quiet
-        from penpal.utils.paths import get_config_path
 
         load_dotenv_quiet()
         for p in _config_candidates():
