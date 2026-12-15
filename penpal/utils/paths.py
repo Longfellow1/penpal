@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import logging
 import os
 import pwd
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import sqlite3
 
 LOGGER = logging.getLogger(__name__)
 _SECURED_DIRS: set[str] = set()
@@ -102,23 +108,106 @@ _LEGACY_LOG_NAME = "keypulse.log"
 _DEFERRED_RENAMES: set[str] = set()  # warn once per process while the old database is held
 
 
+_LEGACY_LABELS_LOOP = (
+    "for l in daemon healthcheck hud obsidian-sync obsidian-sync-hourly; "
+    "do launchctl bootout gui/$(id -u)/com.keypulse.$l 2>/dev/null; done"
+)
+LEGACY_DIR_STOP_MESSAGE = (
+    "发现旧版 KeyPulse 的数据目录 ~/.keypulse，Penpal 0.5.0 起不再自动搬迁。\n"
+    "保留旧数据，按顺序做：\n"
+    "  1. 退出所有接了 KeyPulse 的 AI 工具（Claude Code、Codex、Cursor 等），再停掉旧服务：\n"
+    f"     {_LEGACY_LABELS_LOOP}\n"
+    "  2. 确认旧进程都已退出：pgrep -fl keypulse 没有输出\n"
+    "  3. 先备份：cp -Rp ~/.keypulse ~/keypulse-backup\n"
+    "  4. 搬数据：mv ~/.keypulse ~/.penpal\n"
+    "  5. 重新安装服务：penpal install init，再用 penpal doctor 核对数据库路径和记录数\n"
+    "不要旧数据：把 ~/.keypulse 改名或删除后重试。\n"
+    "Found an old KeyPulse data directory (~/.keypulse); Penpal 0.5.0 no longer moves it.\n"
+    "To keep the data, in order:\n"
+    "  1. Quit every AI tool connected to KeyPulse (Claude Code, Codex, Cursor, ...), then stop the old services:\n"
+    f"     {_LEGACY_LABELS_LOOP}\n"
+    "  2. Check that no old process is left: pgrep -fl keypulse prints nothing\n"
+    "  3. Back up first: cp -Rp ~/.keypulse ~/keypulse-backup\n"
+    "  4. Move the data: mv ~/.keypulse ~/.penpal\n"
+    "  5. Reinstall the service: penpal install init, then check the database path and record count with penpal doctor\n"
+    "To start fresh: rename or delete ~/.keypulse, then retry."
+)
+
+
+def legacy_dir_holds_data(old: Path) -> bool:
+    """True when ~/.keypulse still holds a database or a config worth keeping. Empty files and
+    0.4's migration marker (the directory left behind after the move) are not data."""
+    for name in (_LEGACY_DB_NAME, "penpal.db", "config.toml"):
+        candidate = old / name
+        try:
+            if candidate.is_file() and not candidate.is_symlink() and candidate.stat().st_size > 0:
+                return True
+        except OSError:
+            return True  # unreadable: stop rather than start beside data we cannot see
+    return False
+
+
+def resolve_legacy_data_path(value: str, home: Path | None = None) -> str:
+    """Map a config path under ~/.keypulse to the same place under ~/.penpal.
+
+    Penpal 0.4 moved ~/.keypulse to ~/.penpal and mapped such paths when loading the config, so a
+    config whose rewrite was skipped (for example a single-quoted value) kept working. Without the
+    same mapping 0.5 would open an empty database inside the old marker directory."""
+    home = home if home is not None else Path.home()
+    tilde_old = f"~/{_LEGACY_DIRNAME}"
+    if value == tilde_old or value.startswith(tilde_old + "/"):
+        return "~/.penpal" + value[len(tilde_old):]
+    absolute_old = str(home / _LEGACY_DIRNAME)
+    if value == absolute_old or value.startswith(absolute_old + "/"):
+        return str(home / ".penpal") + value[len(absolute_old):]
+    return value
+
+
+def db_lock_path(db_path: Path) -> Path:
+    """One lock file per database across its old and new names, so the rename, the first open and
+    migrations never run at the same time in two processes."""
+    name = "penpal.db" if db_path.name == _LEGACY_DB_NAME else db_path.name
+    return db_path.with_name(f"{name}.migrate.lock")
+
+
+@contextlib.contextmanager
+def try_db_lock(db_path: Path):
+    """Hold the database lock if it is free right now; yields whether it was acquired."""
+    lock_path = db_lock_path(db_path)
+    try:
+        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        yield False
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def open_existing_db(path: Path, **kwargs) -> "sqlite3.Connection":
+    """Open a database file that must already exist; never creates an empty one."""
+    import sqlite3
+
+    return sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True, **kwargs)
+
+
 def _check_unmigrated_legacy_dir(home: Path, data_dir: Path) -> None:
     """Stop before creating an empty ~/.penpal next to a KeyPulse directory that still holds data."""
     if data_dir.exists() or data_dir.is_symlink():
         return
     old = _guard_penpal_path(home / _LEGACY_DIRNAME)
-    if not any((old / name).exists() for name in (_LEGACY_DB_NAME, "penpal.db", "config.toml")):
+    if not legacy_dir_holds_data(old):
         return
-    raise LegacyDataDirError(
-        "发现旧版 KeyPulse 的数据目录 ~/.keypulse，Penpal 0.5.0 起不再自动搬迁。\n"
-        "保留旧数据：先退出旧版 KeyPulse（launchctl bootout gui/$(id -u)/com.keypulse.daemon），"
-        "再运行 mv ~/.keypulse ~/.penpal，并把 ~/.penpal/config.toml 里的 .keypulse 改成 .penpal。\n"
-        "不要旧数据：把 ~/.keypulse 改名或删除后重试。\n"
-        "Found an old KeyPulse data directory (~/.keypulse); Penpal 0.5.0 no longer moves it.\n"
-        "To keep the data: stop old KeyPulse (launchctl bootout gui/$(id -u)/com.keypulse.daemon), "
-        "run mv ~/.keypulse ~/.penpal, then change .keypulse to .penpal in ~/.penpal/config.toml.\n"
-        "To start fresh: rename or delete ~/.keypulse, then retry."
-    )
+    raise LegacyDataDirError(LEGACY_DIR_STOP_MESSAGE)
 
 
 def adopt_legacy_db(path: Path) -> Path:
@@ -126,22 +215,34 @@ def adopt_legacy_db(path: Path) -> Path:
 
     The rename happens only while no other process has the old database open: leaving WAL mode
     succeeds only for the sole connection (and folds the WAL into the main file), and the exclusive
-    transaction then holds the file while it is renamed. If an old daemon or MCP server still has it
-    open, this process keeps using the old file and the rename is retried on the next start, so the
-    data is never split across two files.
+    transaction then holds the file while it is renamed. If any other Penpal process (daemon, HUD, an
+    AI tool's MCP server) still has it open, this process keeps using the old file and the rename is
+    tried again by the next process that resolves the path, so the data is never split across two files.
+
+    With a daemon and MCP servers running, that moment may never come, so ``keypulse.db`` is a
+    permanently supported name, not transition code: never remove this fallback (decided 2026-12-15).
     """
     if path.name != "penpal.db" or path.exists():
         return path
     legacy = path.with_name(_LEGACY_DB_NAME)
     if not legacy.is_file() or legacy.is_symlink():
         return path
+    with try_db_lock(path) as locked:
+        if not locked:  # another process is renaming or migrating; open whichever file exists
+            return path if path.exists() or not legacy.exists() else legacy
+        return _rename_legacy_db(path, legacy)
+
+
+def _rename_legacy_db(path: Path, legacy: Path) -> Path:
     import sqlite3
 
+    if path.exists() or not legacy.is_file():
+        return path
     try:
-        conn = sqlite3.connect(str(legacy), timeout=0, isolation_level=None)
+        conn = open_existing_db(legacy, timeout=0, isolation_level=None)
     except sqlite3.Error as exc:
         LOGGER.warning("legacy database open failed: %s", type(exc).__name__)
-        return legacy
+        return path if path.exists() or not legacy.exists() else legacy
     try:
         try:
             mode = conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
@@ -151,7 +252,8 @@ def adopt_legacy_db(path: Path) -> Path:
         except sqlite3.Error as exc:
             if str(legacy) not in _DEFERRED_RENAMES:
                 _DEFERRED_RENAMES.add(str(legacy))
-                LOGGER.warning("legacy database in use, rename deferred: %s", type(exc).__name__)
+                # Expected while other Penpal processes run (see above), so not a warning users see.
+                LOGGER.debug("legacy database in use, rename deferred: %s", type(exc).__name__)
             return legacy
         if path.exists():  # another process finished the rename first
             return path

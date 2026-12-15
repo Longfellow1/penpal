@@ -294,7 +294,10 @@ class Config(BaseModel):
         load_dotenv_quiet()
         for p in _config_candidates():
             if p.exists():
-                return read_config(p)
+                config = read_config(p)
+                if p == get_config_path():
+                    _rewrite_legacy_paths(p)
+                return config
         return cls()
 
     @property
@@ -348,7 +351,55 @@ def read_toml(path: Path | str) -> dict:
 
 def read_config(path: Path | str) -> Config:
     """Read and validate a Penpal config file from an explicit path."""
-    return Config.model_validate(read_toml(path))
+    from penpal.utils.paths import resolve_legacy_data_path
+
+    config = Config.model_validate(read_toml(path))
+    # A path still under the old ~/.keypulse means the same place under ~/.penpal (as in 0.4).
+    for field in ("db_path", "log_path"):
+        setattr(config.app, field, resolve_legacy_data_path(getattr(config.app, field)))
+    return config
+
+
+_LEGACY_PATH_LINE_RE = re.compile(r"""^(\s*(?:db_path|log_path)\s*=\s*)(["'])([^"'\\]*)\2(.*)$""")
+LEGACY_CONFIG_BACKUP_NAME = "config.toml.bak-pre-0.5"
+
+
+def _rewrite_legacy_paths(path: Path) -> bool:
+    """Rewrite db_path/log_path values under ~/.keypulse in place, keeping one backup of the
+    original. Loading already maps them; the rewrite keeps the config correct once that mapping goes."""
+    from penpal.utils.paths import resolve_legacy_data_path
+
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        original = path.read_text(encoding="utf-8")
+        if ".keypulse" not in original:
+            return False
+        lines = []
+        changed = False
+        for line in original.splitlines(keepends=True):
+            body = line.rstrip("\r\n")
+            eol = line[len(body):]
+            match = _LEGACY_PATH_LINE_RE.match(body)
+            if match:
+                new_value = resolve_legacy_data_path(match.group(3))
+                if new_value != match.group(3):
+                    quote = match.group(2)
+                    body = f"{match.group(1)}{quote}{new_value}{quote}{match.group(4)}"
+                    changed = True
+            lines.append(body + eol)
+        if not changed:
+            return False
+        mode = path.stat().st_mode & 0o777
+        backup = path.with_name(LEGACY_CONFIG_BACKUP_NAME)
+        if not backup.exists():
+            atomic_write_text(backup, original)
+            os.chmod(backup, mode)
+        atomic_write_text(path, "".join(lines))
+        os.chmod(path, mode)
+        return True
+    except (OSError, UnicodeError):
+        return False  # loading still maps the paths; the rewrite is retried on the next load
 
 
 def read_cleaning_config(path: Path | None = None) -> dict:

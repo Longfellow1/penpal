@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from penpal.store.migrations import run_migrations
 from penpal.store.migrations import SCHEMA_VERSION
-from penpal.utils.paths import follow_renamed_db
+from penpal.utils.paths import db_lock_path, follow_renamed_db, open_existing_db
 
 _local = threading.local()
 
@@ -28,7 +28,7 @@ def _migration_lock(db_path: Path, timeout: float | None = None):
     """Acquire an exclusive flock on <db_path>.migrate.lock with a timeout."""
     if timeout is None:
         timeout = MIGRATION_LOCK_TIMEOUT_SEC
-    lock_path = db_path.with_name(f"{db_path.name}.migrate.lock")
+    lock_path = db_lock_path(db_path)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
     start_time = time.monotonic()
@@ -154,6 +154,23 @@ def initialized_db_path() -> Path | None:
     return _db_path
 
 
+def _connect(path: Path) -> sqlite3.Connection:
+    """Open the database. The old KeyPulse file name is opened only if it still exists: another
+    process may have renamed it since this one resolved the path, and connecting to the old name
+    must then reach the renamed file instead of creating an empty database there."""
+    global _db_path
+    if path.name != "keypulse.db":
+        return sqlite3.connect(str(path), timeout=15, check_same_thread=False)
+    try:
+        return open_existing_db(path, timeout=15, check_same_thread=False)
+    except sqlite3.OperationalError:
+        renamed = follow_renamed_db(path)
+        if renamed == path:
+            raise
+        _db_path = renamed
+        return sqlite3.connect(str(renamed), timeout=15, check_same_thread=False)
+
+
 def _get_conn() -> sqlite3.Connection:
     global _db_path
     if _db_path is not None:
@@ -166,7 +183,7 @@ def _get_conn() -> sqlite3.Connection:
     if not hasattr(_local, "conn") or _local.conn is None:
         if _db_path is None:
             raise RuntimeError("DB not initialized. Call init_db() first.")
-        conn = sqlite3.connect(str(_db_path), timeout=15, check_same_thread=False)
+        conn = _connect(_db_path)
         conn.execute("PRAGMA busy_timeout=15000")
         conn.row_factory = sqlite3.Row
         _local.conn = conn
