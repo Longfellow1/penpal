@@ -22,7 +22,13 @@ def _db_file(conn: sqlite3.Connection) -> Path | None:
 
 
 def _backup_pattern(db_path: Path) -> re.Pattern[str]:
-    return re.compile(rf"^{re.escape(db_path.name)}\.v\d+-(?P<stamp>{_STAMP})\.bak$")
+    # penpal.db was keypulse.db before 0.5.0 renamed it in place: backups taken under the old name
+    # are the same database, so they count toward the kept backups and are removed by purge.
+    names = [db_path.name]
+    if db_path.name == "penpal.db":
+        names.append("keypulse.db")  # KeyPulse leftover (ENGINEERING §7: remove in 0.6.0)
+    alternatives = "|".join(re.escape(name) for name in names)
+    return re.compile(rf"^(?:{alternatives})\.v\d+-(?P<stamp>{_STAMP})\.bak$")
 
 
 def write_pre_migration_backup(conn: sqlite3.Connection, current_version: int) -> Path | None:

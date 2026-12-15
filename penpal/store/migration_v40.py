@@ -20,12 +20,12 @@ _OLD_LOCATOR_PREFIX = "keypulse://event/"
 
 
 def migrate_v40(conn: sqlite3.Connection) -> None:
-    # The LIKE prefilter keeps json parsing to the few rows that mention the old key.
+    # Matched on the parsed JSON, not the raw text: a key written with escapes ("via_\u006beypulse")
+    # is the same key, and a text prefilter would leave such a row visible in default search.
     conn.execute(
         "UPDATE raw_events SET metadata_json = json_set(json_remove(metadata_json, '$.via_keypulse'), "
         "'$.via_penpal', json('true')) "
-        "WHERE metadata_json LIKE '%via_keypulse%' AND json_valid(metadata_json) "
-        "AND json_extract(metadata_json, '$.via_keypulse') = 1"
+        "WHERE json_valid(metadata_json) AND json_extract(metadata_json, '$.via_keypulse') = 1"
     )
     conn.execute(
         "UPDATE evidence SET locator = ? || substr(locator, ?) WHERE substr(locator, 1, ?) = ?",

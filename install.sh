@@ -57,6 +57,27 @@ if [[ "$DEV_MODE" == true && -z "$REPO_DIR" ]]; then
 fi
 CONFIG_FILE="$PENPAL_DIR/config.toml"
 
+# ── Unmoved KeyPulse data ─────────────────────────────────────────────────────
+# Same check as `penpal` itself (penpal/utils/paths.py, KeyPulse leftover, remove in 0.6.0), made
+# before anything creates ~/.penpal: once it exists the old data would be silently left behind.
+LEGACY_DIR="$HOME/.keypulse"
+if [[ ! -e "$PENPAL_DIR" && ! -L "$PENPAL_DIR" ]]; then
+  for legacy_file in keypulse.db penpal.db config.toml; do
+    if [[ -f "$LEGACY_DIR/$legacy_file" && ! -L "$LEGACY_DIR/$legacy_file" && -s "$LEGACY_DIR/$legacy_file" ]]; then
+      error "Found old KeyPulse data in ~/.keypulse; Penpal 0.5.0 no longer moves it."
+      echo "  To keep it, in order:"
+      echo "    1. Quit every AI tool connected to KeyPulse, then stop the old services:"
+      echo '       for l in daemon healthcheck hud obsidian-sync obsidian-sync-hourly; do launchctl bootout gui/$(id -u)/com.keypulse.$l 2>/dev/null; done'
+      echo "    2. Check that no old process is left: pgrep -fl keypulse prints nothing"
+      echo "    3. Back up first: cp -Rp ~/.keypulse ~/keypulse-backup"
+      echo "    4. Move the data: mv ~/.keypulse ~/.penpal"
+      echo "    5. Run this installer again."
+      echo "  To start fresh: rename or delete ~/.keypulse, then run this installer again."
+      exit 1
+    fi
+  done
+fi
+
 # ── Detect shell profile ───────────────────────────────────────────────────────
 detect_profile() {
   if [[ -n "${ZSH_VERSION:-}" ]] || [[ "$SHELL" == */zsh ]]; then

@@ -93,7 +93,7 @@ Penpal 有多个常驻进程：后台服务（launchd）、健康检查 job、HU
 - 过渡兼容代码登记在这里，到期删除：
   | 内容 | 位置 | 删除版本 |
   |---|---|---|
-  | KeyPulse 旧文件名一次性改名（`keypulse.db` / `keypulse.log` → `penpal.*`）、未搬迁 `~/.keypulse` 时的停止提示 | `penpal/utils/paths.py`；配置里 `keypulse.db` 视为 `penpal.db` 在 `penpal/config.py` | 0.6.0 |
+  | KeyPulse 旧文件名一次性改名（`keypulse.db` / `keypulse.log` → `penpal.*`，旧名只按已存在的文件打开）、未搬迁 `~/.keypulse` 时的停止提示（`install.sh` 同样检查） | `penpal/utils/paths.py`、`penpal/store/db.py`、`install.sh`；配置里 `keypulse.db` 视为 `penpal.db`、`~/.keypulse` 下的路径视为 `~/.penpal` 并改写一次在 `penpal/config.py`；旧名备份计入保留和 purge 在 `penpal/store/backups.py` | 0.6.0（删前确认 0.6.0 对仍指向 `~/.keypulse` 的配置会停下提示，不会建空库） |
 | doctor 对 KeyPulse 残留（旧 App、launchd plist、MCP 配置、PID/日志）的只读报告与 `maintenance clean-legacy` | `penpal/cli/legacy.py`、`penpal/cli/doctor.py`、`penpal/cli/maintenance.py` | 0.6.0 |
 | PR1 daemon runtime record v1 的读取兼容（缺少 config / schema identity 字段） | `penpal/foundation/runtime_record.py` | 0.5.0 |
 
