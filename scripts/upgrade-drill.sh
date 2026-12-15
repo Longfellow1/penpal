@@ -75,6 +75,7 @@ LAST_FINGERPRINT=""
 CANDIDATE_FINGERPRINT_1=""
 OLD_PID=""
 OLD_DB_PATH=""
+EXPECTED_DB_PATH=""
 HEALTH_RUNS_BEFORE_UPGRADE=""
 STATUS_OUTPUT=""
 STATUS_RC=0
@@ -448,6 +449,79 @@ install_previous_release() {
   printf 'previous_release_pid=%s db_path=%s healthcheck_runs=%s\n' "$OLD_PID" "$OLD_DB_PATH" "$HEALTH_RUNS_BEFORE_UPGRADE"
 }
 
+# A KeyPulse-era user on 0.4: the data dir was moved to ~/.penpal but the database kept its old name
+# keypulse.db, and config.toml still names ~/.keypulse (single quotes: 0.4's rewrite skipped them).
+# 0.5.0 must rename the file once, keep every row, and never open an empty database instead.
+LEGACY_MARKER="drill-$RANDOM-$RANDOM"
+seed_keypulse_era_database() {
+  local data_dir legacy_db config
+  data_dir="$(dirname "$OLD_DB_PATH")"
+  legacy_db="$data_dir/keypulse.db"
+  config="$HOME/.penpal/config.toml"
+  if ! penpal stop; then
+    fail_check "could not stop the previous release before seeding the old database name"
+    return 1
+  fi
+  if ! wait_for_state not_running 30; then return 1; fi
+  if ! sqlite3 "$OLD_DB_PATH" "PRAGMA wal_checkpoint(TRUNCATE); CREATE TABLE IF NOT EXISTS drill_marker(x TEXT); INSERT INTO drill_marker VALUES ('$LEGACY_MARKER');" >/dev/null; then
+    fail_check "could not write the marker row into $OLD_DB_PATH"
+    return 1
+  fi
+  mv "$OLD_DB_PATH" "$legacy_db"
+  rm -f "$OLD_DB_PATH-wal" "$OLD_DB_PATH-shm"
+  mkdir -p "$HOME/.keypulse"
+  printf 'migrated_at=drill\nnew_path=%s\n' "$HOME/.penpal" > "$HOME/.keypulse/MIGRATED_TO_PENPAL"
+  if grep -q '^db_path' "$config"; then
+    sed -i '' "s|^db_path.*|db_path = '~/.keypulse/keypulse.db'|" "$config"
+  else
+    sed -i '' "s|^\[app\]|[app]\\
+db_path = '~/.keypulse/keypulse.db'|" "$config"
+  fi
+  grep -n "db_path" "$config"
+  if ! penpal start; then
+    fail_check "previous release did not start on the KeyPulse-era database"
+    return 1
+  fi
+  if ! wait_for_state running 60; then
+    CHECK_REASON="previous release did not reach running on keypulse.db ($(status_summary))"
+    return 1
+  fi
+  OLD_DB_PATH="$(status_field db_path)"
+  if [[ "$OLD_DB_PATH" != "$legacy_db" ]]; then
+    fail_check "previous release opened '$OLD_DB_PATH', expected the KeyPulse-era '$legacy_db'"
+    return 1
+  fi
+  EXPECTED_DB_PATH="$data_dir/penpal.db"
+  printf 'seeded keypulse_era_db=%s marker=%s\n' "$legacy_db" "$LEGACY_MARKER"
+}
+
+check_keypulse_era_database_renamed() {
+  local db_path marker
+  read_status
+  db_path="$(status_field db_path)"
+  if [[ "$db_path" != "$EXPECTED_DB_PATH" ]]; then
+    fail_check "after upgrade status reports '$db_path', expected '$EXPECTED_DB_PATH'"
+    return 1
+  fi
+  if [[ -e "$(dirname "$EXPECTED_DB_PATH")/keypulse.db" ]]; then
+    fail_check "keypulse.db still exists beside penpal.db after the upgrade"
+    return 1
+  fi
+  if [[ -e "$HOME/.keypulse/penpal.db" || -e "$HOME/.keypulse/keypulse.db" ]]; then
+    fail_check "a database was created inside ~/.keypulse"
+    return 1
+  fi
+  marker="$(sqlite3 -readonly "$db_path" "SELECT x FROM drill_marker;" 2>&1 || true)"
+  if [[ "$marker" != "$LEGACY_MARKER" ]]; then
+    fail_check "the renamed database lost the marker row (got '$marker')"
+    return 1
+  fi
+  if grep -q '\.keypulse' "$HOME/.penpal/config.toml"; then
+    fail_check "config.toml still names ~/.keypulse after the upgrade"
+    return 1
+  fi
+}
+
 upgrade_to_candidate_one() {
   job_print "$HEALTH_TARGET"
   if [[ "$JOB_RC" != 0 || ! "$(job_runs)" =~ ^[0-9]+$ ]]; then
@@ -734,8 +808,8 @@ check_database_state() {
     fail_check "status did not report db_path"
     return 1
   fi
-  if [[ "$MODE" == "upgrade" && "$db_path" != "$OLD_DB_PATH" ]]; then
-    fail_check "status db_path changed across upgrade (before=$OLD_DB_PATH after=$db_path)"
+  if [[ "$MODE" == "upgrade" && "$db_path" != "$EXPECTED_DB_PATH" ]]; then
+    fail_check "status db_path is not the expected one after upgrade (before=$OLD_DB_PATH expected=$EXPECTED_DB_PATH after=$db_path)"
     return 1
   fi
   # db_size_mb counts only the main file; a fresh WAL-mode DB keeps its pages in -wal, so size can read 0.
@@ -898,6 +972,7 @@ check runner_tools check_runner_tools
 
 if [[ "$MODE" == "upgrade" ]]; then
   check previous_release_running install_previous_release
+  check previous_release_on_keypulse_era_database seed_keypulse_era_database
   check previous_release_hud_started start_previous_hud
   check candidate_upgrade_install_sh upgrade_to_candidate_one
 else
@@ -914,6 +989,9 @@ check candidate_daemon_running_and_identity check_candidate_running
 check daemon_runs_from_penpal_app check_daemon_runs_from_app
 check healthcheck_ran_successfully_after_install check_healthcheck_after_upgrade
 check database_opens_and_reports_size check_database_state
+if [[ "$MODE" == "upgrade" ]]; then
+  check keypulse_era_database_renamed_with_data check_keypulse_era_database_renamed
+fi
 check readonly_commands_do_not_traceback check_read_only_commands
 check restart_reaches_running_with_new_pid check_restart_cycle
 check stop_is_not_revived_by_watchdog_and_start_works check_stop_watchdog_start
