@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from penpal.capabilities.base import Capability, CheckResult, HealthState, Signal
 from penpal.capabilities.builtin._common import (
+    MISSING_MACOS_BRIDGE_HINT,
     capture_pipeline_healthy,
     now_ts,
     watcher_has_recent_emit,
@@ -23,7 +24,7 @@ class AccessibilityPermissionCapability(Capability):
     #   (a) make install（自动跑 tcc-reset + onboard 走原生授权）
     #   (b) 在系统设置 Accessibility 列表里点 - 删除 Penpal 后重新添加
     _HINTS = {
-        "missing_ax": "Mac app 安装包缺少辅助功能桥接，请重新打包 (make install)",
+        "missing_ax": MISSING_MACOS_BRIDGE_HINT,
         "ax_denied": (
             "辅助功能权限失效。请运行 make install 重新授权，或在系统设置 → "
             "隐私 → 辅助功能 里点 - 删除 Penpal 后再 + 添加回（toggle "

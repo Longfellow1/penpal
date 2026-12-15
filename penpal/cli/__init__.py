@@ -1,4 +1,6 @@
 from __future__ import annotations
+import sys
+
 import click
 from click import Context
 from penpal.utils.paths import DataDirMigrationError, get_data_dir
@@ -41,6 +43,12 @@ def main(ctx: Context):
         get_data_dir()
     except DataDirMigrationError as exc:
         raise click.ClickException(str(exc)) from exc
+
+def mcp_serve_main():
+    """Entry point `penpal-mcp`: MCP clients start a PyPI server by package name (`uvx penpal-mcp`).
+
+    Runs through the root group so the same data-dir checks apply as for `penpal mcp serve`."""
+    main(args=["mcp", "serve", *sys.argv[1:]], prog_name="penpal-mcp")
 
 def legacy_main():
     """Compatibility entry point for the old command name."""

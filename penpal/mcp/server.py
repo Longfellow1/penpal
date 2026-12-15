@@ -8,6 +8,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent
 from pydantic import Field
 
+from penpal import __version__
 from penpal.health.capture_health import HEALTH_UNKNOWN, current_capture_health
 from penpal.mcp import memory_tools, recipe_tools, tools
 from penpal.mcp.auth import CLIENT_ENV, TOKEN_ENV
@@ -139,6 +140,8 @@ def build_server(
     revoked / rotated token takes effect immediately. The client id comes from env PENPAL_CLIENT
     in the Host config; over stdio it is self-declared, not proven (see penpal.mcp.auth)."""
     server = FastMCP("penpal", instructions=INSTRUCTIONS)
+    # FastMCP has no version argument; without this, serverInfo.version is the MCP SDK's.
+    server._mcp_server.version = __version__
 
     def include_echoes(canonical: Any, legacy_alias: Any) -> Any:
         # Keep the old MCP property at this boundary for one release, without surfacing a warning

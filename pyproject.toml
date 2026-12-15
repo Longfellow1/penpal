@@ -1,12 +1,28 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+# 77+: PEP 639 license expression and license-files.
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "penpal-mcp"
-version = "0.4.1"
+# Single source: penpal/__init__.py (also what server.json and the MCP serverInfo report).
+dynamic = ["version"]
 description = "Local-first personal activity memory layer for macOS"
+readme = "README.en.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development",
+]
 keywords = [
     "mcp",
     "model-context-protocol",
@@ -22,17 +38,26 @@ keywords = [
 dependencies = [
     "click>=8.1",
     "rich>=13.7",
-    "pydantic>=2.5",
+    "pydantic>=2.11",  # the floor mcp 1.30 itself needs
     "mcp>=1.30,<1.31",  # custom session handoff uses the MCP 1.30 low-level stdio API
+    "anyio>=4.5",  # imported directly by penpal/mcp/transport.py
     # Python 3.13 has no stdlib zstd; Codex and others compress sessions.
     "zstandard>=0.22",
     # Hermes keeps its MCP servers in YAML; connect imports it lazily and degrades without it.
     "pyyaml>=6.0",
+    # Capture needs the macOS bridges; a plain `pip install penpal-mcp` on a Mac must be able to record.
+    # AppKit ships inside pyobjc-framework-Cocoa — there is no separate AppKit wheel.
+    'pyobjc-framework-Cocoa; sys_platform == "darwin"',
+    'pyobjc-framework-WebKit; sys_platform == "darwin"',
+    'pyobjc-framework-ApplicationServices; sys_platform == "darwin"',
+    'pyobjc-framework-Quartz; sys_platform == "darwin"',
+    'pyobjc-framework-Vision; sys_platform == "darwin"',
 ]
 
 [project.optional-dependencies]
+# Kept so older instructions (`pip install 'penpal-mcp[macos]'`) still work; the main
+# dependencies already bring these on macOS.
 macos = [
-    # AppKit ships inside pyobjc-framework-Cocoa — there is no separate AppKit wheel.
     "pyobjc-framework-Cocoa",
     "pyobjc-framework-WebKit",
     "pyobjc-framework-ApplicationServices",
@@ -56,7 +81,12 @@ Changelog = "https://github.com/Longfellow1/penpal/blob/main/CHANGELOG.md"
 
 [project.scripts]
 penpal = "penpal.cli:main"
+# MCP clients start PyPI servers by package name (`uvx penpal-mcp`); same as `penpal mcp serve`.
+penpal-mcp = "penpal.cli:mcp_serve_main"
 keypulse = "penpal.cli:legacy_main"
+
+[tool.setuptools.dynamic]
+version = {attr = "penpal.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["."]

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from penpal.capabilities.base import Capability, CheckResult, HealthState, Signal
-from penpal.capabilities.builtin._common import now_ts
+from penpal.capabilities.builtin._common import MISSING_MACOS_BRIDGE_HINT, now_ts
 
 
 class AppKitRuntimeCapability(Capability):
@@ -10,7 +10,7 @@ class AppKitRuntimeCapability(Capability):
     label_when_failed = "采集异常"
     error_codes = {"missing_appkit"}
 
-    _HINT = "Mac app 安装包缺少 AppKit 桥接，请重新打包 (make install)"
+    _HINT = MISSING_MACOS_BRIDGE_HINT
 
     def _probe(self) -> CheckResult:
         try:

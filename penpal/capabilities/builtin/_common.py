@@ -5,6 +5,13 @@ import time
 from penpal.runtime import RuntimeState, evaluate, watcher_recently_emitted
 
 
+# Shown when the pyobjc bridges cannot be imported: say how to put them back for each install route.
+MISSING_MACOS_BRIDGE_HINT = (
+    "缺少 macOS 桥接组件（pyobjc），无法采集。Homebrew 安装：brew reinstall longfellow1/penpal/penpal；"
+    "pip 或 uv 安装：pip install --upgrade 'penpal-mcp[macos]'"
+)
+
+
 def now_ts() -> float:
     return time.time()
 

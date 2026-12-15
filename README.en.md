@@ -1,19 +1,21 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/penpal-lockup-dark.svg">
-  <img src="assets/brand/penpal-lockup-light.svg" alt="Penpal" width="400">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Longfellow1/penpal/main/assets/brand/penpal-lockup-dark.svg">
+  <img src="https://raw.githubusercontent.com/Longfellow1/penpal/main/assets/brand/penpal-lockup-light.svg" alt="Penpal" width="400">
 </picture>
+
+<!-- mcp-name: io.github.Longfellow1/penpal -->
 
 **Local memory for AI Agents**  
 *Write. Remember. Again.*
 
 Penpal MCP is a local-first memory layer and stdio MCP server for AI agents on macOS. It connects to Claude Code, Codex and Cursor, recording activity from sources you enable—such as app and window switches, clipboard content and filtered keyboard text—and importing supported local histories, sessions, Git and Markdown sources. Penpal's service and database run entirely on your Mac, with no built-in LLM; returned context enters the host's conversation and may be sent to its cloud model service.
 
-[中文](README.md) · [Quick start](#quick-start) · [What it records](#what-it-records-and-what-it-doesnt) · [Where it stands](#where-it-stands)
+[中文](https://github.com/Longfellow1/penpal/blob/main/README.md) · [Quick start](#quick-start) · [What it records](#what-it-records-and-what-it-doesnt) · [Where it stands](#where-it-stands)
 
 [![Python](https://img.shields.io/badge/Python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![macOS](https://img.shields.io/badge/macOS-12+-lightgrey.svg)](https://www.apple.com/macos/)
-[![Tests](https://img.shields.io/badge/tests-1443%20collected-blue.svg)](tests/)
-[![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
+[![Tests](https://img.shields.io/badge/tests-1443%20collected-blue.svg)](https://github.com/Longfellow1/penpal/tree/main/tests/)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](https://github.com/Longfellow1/penpal/blob/main/LICENSE)
 
 ---
 
@@ -123,7 +125,7 @@ Note: Work includes every conversation in Claude Code and Codex, including priva
 
 Data stays on your machine in `~/.penpal/`. No cloud, no telemetry. Nothing is deleted automatically; deletion is your call, and it removes the original text, index, source and related query records together.
 
-A checkable, line-by-line privacy boundary with code and test references: [docs/privacy.en.md](docs/privacy.en.md)
+A checkable, line-by-line privacy boundary with code and test references: [docs/privacy.en.md](https://github.com/Longfellow1/penpal/blob/main/docs/privacy.en.md)
 
 ## Day-to-day control
 
@@ -153,7 +155,7 @@ Website blocking covers the host and its subdomains. After a change, run `penpal
 
 ## License
 
-Apache 2.0, see [LICENSE](LICENSE). Please read [CLA.md](CLA.md) before contributing.
+Apache 2.0, see [LICENSE](https://github.com/Longfellow1/penpal/blob/main/LICENSE). Please read [CLA.md](https://github.com/Longfellow1/penpal/blob/main/CLA.md) before contributing.
 
 **Trademarks**: "Penpal" and the Penpal logo are trademarks of Harland. The Apache License 2.0 does not grant permission to use them (see section 6 of the LICENSE). You may use, modify and distribute the code under the license; if you distribute a modified version, please use your own name and logo and do not imply that it comes from or is endorsed by this project. Stating factually that your work is "based on Penpal" is fine.
 

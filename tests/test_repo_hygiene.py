@@ -13,6 +13,8 @@ ROOT_FILES = {
     "CLAUDE.md", "CODE_OF_CONDUCT.md", "CONTRIBUTING.md", "LICENSE", "Makefile",
     "README.en.md", "README.md", "SECURITY.md", "TESTING.md", "app_main.py",
     "config.toml", "install.sh", "llms.txt", "pyproject.toml", "setup_app.py",
+    # The MCP Registry publisher reads ./server.json from the repository root.
+    "server.json",
 }
 PLACEHOLDERS = {"x", "a", "u", "foo", "some", "someone", "runner", "me", "alice", "demo"}
 # A home path starts a path, so "mail.example.com/home/index" in a URL does not count.

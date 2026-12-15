@@ -202,6 +202,21 @@ def state_message(status: RuntimeStatus, *, language: str | None = None) -> str:
     return T(f"Penpal：{message}。", f"Penpal: {message}.")
 
 
+def live_daemon_record(
+    *,
+    record_reader: Callable[[], RuntimeRecord | None] | None = None,
+    process_start_reader: Callable[[int], str | None] | None = None,
+) -> RuntimeRecord | None:
+    """The daemon's runtime record while that exact process is alive (a reused PID does not count).
+
+    Readers default at call time, so the module-level readers can be swapped in tests."""
+    record = (record_reader or read_record)()
+    if record is None:
+        return None
+    start = (process_start_reader or process_start_time)(record.pid)
+    return record if start and start == record.process_start_time else None
+
+
 def launchd_label_loaded(label: str) -> bool:
     """Expose read-only launchd state to install diagnostics without duplicating parsing."""
     return bool(probe_label(label).get("loaded"))
