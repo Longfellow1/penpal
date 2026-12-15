@@ -13,6 +13,8 @@ permissions:
 
 jobs:
   build:
+    # A prerelease must never reach PyPI: pip would not pick it by default, but uvx and pinned installs would.
+    if: ${{ !github.event.release.prerelease }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -28,7 +30,7 @@ jobs:
         run: |
           version="$(python -c 'import re; print(re.search(r"__version__ = \"(.+)\"", open("penpal/__init__.py").read()).group(1))')"
           test "$TAG" = "v$version" || { echo "tag $TAG does not match penpal.__version__ $version"; exit 1; }
-          test "$version" = "$(python -c 'import json; print(json.load(open("server.json"))["version"])')"
+          python scripts/check_server_json_version.py "$version"
 
       - name: Build sdist and wheel
         run: |
@@ -44,6 +46,7 @@ jobs:
   pypi:
     needs: build
     runs-on: ubuntu-latest
+    environment: pypi
     timeout-minutes: 10
     permissions:
       id-token: write

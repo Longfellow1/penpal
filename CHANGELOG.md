@@ -20,7 +20,9 @@
 - 分区：用户批准读取的 App 数据库，记录按该 App 归入对应分区（工作、财务、私密或个人），默认授权就能读到（#203）。
 - 打包：`pip install penpal-mcp` / `uvx penpal-mcp` 有了 `penpal-mcp` 命令（等同 `penpal mcp serve`），MCP Registry 可以按包名启动。仓库新增 `server.json`，版本精确锁定到这次发布。
 - 打包：PyPI 页面有完整说明、Apache-2.0 许可和 macOS 分类；在 Mac 上直接 `pip install penpal-mcp` 就会带上采集需要的 pyobjc。
-- CI：每个 PR 都会构建 sdist/wheel、跑 `twine check --strict`、校验 `server.json`，并用非可编辑方式安装后启动 `penpal-mcp --help`。
+- CI：每个 PR 都会构建 sdist/wheel、跑 `twine check --strict`、校验 `server.json`（顶层版本和 penpal-mcp 包版本都要等于代码版本），并用非可编辑方式安装后启动 `penpal-mcp --help`（#208）。
+- CI：升级演练加上"0.4.1 还用着 `~/.keypulse` 配置和 `keypulse.db`"的场景；发版后的干净安装会等 tap 更新到本次版本再核对装到的版本号（#208）。
+- 发布：GitHub release 发布时用可信发布（OIDC）上传 PyPI，不存令牌；预发布版本不会上传，上传任务走 `pypi` 环境。
 
 ### 安全
 
@@ -43,8 +45,14 @@
 
 ### 修复
 
-- 数据库被锁时不再丢新记录；真正写不进去时，HUD、`penpal doctor` 和 MCP 都会显示"存储出错"和未保存条数；健康检查本身出错时显示"状态未知"而不是"一切正常"（#187）。
+- 数据库被短暂锁住时自动重试几次再写；重试后仍写不进去时，HUD、`penpal doctor` 和 MCP 都会显示"存储出错"和未保存条数；健康检查本身出错时显示"状态未知"而不是"一切正常"（#187）。
 - 多个进程不再同时升级数据库；遇到更新版本的数据库时提示升级 Penpal，不再反复重启（#187）。
+- KeyPulse 改名：几个进程在升级后同时启动时，可能在改名的瞬间新建一个空的 `keypulse.db`，之后的记录写进空库。现在新旧库名共用一把锁，旧名只按已存在的文件打开，绝不新建（#207）。
+- KeyPulse 改名：0.4 配置里 `db_path`/`log_path` 指向 `~/.keypulse` 的（单引号、双引号都算），会打开一个空库。现在读取时映射到 `~/.penpal`，并一次性改写配置、留 `config.toml.bak-pre-0.5` 备份（#207）。
+- KeyPulse 改名：`~/.keypulse` 里只有空文件时不再拦住全新安装；`install.sh` 也会在未搬迁时停下给出步骤；停下时的搬迁步骤补全（停掉全部 5 个旧服务、确认进程退出、先备份、重新安装服务）（#207）。
+- 旧名字的升级备份 `keypulse.db.v*.bak` 计入"只留 2 份"，`penpal purge` 一并删除（#207）。
+- 数据库 v40 迁移能认出 JSON 里转义写法的旧键名（#207）。
+- zsh：从 0.4 升级后第一次读历史时，和已入库命令同一秒敲的其他命令会被当成已入库跳过。现在按时间和内容一起比对（#209）。
 - 菜单栏 HUD：`penpal hud stop` 能找到并停止 HUD；HUD 不再每分钟卡住二三十秒；`hud start` 打开的 HUD 能正常点击（#168、#169、#171）。
 - `penpal connect --auto` 中途失败时撤回本次新发的授权、恢复配置文件原样（#189）。
 - 全新安装或较慢的 Mac 上，首次启动要近一分钟才开始采集，`penpal restart` 和安装流程等 40 秒就报"重启失败"。现在最多等 90 秒。
