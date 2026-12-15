@@ -7,7 +7,6 @@ on:
       - install.sh
       - README.md
       - README.en.md
-      - scripts/compat-wrapper.sh
       - scripts/upgrade-drill.sh
       - tests/read_only_commands.txt
       - pyproject.toml
@@ -29,7 +28,6 @@ on:
       - install.sh
       - README.md
       - README.en.md
-      - scripts/compat-wrapper.sh
       - scripts/upgrade-drill.sh
       - tests/read_only_commands.txt
       - pyproject.toml

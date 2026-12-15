@@ -161,15 +161,11 @@ def test_claude_code_server_name_from_cleaning_toml(tmp_path) -> None:
     assert _marks(_claude_events(tmp_path, rows))["restated timeline"]
 
 
-def test_old_cleaning_key_and_old_server_name_still_match(tmp_path, capsys) -> None:
-    cfg = Path.home() / ".penpal" / "cleaning.toml"
-    cfg.parent.mkdir(parents=True, exist_ok=True)
-    cfg.write_text('keypulse_server_names = ["keypulse"]\n', encoding="utf-8")
+def test_old_server_name_still_matches_with_default_cleaning_config(tmp_path) -> None:
     rows = [_c("assistant", 1, _tool_use("mcp__keypulse__search_context")),
             _c("assistant", 2, _text("old server response"))]
 
     assert _marks(_claude_events(tmp_path, rows))["old server response"]
-    assert "Deprecated cleaning config key keypulse_server_names" in capsys.readouterr().err
 
 
 def test_claude_code_echo_state_survives_cursor_sync(tmp_path) -> None:
@@ -260,13 +256,13 @@ def test_is_penpal_call_shapes() -> None:
 
 
 # ── search / timeline: default exclusion, switch, ranking ────────────────────────────────────
-def _ins(text: str, ts: str, *, source="claude_code", weight=0.5, echo=False, legacy_echo=False, n=[0]) -> int:
+def _ins(text: str, ts: str, *, source="claude_code", weight=0.5, echo=False, n=[0]) -> int:
     n[0] += 1
     row_id = insert_raw_event(RawEvent(
         source=source, event_type="semantic_event", ts_start=ts, content_text=text,
         content_hash=f"h{n[0]}", bucket="Work", semantic_weight=weight,
         metadata_json=json.dumps(
-            {"via_keypulse": True} if legacy_echo else {"via_penpal": True} if echo else {"session_id": "s"}
+            {"via_penpal": True} if echo else {"session_id": "s"}
         ),
     ))
     add_evidence(row_id, f"/synthetic/{source}.jsonl", 1, None)
@@ -284,7 +280,6 @@ def db(tmp_path):
 def test_search_and_timeline_exclude_echoes_by_default(db) -> None:
     keep = _ins("pelican plan from the user", "2026-05-01T10:00:00+00:00")
     echo = _ins("pelican plan restated by the assistant", "2026-05-01T10:01:00+00:00", echo=True)
-    legacy_echo = _ins("pelican plan restated before the rename", "2026-05-01T10:02:00+00:00", legacy_echo=True)
     token = auth.create_grant("host", buckets=["Work"])
     from mcp_helpers import client_of
 
@@ -294,12 +289,12 @@ def test_search_and_timeline_exclude_echoes_by_default(db) -> None:
     s = tools.search_context(token, ["pelican"], client=client_of(token))
     assert ids(s) == {f"evt_{keep}"}
     s = tools.search_context(token, ["pelican"], None, None, 10, True, client=client_of(token))
-    assert ids(s) == {f"evt_{keep}", f"evt_{echo}", f"evt_{legacy_echo}"}
+    assert ids(s) == {f"evt_{keep}", f"evt_{echo}"}
     kw = dict(client=client_of(token))
     t = tools.get_timeline(token, "2026-05-01", "2026-05-01", **kw)
     assert ids(t) == {f"evt_{keep}"}
     t = tools.get_timeline(token, "2026-05-01", "2026-05-01", None, 50, None, True, **kw)
-    assert ids(t) == {f"evt_{keep}", f"evt_{echo}", f"evt_{legacy_echo}"}
+    assert ids(t) == {f"evt_{keep}", f"evt_{echo}"}
     bad = tools.search_context(token, ["pelican"], None, None, 10, "yes", client=client_of(token))
     assert bad["status"] == "invalid_argument"
 

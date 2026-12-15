@@ -12,7 +12,7 @@ from penpal import __version__
 from penpal.health.capture_health import HEALTH_UNKNOWN, current_capture_health
 from penpal.mcp import memory_tools, recipe_tools, tools
 from penpal.mcp.auth import CLIENT_ENV, TOKEN_ENV
-from penpal.utils.env import get_env_compat
+from penpal.utils.env import get_env
 
 
 SEARCH_DESCRIPTION = """Search the user's local Penpal history (terminal, browser, git, AI chats, notes) within the scope the user granted this client.
@@ -73,11 +73,11 @@ RATE_DESCRIPTION += CAPTURE_HEALTH_NOTE
 
 
 def _default_token() -> Optional[str]:
-    return get_env_compat(TOKEN_ENV)
+    return get_env(TOKEN_ENV)
 
 
 def _default_client() -> Optional[str]:
-    return get_env_compat(CLIENT_ENV)
+    return get_env(CLIENT_ENV)
 
 
 def _result(payload: dict) -> CallToolResult:
@@ -143,11 +143,6 @@ def build_server(
     # FastMCP has no version argument; without this, serverInfo.version is the MCP SDK's.
     server._mcp_server.version = __version__
 
-    def include_echoes(canonical: Any, legacy_alias: Any) -> Any:
-        # Keep the old MCP property at this boundary for one release, without surfacing a warning
-        # in tool output. Once removed, tools/search only know the Penpal name.
-        return canonical if legacy_alias is False else legacy_alias
-
     # Parameters are typed `Any` on purpose: the schema shown to the Host is pinned with
     # json_schema_extra, but type validation happens in tools.search_context so a wrongly typed
     # argument produces our fixed `invalid_argument` text instead of pydantic's error, which
@@ -167,14 +162,10 @@ def build_server(
         include_penpal_echoes: Annotated[Any, Field(json_schema_extra={
             "type": "boolean",
             "description": "Default false. true also returns assistant replies that merely restate Penpal's own earlier results."})] = False,
-        include_keypulse_echoes: Annotated[Any, Field(json_schema_extra={
-            "type": "boolean",
-            "deprecated": True,
-            "description": "Deprecated alias; use include_penpal_echoes. Accepted until version 0.5.0."})] = False,
     ) -> CallToolResult:
         payload = tools.search_context(
             token_provider(), keywords, time_range, sources, limit,
-            include_echoes(include_penpal_echoes, include_keypulse_echoes), client=client_provider()
+            include_penpal_echoes, client=client_provider()
         )
         return _result(payload)
 
@@ -202,14 +193,10 @@ def build_server(
         include_penpal_echoes: Annotated[Any, Field(json_schema_extra={
             "type": "boolean",
             "description": "Default false. true also returns assistant replies that merely restate Penpal's own earlier results."})] = False,
-        include_keypulse_echoes: Annotated[Any, Field(json_schema_extra={
-            "type": "boolean",
-            "deprecated": True,
-            "description": "Deprecated alias; use include_penpal_echoes. Accepted until version 0.5.0."})] = False,
     ) -> CallToolResult:
         payload = tools.get_timeline(
             token_provider(), start, end, sources, limit, cursor,
-            include_echoes(include_penpal_echoes, include_keypulse_echoes), client=client_provider())
+            include_penpal_echoes, client=client_provider())
         return _result(payload)
 
     @server.tool(description=RATE_DESCRIPTION)

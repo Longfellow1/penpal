@@ -256,14 +256,3 @@ def test_doctor_permission_items_pass_when_granted(monkeypatch, tmp_path):
     perm_lines = [line for line in result.output.splitlines() if "权限" in line and ": " in line]
     assert perm_lines and all(line.endswith(": OK") for line in perm_lines)
 
-
-def test_doctor_reports_moved_venv_with_old_absolute_shebang(monkeypatch, tmp_path):
-    _fake_specs(monkeypatch, {"accessibility": G, "input_monitoring": G, "screen_recording": G})
-    entry = tmp_path / ".penpal" / "venv" / "bin" / "penpal"
-    entry.parent.mkdir(parents=True)
-    entry.write_text(f"#!{tmp_path}/.keypulse/venv/bin/python\n", encoding="utf-8")
-
-    result = _run_doctor(monkeypatch, tmp_path)
-
-    assert "开发 venv 入口仍指向旧目录: FAIL" in result.output
-    assert "run `bash install.sh --dev` to rebuild" in result.output

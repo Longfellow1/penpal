@@ -83,7 +83,6 @@ Changelog = "https://github.com/Longfellow1/penpal/blob/main/CHANGELOG.md"
 penpal = "penpal.cli:main"
 # MCP clients start PyPI servers by package name (`uvx penpal-mcp`); same as `penpal mcp serve`.
 penpal-mcp = "penpal.cli:mcp_serve_main"
-keypulse = "penpal.cli:legacy_main"
 
 [tool.setuptools.dynamic]
 version = {attr = "penpal.__version__"}

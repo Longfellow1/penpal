@@ -68,8 +68,6 @@ APP_CDHASH=""
 GUI_DOMAIN="gui/$(id -u)"
 DAEMON_TARGET="$GUI_DOMAIN/com.penpal.daemon"
 HEALTH_TARGET="$GUI_DOMAIN/com.penpal.healthcheck"
-LEGACY_TARGET="$GUI_DOMAIN/com.keypulse.daemon"
-LEGACY_PLIST="$HOME/Library/LaunchAgents/com.keypulse.daemon.plist"
 DRILL_VERSION_1=""
 DRILL_VERSION_2=""
 DRILL_VERSION_3=""
@@ -100,7 +98,7 @@ dump_diagnostics() {
   local target log plist
   set +e
   printf '\n=== diagnostics: launchd jobs ===\n'
-  for target in "$DAEMON_TARGET" "$HEALTH_TARGET" "$LEGACY_TARGET"; do
+  for target in "$DAEMON_TARGET" "$HEALTH_TARGET"; do
     printf '\n--- launchctl print %s ---\n' "$target"
     launchctl print "$target" 2>&1
   done
@@ -118,7 +116,7 @@ dump_diagnostics() {
   brew list --versions penpal 2>&1
 
   printf '\n=== diagnostics: launch agent plists ===\n'
-  for plist in "$HOME"/Library/LaunchAgents/com.penpal*.plist "$HOME"/Library/LaunchAgents/com.keypulse*.plist; do
+  for plist in "$HOME"/Library/LaunchAgents/com.penpal*.plist; do
     [[ -f "$plist" ]] || continue
     printf '\n--- %s ---\n' "$plist"
     plutil -p "$plist" 2>&1 || cat "$plist"
@@ -417,46 +415,6 @@ prepare_candidate_one() {
   if ! rewrite_formula "$DRILL_VERSION_1" "$TAR_PATH" "$TAR_SHA"; then return 1; fi
 }
 
-plant_legacy_job() {
-  local python
-  if launchctl print "$LEGACY_TARGET" >/dev/null 2>&1; then
-    fail_check "legacy launchd label already exists on the runner: $LEGACY_TARGET"
-    return 1
-  fi
-  mkdir -p "$(dirname "$LEGACY_PLIST")"
-  cat > "$LEGACY_PLIST" <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>com.keypulse.daemon</string>
-  <key>ProgramArguments</key><array><string>/bin/sleep</string><string>600</string></array>
-  <key>RunAtLoad</key><true/>
-</dict>
-</plist>
-PLIST
-  if ! launchctl bootstrap "$GUI_DOMAIN" "$LEGACY_PLIST"; then
-    fail_check "launchctl bootstrap failed for the planted legacy job"
-    return 1
-  fi
-  if ! launchctl kickstart "$LEGACY_TARGET"; then
-    fail_check "launchctl kickstart failed for the planted legacy job"
-    return 1
-  fi
-  if ! launchctl print "$LEGACY_TARGET" >/dev/null 2>&1; then
-    fail_check "legacy job did not remain loaded after bootstrap and kickstart"
-    return 1
-  fi
-  python="$(command -v python3)"
-  "$python" -I - "$LEGACY_PLIST" <<'PY'
-import plistlib
-import sys
-with open(sys.argv[1], "rb") as handle:
-    value = plistlib.load(handle)
-assert value["ProgramArguments"] == ["/bin/sleep", "600"]
-PY
-}
-
 install_previous_release() {
   if ! brew install longfellow1/penpal/penpal; then
     fail_check "could not install the previous public release"
@@ -577,17 +535,6 @@ check_legacy_hud_closed() {
   if [[ -n "$state" && "$state" != Z* ]]; then
     fail_check "previous release HUD (pid $LEGACY_HUD_PID) is still running after install.sh"
     ps -o pid,args -p "$LEGACY_HUD_PID" || true
-    return 1
-  fi
-}
-
-check_legacy_removed() {
-  if launchctl print "$LEGACY_TARGET" >/dev/null 2>&1; then
-    fail_check "legacy launchd job remains loaded after install.sh"
-    return 1
-  fi
-  if [[ -e "$LEGACY_PLIST" ]]; then
-    fail_check "legacy launchd plist remains on disk: $LEGACY_PLIST"
     return 1
   fi
 }
@@ -950,8 +897,6 @@ check runner_tools check_runner_tools
 
 if [[ "$MODE" == "upgrade" ]]; then
   check previous_release_running install_previous_release
-  # Planted after the previous release, whose own init removes legacy jobs: this tests the candidate.
-  check legacy_job_planted plant_legacy_job
   check previous_release_hud_started start_previous_hud
   check candidate_upgrade_install_sh upgrade_to_candidate_one
 else
@@ -961,7 +906,6 @@ else
 fi
 
 if [[ "$MODE" == "upgrade" ]]; then
-  check legacy_job_removed check_legacy_removed
   check legacy_hud_closed check_legacy_hud_closed
 fi
 check stable_plist_entries check_stable_plist_entries

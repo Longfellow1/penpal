@@ -77,9 +77,11 @@ Open Penpal.app from Finder after installation. On macOS 26, enable Penpal under
 
 ### Upgrading from KeyPulse
 
-After upgrading, run `penpal doctor`. Its **Legacy files** section reports old KeyPulse.app bundles, old PID/log files, old launchd plists, and a `~/.keypulse` directory left after migration. These are warnings with suggested commands. Doctor never moves or deletes an app; after confirming the old app, run the shown `mv … ~/.Trash/` command yourself or move it to Trash in Finder.
+Coming from Penpal 0.4: just upgrade. On its first start 0.5.0 renames `keypulse.db` and `keypulse.log` in `~/.penpal` to `penpal.db` and `penpal.log`; the data is untouched. If another process still holds the old database, that start keeps using it and the rename happens on the next start.
 
-Run `penpal maintenance clean-legacy` to remove only regular `keypulse*.pid` and `keypulse*.log` files inside `~/.penpal`. It does not touch apps, launchd plists, or `~/.keypulse`. Run `penpal doctor` again afterward; items that need manual review remain listed. An old `keypulse.log` is renamed once only when `penpal.log` does not exist. If both files exist, the old file is preserved and reported by doctor.
+Coming straight from KeyPulse: 0.5.0 no longer moves `~/.keypulse` for you. It stops at startup with the steps: stop old KeyPulse (`launchctl bootout gui/$(id -u)/com.keypulse.daemon`), run `mv ~/.keypulse ~/.penpal`, then change `.keypulse` to `.penpal` in `~/.penpal/config.toml`. If you don't need the old data, rename or delete `~/.keypulse`. The `keypulse` command and `KEYPULSE_*` environment variables are gone; use `penpal` and `PENPAL_*`.
+
+After upgrading, run `penpal doctor`. Its **Legacy files** section warns about old KeyPulse.app bundles, PID/log files, launchd plists and a `~/.keypulse` directory, with suggested commands. Doctor only reports and never moves or deletes anything; `penpal maintenance clean-legacy` removes only regular `keypulse*.pid` and `keypulse*.log` files inside `~/.penpal`.
 
 The daemon alone writes the rotating `penpal.log` (5 MiB with up to 3 backups). Launchd daemon/healthcheck stdout and stderr files are capped at 1 MiB and truncated in place when they exceed the cap.
 

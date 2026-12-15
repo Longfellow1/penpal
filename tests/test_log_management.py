@@ -53,18 +53,6 @@ def test_log_resolver_without_existing_log_returns_canonical_path(tmp_path, monk
     assert not (home / ".penpal" / "keypulse.log").exists()
 
 
-def test_log_resolver_maps_legacy_data_dir_config_path(tmp_path, monkeypatch):
-    home = tmp_path / "home"
-    _fake_home(monkeypatch, home)
-    legacy = home / ".keypulse"
-    legacy.mkdir()
-    (legacy / "keypulse.log").write_text("old log\n", encoding="utf-8")
-    config = Config(app={"log_path": str(legacy / "keypulse.log")})
-
-    assert config.log_path_expanded == home / ".penpal" / "penpal.log"
-    assert (home / ".penpal" / "penpal.log").read_text(encoding="utf-8") == "old log\n"
-
-
 def test_rotating_app_log_rolls_and_retains_only_configured_backups(tmp_path, monkeypatch):
     monkeypatch.setattr(penpal_logging, "APP_LOG_MAX_BYTES", 180)
     monkeypatch.setattr(penpal_logging, "APP_LOG_BACKUP_COUNT", 2)

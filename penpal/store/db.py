@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from penpal.store.migrations import run_migrations
 from penpal.store.migrations import SCHEMA_VERSION
+from penpal.utils.paths import follow_renamed_db
 
 _local = threading.local()
 
@@ -154,6 +155,9 @@ def initialized_db_path() -> Path | None:
 
 
 def _get_conn() -> sqlite3.Connection:
+    global _db_path
+    if _db_path is not None:
+        _db_path = follow_renamed_db(_db_path)
     # init_db only resets the calling thread's connection; a pooled thread (entity backfill, scan
     # executor) still holding one to a previous database reconnects here instead of writing there.
     if getattr(_local, "conn", None) is not None and getattr(_local, "path", None) != _db_path:

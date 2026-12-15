@@ -405,7 +405,7 @@ def test_codex_wrapper_is_0700_quoted_and_exports_the_grant(tmp_path):
     fake_kp.chmod(0o700)
     token = "kp_a'b $(touch x)"  # quotes and shell syntax must survive as literal text
     wrapper = tmp_path / "kp-A1.sh"
-    write_codex_wrapper(wrapper, keypulse_bin=str(fake_kp), token=token, client="rdeval-work",
+    write_codex_wrapper(wrapper, penpal_bin=str(fake_kp), token=token, client="rdeval-work",
                         home=tmp_path / "home")
     assert stat.S_IMODE(wrapper.stat().st_mode) == 0o700
     body = wrapper.read_text()

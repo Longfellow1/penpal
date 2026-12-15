@@ -11,8 +11,7 @@ from click.testing import CliRunner
 from penpal import cli
 from penpal.cli.legacy import find_legacy_artifacts
 from penpal.cli import maintenance as maintenance_cli
-from penpal.runtime.control import LEGACY_LAUNCHD_LABELS
-from penpal.utils.paths import MIGRATION_MARKER
+from penpal.cli.legacy import LEGACY_LAUNCHD_LABELS
 
 
 def test_finder_reports_every_legacy_artifact_kind_in_injected_tree(tmp_path):
@@ -65,7 +64,6 @@ def test_doctor_text_and_json_report_legacy_files_as_warning(monkeypatch, tmp_pa
     monkeypatch.setattr(Path, "home", lambda: home)
     monkeypatch.setattr(doctor_cli, "evaluate", lambda: RuntimeStatus(RuntimeState.RUNNING))
     monkeypatch.setattr(doctor_cli, "get_config_path", lambda: home / ".penpal" / "config.toml")
-    monkeypatch.setattr(doctor_cli, "_stale_moved_dev_venv_script", lambda: None)
     monkeypatch.setattr(doctor_cli, "_legacy_mcp_config_findings", lambda: [])
     monkeypatch.setattr(doctor_cli, "find_legacy_artifacts", lambda **_kwargs: [{
         "kind": "legacy_app",
@@ -154,7 +152,7 @@ def test_migration_marker_directory_is_not_reported_as_clutter(tmp_path):
     data_dir.mkdir(parents=True)
     legacy_dir = home / ".keypulse"
     legacy_dir.mkdir()
-    (legacy_dir / MIGRATION_MARKER).write_text(
+    (legacy_dir / "MIGRATED_TO_PENPAL").write_text(
         f"migrated_at=2026-01-01T00:00:00+00:00\nnew_path={data_dir}\n", encoding="utf-8")
 
     artifacts = find_legacy_artifacts(home, [], home / "Library" / "LaunchAgents", data_dir)

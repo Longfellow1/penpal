@@ -75,9 +75,11 @@ penpal app uninstall        # 移除 App 和启动项，不影响后台服务与
 
 ### 从 KeyPulse 升级
 
-升级后运行 `penpal doctor`。`遗留文件` 部分会以 WARN 列出旧版 KeyPulse.app、旧 PID/日志、旧 launchd plist 和迁移后留下的 `~/.keypulse` 目录，并给出建议命令。doctor 只报告，不会移动或删除 App；确认旧 App 后，可手动运行它列出的 `mv … ~/.Trash/` 命令，或在 Finder 中移到废纸篓。
+用过 Penpal 0.4 的：直接升级即可。0.5.0 第一次启动时把 `~/.penpal` 里的 `keypulse.db`、`keypulse.log` 改名为 `penpal.db`、`penpal.log`，数据不动；旧库正被别的进程占用时这次先照旧使用，下次启动再改名。
 
-运行 `penpal maintenance clean-legacy` 只会删除 `~/.penpal` 内的旧 `keypulse*.pid` 和 `keypulse*.log` 普通文件，不会处理 App、launchd plist 或 `~/.keypulse`。清理后再次运行 `penpal doctor`；仍需处理的项目会继续列出。旧 `keypulse.log` 仅在 `penpal.log` 不存在时迁移一次；两者都存在时保留旧文件并由 doctor 报告。
+从没升级过的 KeyPulse 老用户：0.5.0 起不再自动搬迁 `~/.keypulse`，启动时会停下并给出步骤：先退出旧版 KeyPulse（`launchctl bootout gui/$(id -u)/com.keypulse.daemon`），再 `mv ~/.keypulse ~/.penpal`，并把 `~/.penpal/config.toml` 里的 `.keypulse` 改成 `.penpal`。不要旧数据的，把 `~/.keypulse` 改名或删除即可。`keypulse` 命令和 `KEYPULSE_*` 环境变量已移除，请改用 `penpal` 和 `PENPAL_*`。
+
+升级后运行 `penpal doctor`。`遗留文件` 部分会以 WARN 列出旧版 KeyPulse.app、旧 PID/日志、旧 launchd plist 和 `~/.keypulse` 目录，并给出建议命令。doctor 只报告，不会移动或删除；`penpal maintenance clean-legacy` 只删除 `~/.penpal` 内的旧 `keypulse*.pid` 和 `keypulse*.log` 普通文件。
 
 daemon 单独写入轮转的 `penpal.log`（5 MiB，最多 3 个备份）。launchd 的 daemon/healthcheck stdout 与 stderr 文件限制为 1 MiB，并在运行期间按原文件截断超限内容。
 

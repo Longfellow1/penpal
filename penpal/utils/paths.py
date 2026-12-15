@@ -1,27 +1,21 @@
 from __future__ import annotations
 
-import errno
 import logging
 import os
 import pwd
-import subprocess
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
 
 LOGGER = logging.getLogger(__name__)
 _SECURED_DIRS: set[str] = set()
 
-MIGRATION_MARKER = "MIGRATED_TO_PENPAL"
-LEGACY_DATA_DIRNAME = ".keypulse"
-CONFIG_BACKUP_NAME = "config.toml.bak-pre-penpal"
 _SENSITIVE_SUFFIXES = (
     ".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite-wal", ".sqlite-shm", ".bak", ".json",
 )
 
 
-class DataDirMigrationError(RuntimeError):
-    """The old data directory cannot be moved safely to the Penpal location."""
+class LegacyDataDirError(RuntimeError):
+    """An old ~/.keypulse data directory was never moved to ~/.penpal."""
 
 
 def _guard_penpal_path(path: Path) -> Path:
@@ -47,175 +41,6 @@ def _guard_penpal_path(path: Path) -> Path:
         else:
             return path
     raise RuntimeError(f"PENPAL_ISOLATED=1 refuses Penpal path inside the real user home: {resolved}")
-
-
-def _find_legacy_mcp_serve_processes() -> list[str]:
-    """Find identifiable old ``keypulse mcp serve`` processes when pgrep exists."""
-    try:
-        result = subprocess.run(
-            ["pgrep", "-f", r"keypulse.*mcp serve"],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-    except OSError as exc:
-        print(f"Warning: could not check for old KeyPulse MCP processes ({exc}); continuing.", file=sys.stderr)
-        return []
-
-    if result.returncode == 1:
-        return []
-    if result.returncode != 0:
-        detail = (result.stderr or "").strip()
-        suffix = f": {detail}" if detail else ""
-        print(
-            f"Warning: pgrep could not check for old KeyPulse MCP processes{suffix}; continuing.",
-            file=sys.stderr,
-        )
-        return []
-
-    current_pid = os.getpid()
-    processes = []
-    for line in (result.stdout or "").splitlines():
-        try:
-            pid = int(line.strip())
-        except ValueError:
-            continue
-        if pid != current_pid:
-            processes.append(f"keypulse mcp serve (PID {pid})")
-    return processes
-
-
-def _running_legacy_processes(old: Path) -> list[str]:
-    return _find_legacy_mcp_serve_processes()
-
-
-def is_migration_marker_dir(old: Path, new: Path) -> bool:
-    if old.is_symlink():
-        return False
-    try:
-        children = list(old.iterdir())
-        if (len(children) != 1 or children[0].name != MIGRATION_MARKER
-                or children[0].is_symlink() or not children[0].is_file()):
-            return False
-        lines = children[0].read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError):
-        return False
-    return any(line.startswith("migrated_at=") for line in lines) and f"new_path={new}" in lines
-
-
-def migrate_legacy_data_dir(home: Path | None = None) -> bool:
-    """Atomically move ``~/.keypulse`` to ``~/.penpal`` once.
-
-    Returns True only when this call moved the directory. It never copies, merges, or
-    replaces data. If marker creation fails, it attempts to put the moved directory
-    back at the original path before reporting the error.
-    """
-    home = home if home is not None else Path.home()
-    old = _guard_penpal_path(home / ".keypulse")
-    new = _guard_penpal_path(home / ".penpal")
-
-    if new.is_symlink():
-        raise DataDirMigrationError(f"Cannot use {new}: expected a real Penpal data directory, not a symbolic link.")
-    if new.exists() and not new.is_dir():
-        raise DataDirMigrationError(f"Cannot use {new}: expected a Penpal data directory.")
-
-    if new.exists():
-        if not old.exists() and not old.is_symlink():
-            return False
-        if is_migration_marker_dir(old, new):
-            return False
-        raise DataDirMigrationError(
-            f"Both {old} and {new} exist, and {old} is not Penpal's migration marker directory. "
-            "No files were changed. Resolve the directory conflict manually, then retry."
-        )
-
-    if old.is_symlink():
-        raise DataDirMigrationError(f"Cannot migrate {old}: expected a real directory, not a symbolic link.")
-    if not old.exists():
-        return False
-    if is_migration_marker_dir(old, new):
-        raise DataDirMigrationError(
-            f"{old} contains a Penpal migration marker, but the destination {new} is missing. "
-            "Restore the data directory or remove the marker only after confirming the data is safe."
-        )
-    if not old.is_dir():
-        raise DataDirMigrationError(f"Cannot migrate {old}: expected a real directory.")
-
-    running_processes = _running_legacy_processes(old)
-    if running_processes:
-        details = ", ".join(running_processes)
-        raise DataDirMigrationError(
-            f"Cannot migrate {old} while an old KeyPulse process is running ({details}). "
-            "Stop the old service and exit AI clients using KeyPulse MCP, then retry; "
-            "or run `bash install.sh` to unload old launchd services before migration."
-        )
-
-    try:
-        os.rename(old, new)
-    except OSError as exc:
-        if exc.errno == errno.EXDEV:
-            raise DataDirMigrationError(
-                f"Cannot migrate {old} to {new}: they are on different filesystems. "
-                "Penpal requires an atomic same-filesystem rename and will not copy the data."
-            ) from exc
-        raise DataDirMigrationError(f"Could not atomically rename {old} to {new}: {exc}") from exc
-
-    marker_dir_created = False
-    try:
-        old.mkdir()
-        marker_dir_created = True
-        marker = old / MIGRATION_MARKER
-        marker.write_text(
-            f"migrated_at={datetime.now(timezone.utc).isoformat()}\nnew_path={new}\n",
-            encoding="utf-8",
-        )
-    except Exception as exc:
-        if marker_dir_created:
-            try:
-                marker = old / MIGRATION_MARKER
-                if marker.exists():
-                    marker.unlink()
-                old.rmdir()
-                os.rename(new, old)
-            except Exception as rollback_exc:
-                raise DataDirMigrationError(
-                    f"Migration marker creation failed ({exc}); automatic rollback also failed "
-                    f"({rollback_exc}). The data remains at {new}; do not delete either directory."
-                ) from exc
-        elif not old.exists():
-            try:
-                os.rename(new, old)
-            except Exception as rollback_exc:
-                raise DataDirMigrationError(
-                    f"Migration marker creation failed ({exc}); automatic rollback also failed "
-                    f"({rollback_exc}). The data remains at {new}; do not delete either directory."
-                ) from exc
-        else:
-            raise DataDirMigrationError(
-                f"The data moved to {new}, but {old} became occupied before the migration marker "
-                "could be created. Neither directory was overwritten; resolve this conflict manually."
-            ) from exc
-        raise DataDirMigrationError(
-            f"Migration marker creation failed ({exc}); the data directory was rolled back to {old}."
-        ) from exc
-
-    return True
-
-
-def resolve_legacy_data_path(value: str, home: Path | None = None) -> str:
-    """Map a path under the legacy ``~/.keypulse`` directory to the same place under ``~/.penpal``.
-
-    Handles ``~/.keypulse/...`` and absolute ``<home>/.keypulse/...``. Any other value is returned unchanged.
-    Applied when config is loaded, so a config that still names the legacy directory keeps working.
-    """
-    home = home if home is not None else Path.home()
-    tilde_old = f"~/{LEGACY_DATA_DIRNAME}"
-    if value == tilde_old or value.startswith(tilde_old + "/"):
-        return "~/.penpal" + value[len(tilde_old):]
-    absolute_old = str(_guard_penpal_path(home / LEGACY_DATA_DIRNAME))
-    if value == absolute_old or value.startswith(absolute_old + "/"):
-        return str(_guard_penpal_path(home / ".penpal")) + value[len(absolute_old):]
-    return value
 
 
 def _secure_file(path: Path) -> None:
@@ -268,22 +93,95 @@ def secure_data_dir(directory: Path | None = None) -> Path:
     return target
 
 
+# ── KeyPulse leftovers (ENGINEERING §7: remove in 0.6.0) ─────────────────────────────────────
+# Penpal 0.4 moved ~/.keypulse to ~/.penpal but kept using keypulse.db / keypulse.log inside it.
+# 0.5.0 renames those once and no longer moves the old directory itself.
+_LEGACY_DIRNAME = ".keypulse"
+_LEGACY_DB_NAME = "keypulse.db"
+_LEGACY_LOG_NAME = "keypulse.log"
+_DEFERRED_RENAMES: set[str] = set()  # warn once per process while the old database is held
+
+
+def _check_unmigrated_legacy_dir(home: Path, data_dir: Path) -> None:
+    """Stop before creating an empty ~/.penpal next to a KeyPulse directory that still holds data."""
+    if data_dir.exists() or data_dir.is_symlink():
+        return
+    old = _guard_penpal_path(home / _LEGACY_DIRNAME)
+    if not any((old / name).exists() for name in (_LEGACY_DB_NAME, "penpal.db", "config.toml")):
+        return
+    raise LegacyDataDirError(
+        "发现旧版 KeyPulse 的数据目录 ~/.keypulse，Penpal 0.5.0 起不再自动搬迁。\n"
+        "保留旧数据：先退出旧版 KeyPulse（launchctl bootout gui/$(id -u)/com.keypulse.daemon），"
+        "再运行 mv ~/.keypulse ~/.penpal，并把 ~/.penpal/config.toml 里的 .keypulse 改成 .penpal。\n"
+        "不要旧数据：把 ~/.keypulse 改名或删除后重试。\n"
+        "Found an old KeyPulse data directory (~/.keypulse); Penpal 0.5.0 no longer moves it.\n"
+        "To keep the data: stop old KeyPulse (launchctl bootout gui/$(id -u)/com.keypulse.daemon), "
+        "run mv ~/.keypulse ~/.penpal, then change .keypulse to .penpal in ~/.penpal/config.toml.\n"
+        "To start fresh: rename or delete ~/.keypulse, then retry."
+    )
+
+
+def adopt_legacy_db(path: Path) -> Path:
+    """Rename ``keypulse.db`` beside ``path`` to ``penpal.db`` once and return the database to open.
+
+    The rename happens only while no other process has the old database open: leaving WAL mode
+    succeeds only for the sole connection (and folds the WAL into the main file), and the exclusive
+    transaction then holds the file while it is renamed. If an old daemon or MCP server still has it
+    open, this process keeps using the old file and the rename is retried on the next start, so the
+    data is never split across two files.
+    """
+    if path.name != "penpal.db" or path.exists():
+        return path
+    legacy = path.with_name(_LEGACY_DB_NAME)
+    if not legacy.is_file() or legacy.is_symlink():
+        return path
+    import sqlite3
+
+    try:
+        conn = sqlite3.connect(str(legacy), timeout=0, isolation_level=None)
+    except sqlite3.Error as exc:
+        LOGGER.warning("legacy database open failed: %s", type(exc).__name__)
+        return legacy
+    try:
+        try:
+            mode = conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
+            if str(mode).lower() != "delete":
+                raise sqlite3.OperationalError("journal mode unchanged")
+            conn.execute("BEGIN EXCLUSIVE")
+        except sqlite3.Error as exc:
+            if str(legacy) not in _DEFERRED_RENAMES:
+                _DEFERRED_RENAMES.add(str(legacy))
+                LOGGER.warning("legacy database in use, rename deferred: %s", type(exc).__name__)
+            return legacy
+        if path.exists():  # another process finished the rename first
+            return path
+        try:
+            legacy.rename(path)
+        except OSError as exc:
+            LOGGER.warning("legacy database rename failed: %s", type(exc).__name__)
+            return legacy if legacy.exists() else path
+        lock = legacy.with_name(f"{legacy.name}.migrate.lock")
+        if lock.is_file() and not lock.is_symlink():
+            lock.unlink(missing_ok=True)
+        return path
+    finally:
+        conn.close()
+
+
+def follow_renamed_db(path: Path) -> Path:
+    """A path resolved to ``keypulse.db`` before another process renamed it now means ``penpal.db``,
+    so a late connection never creates an empty database under the old name."""
+    if path.name == _LEGACY_DB_NAME and not path.exists():
+        renamed = path.with_name("penpal.db")
+        if renamed.exists():
+            return renamed
+    return path
+
+
 def get_data_dir() -> Path:
     d = _guard_penpal_path(Path.home() / ".penpal")
-    moved = migrate_legacy_data_dir()
+    _check_unmigrated_legacy_dir(Path.home(), d)
     d.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if moved:
-        print(
-            "Penpal moved ~/.keypulse to ~/.penpal. The moved developer venv contains scripts "
-            "with an obsolete absolute path; run `bash install.sh --dev` to rebuild it.",
-            file=sys.stderr,
-        )
-    try:
-        from penpal.config import rewrite_legacy_config_paths
-
-        rewrite_legacy_config_paths(d)
-    except Exception as exc:
-        print(f"Warning: could not update legacy paths in {d / 'config.toml'} ({exc}); continuing.", file=sys.stderr)
     if str(d) not in _SECURED_DIRS:  # once per process: callers resolve the data dir often
         _secure_dir(d)
         _SECURED_DIRS.add(str(d))
@@ -296,9 +194,7 @@ def get_codex_home() -> Path:
 
 
 def get_db_path() -> Path:
-    current = _guard_penpal_path(get_data_dir() / "penpal.db")
-    legacy = current.with_name("keypulse.db")
-    return _guard_penpal_path(legacy if not current.exists() and legacy.exists() else current)
+    return _guard_penpal_path(adopt_legacy_db(get_data_dir() / "penpal.db"))
 
 
 def get_pid_path() -> Path:
@@ -351,13 +247,11 @@ def get_log_path(configured_path: str | Path | None = None) -> Path:
     current = _guard_penpal_path(data_dir / "penpal.log")
     if configured_path is not None:
         configured = _guard_penpal_path(Path(configured_path).expanduser())
-        configured = Path(resolve_legacy_data_path(str(configured)))
-        # Old config files can still name ~/.penpal/keypulse.log after their
-        # directory path has been rewritten. Keep that migration here only.
-        if configured.parent != data_dir or configured.name not in {"penpal.log", "keypulse.log"}:
+        # A config written by 0.4 can still name ~/.penpal/keypulse.log; it means penpal.log.
+        if configured.parent != data_dir or configured.name not in {"penpal.log", _LEGACY_LOG_NAME}:
             return configured
 
-    legacy = _guard_penpal_path(data_dir / "keypulse.log")
+    legacy = _guard_penpal_path(data_dir / _LEGACY_LOG_NAME)
     if not current.exists() and legacy.is_file() and not legacy.is_symlink():
         try:
             legacy.rename(current)
@@ -383,10 +277,6 @@ def get_launcher_stamp_path() -> Path:
 
 def get_apps_dir() -> Path:
     return _guard_penpal_path(Path.home() / "Applications")
-
-
-def get_legacy_venv_dir() -> Path:
-    return _guard_penpal_path(Path.home() / ".keypulse" / "venv")
 
 
 def get_wechat_authorization_path() -> Path:

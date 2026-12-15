@@ -42,7 +42,7 @@ def _run_opts(p: argparse.ArgumentParser) -> None:
                                    f"{runner.DEFAULT_MODEL['codex']} (codex)")
     p.add_argument("--max-turns", type=int, default=25)
     p.add_argument("--timeout", type=int, default=900, help="seconds per question")
-    p.add_argument("--penpal-bin", dest="keypulse_bin", default="penpal")
+    p.add_argument("--penpal-bin", dest="penpal_bin", default="penpal")
     p.add_argument("--jobs", type=int, default=4,
                    help="questions run at once (each is its own isolated process; 1 = one by one)")
     p.add_argument("--claude-bin", default="claude")
@@ -133,11 +133,11 @@ def cmd_run(args, arm: str | None = None) -> int:
     data_dir, qs = _setup(args)
     run_dir = _run_dir(args, data_dir)
     prof = _bash_profile(args, data_dir, run_dir) if arm == "bash" else None
-    keypulse_bin, codex = args.keypulse_bin, args.codex_bin
+    penpal_bin, codex = args.penpal_bin, args.codex_bin
     if args.host == "codex":  # the wrapper script runs with a minimal env, so use absolute paths
-        keypulse_bin = _resolve_bin(args.keypulse_bin, "penpal")
+        penpal_bin = _resolve_bin(args.penpal_bin, "penpal")
         codex = _resolve_bin(args.codex_bin, "codex binary")
-    runner.run_arm(arm, qs, run_dir, keypulse_bin=keypulse_bin, model=args.model, max_turns=args.max_turns,
+    runner.run_arm(arm, qs, run_dir, penpal_bin=penpal_bin, model=args.model, max_turns=args.max_turns,
                    timeout=args.timeout, sandbox_profile=prof, sandbox_exec=args.sandbox_exec, claude=args.claude_bin,
                    host=args.host, codex=codex, jobs=args.jobs)
     return 0

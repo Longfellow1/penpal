@@ -99,13 +99,3 @@ def _pinned_ui_language(monkeypatch):
 def _mcp_capture_health_off_by_default(monkeypatch):
     """MCP tests assert exact payloads; runtime adapter tests exercise capture_health explicitly."""
     monkeypatch.setattr("penpal.mcp.server.current_capture_health", lambda: None)
-
-
-@pytest.fixture(autouse=True)
-def _no_host_legacy_process_scan(monkeypatch):
-    """Data-dir migration refuses to run while old `keypulse mcp serve` processes are alive. That scan
-    looks at the whole machine, so on a developer box with KeyPulse running it would block every
-    migration test. tests/test_data_dir_migration.py exercises the real scan explicitly."""
-    from penpal.utils import paths
-
-    monkeypatch.setattr(paths, "_find_legacy_mcp_serve_processes", lambda: [])

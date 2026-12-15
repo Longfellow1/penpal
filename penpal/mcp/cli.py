@@ -28,11 +28,10 @@ def _penpal_executable() -> str:
     argv0 = sys.argv[0] if sys.argv else ""
     if argv0 and os.path.basename(argv0) == "penpal" and os.path.isfile(argv0):
         return os.path.abspath(argv0)
-    for name in ("penpal", "keypulse"):
-        beside_python = os.path.join(os.path.dirname(sys.executable), name)
-        if os.path.isfile(beside_python):
-            return beside_python
-    found = shutil.which("penpal") or shutil.which("keypulse")
+    beside_python = os.path.join(os.path.dirname(sys.executable), "penpal")
+    if os.path.isfile(beside_python):
+        return beside_python
+    found = shutil.which("penpal")
     return os.path.abspath(found) if found else "penpal"
 
 

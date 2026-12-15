@@ -49,7 +49,7 @@ Penpal 有多个常驻进程：后台服务（launchd）、健康检查 job、HU
 - 注释和 docstring 不写改动经过（修了什么、按谁的意见改、由谁添加），这些写进提交信息。
 - 错误要具体：抛出或记录能定位问题的信息。不得吞掉宽泛异常（`except Exception: pass` / `continue`，由 ruff `S110` / `S112` 拦截）；只有在“一个读取失败不能拖垮整个界面”这类边界才允许吞，而且要记日志，日志只写异常类型和固定描述，不写 `str(exc)`。
 - 用户可见文案用 `T(中文, 英文)` 双语；命令和输出以中文为主。
-- 新代码不出现 `keypulse` 命名；遗留名字只允许出现在迁移模块里（路径迁移在 `utils/paths.py`，配置文本迁移在 `config.py`），并登记删除版本。
+- 新代码不出现 `keypulse` 命名；遗留名字只允许出现在迁移模块里（旧文件改名在 `utils/paths.py`，doctor 残留报告在 `cli/legacy.py`），并登记删除版本；历史对话里的旧 MCP 服务名 `keypulse`（`sources/cleaning`）是数据识别，不算过渡代码。
 - Python ≥3.11：不用 3.12+ 语法；CI 有 3.11 编译导入检查。
 - 新依赖要写理由，优先标准库。
 
@@ -93,12 +93,9 @@ Penpal 有多个常驻进程：后台服务（launchd）、健康检查 job、HU
 - 过渡兼容代码登记在这里，到期删除：
   | 内容 | 位置 | 删除版本 |
   |---|---|---|
-  | KeyPulse → Penpal 数据目录、路径解析、launchd label 迁移 | `penpal/utils/paths.py`、安装器；配置文本路径改写在 `penpal/config.py` | 0.5.0 |
-| `keypulse.log` 的一次性迁移到 `penpal.log`（不再回退读取旧名） | `penpal/utils/paths.py` | 0.5.0 |
-| MCP 参数 `include_keypulse_echoes` 的弃用别名（替代为 `include_penpal_echoes`） | `penpal/mcp/server.py` | 0.5.0 |
+  | KeyPulse 旧文件名一次性改名（`keypulse.db` / `keypulse.log` → `penpal.*`）、未搬迁 `~/.keypulse` 时的停止提示 | `penpal/utils/paths.py`；配置里 `keypulse.db` 视为 `penpal.db` 在 `penpal/config.py` | 0.6.0 |
+| doctor 对 KeyPulse 残留（旧 App、launchd plist、MCP 配置、PID/日志）的只读报告与 `maintenance clean-legacy` | `penpal/cli/legacy.py`、`penpal/cli/doctor.py`、`penpal/cli/maintenance.py` | 0.6.0 |
 | PR1 daemon runtime record v1 的读取兼容（缺少 config / schema identity 字段） | `penpal/foundation/runtime_record.py` | 0.5.0 |
-| 历史 metadata `via_keypulse` 回声标记读取兼容 | `penpal/search/engine.py` | 0.5.0 |
-| `keypulse` console-script 迁移 shim | `pyproject.toml`（`penpal.cli:legacy_main`） | 0.5.0 |
 
 ## 8. 提交与合并
 - 从最新 `origin/main` 开分支，一个 PR 一件事。

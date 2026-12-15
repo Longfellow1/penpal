@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 
-from penpal.utils.env import get_env_compat, load_dotenv_quiet
+from penpal.utils.env import get_env, load_dotenv_quiet
 
 
 def test_load_dotenv_basic(tmp_path, monkeypatch):
@@ -63,15 +63,6 @@ def test_new_environment_name_takes_priority_over_legacy_name(monkeypatch, capsy
     monkeypatch.setenv("PENPAL_TEST_PRIORITY", "new")
     monkeypatch.setenv("KEYPULSE_TEST_PRIORITY", "old")
 
-    assert get_env_compat("PENPAL_TEST_PRIORITY") == "new"
+    assert get_env("PENPAL_TEST_PRIORITY") == "new"
     assert capsys.readouterr().err == ""
 
-
-def test_legacy_environment_name_is_read_with_deprecation_notice(monkeypatch, capsys):
-    monkeypatch.delenv("PENPAL_TEST_LEGACY", raising=False)
-    monkeypatch.setenv("KEYPULSE_TEST_LEGACY", "legacy")
-
-    assert get_env_compat("PENPAL_TEST_LEGACY") == "legacy"
-    assert capsys.readouterr().err == (
-        "Deprecated environment variable KEYPULSE_TEST_LEGACY; use PENPAL_TEST_LEGACY instead.\n"
-    )

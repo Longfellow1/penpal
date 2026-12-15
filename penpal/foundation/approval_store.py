@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
-from penpal.utils.env import get_env_compat
+from penpal.utils.env import get_env
 from penpal.utils.paths import get_data_dir
 
 
@@ -35,7 +35,7 @@ class ApprovalStore:
         if path is not None:
             self.path = path
             return
-        override = get_env_compat("PENPAL_APPROVAL_PATH")
+        override = get_env("PENPAL_APPROVAL_PATH")
         if override:
             self.path = Path(override).expanduser()
             return

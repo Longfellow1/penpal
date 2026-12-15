@@ -12,7 +12,7 @@ from penpal.foundation.runtime_logs import (
     HEALTHCHECK_STDERR_NAME,
     HEALTHCHECK_STDOUT_NAME,
 )
-from penpal.utils.env import get_env_compat
+from penpal.utils.env import get_env
 from penpal.utils.paths import get_logs_dir
 
 
@@ -29,7 +29,7 @@ def resolve_penpal_executable() -> Path:
     second penpal earlier on PATH, cannot win), PATH, then the interpreter's own bin directory. PATH
     stays ahead of the interpreter directory because Homebrew's interpreter lives in a versioned Cellar
     path that `brew cleanup` deletes, while PATH finds the stable bin/ symlink."""
-    override = (get_env_compat("PENPAL_EXECUTABLE", "") or "").strip()
+    override = (get_env("PENPAL_EXECUTABLE", "") or "").strip()
     beside_python = str(Path(sys.executable).parent / "penpal") if sys.executable else ""
     candidates = [override, _running_penpal(), shutil.which("penpal") or "", beside_python]
     for candidate in candidates:

@@ -123,21 +123,6 @@ def test_host_config_uses_running_executable_when_argv0_is_keypulse(tmp_path, mo
     assert mcp_cli._penpal_executable() == str(exe)
 
 
-def test_server_reads_legacy_auth_environment_names(home, monkeypatch, capsys) -> None:
-    from penpal.mcp import server
-
-    monkeypatch.delenv("PENPAL_TOKEN", raising=False)
-    monkeypatch.delenv("PENPAL_CLIENT", raising=False)
-    monkeypatch.setenv("KEYPULSE_TOKEN", "legacy-token")
-    monkeypatch.setenv("KEYPULSE_CLIENT", "legacy-client")
-
-    assert server._default_token() == "legacy-token"
-    assert server._default_client() == "legacy-client"
-    warning = capsys.readouterr().err
-    assert "Deprecated environment variable KEYPULSE_TOKEN" in warning
-    assert "Deprecated environment variable KEYPULSE_CLIENT" in warning
-
-
 def test_stored_grant_never_contains_the_plain_token(home) -> None:
     _, token = _grant("claude")
     assert auth.authenticate(token) is not None

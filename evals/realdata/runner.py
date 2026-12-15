@@ -86,14 +86,14 @@ def codex_kp_prompt(query: str) -> str:
     return f"{KP_PROMPT}\n\nQuestion: {query}"
 
 
-def write_codex_wrapper(path: Path, *, keypulse_bin: str, token: str, client: str, home: Path) -> None:
+def write_codex_wrapper(path: Path, *, penpal_bin: str, token: str, client: str, home: Path) -> None:
     """0700 shell script that exports the grant and execs `penpal mcp serve`. Deleted after each question."""
     body = "\n".join([
         "#!/bin/sh",
         f"export PENPAL_TOKEN={shlex.quote(token)}",
         f"export PENPAL_CLIENT={shlex.quote(client)}",
         f"export HOME={shlex.quote(str(home))}",
-        f"exec {shlex.quote(keypulse_bin)} mcp serve",
+        f"exec {shlex.quote(penpal_bin)} mcp serve",
         "",
     ])
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)  # never world-readable, even briefly
@@ -259,14 +259,14 @@ def run_one(arm: str, q: Question, workdir: Path, *, model: str, max_turns: int,
            "query": q.query, "gold_answer": q.gold_answer, "expect": q.expect, "answer": parsed["answer"],
            "tool_calls": len(parsed["tools"]), "tools": parsed["tools"], "seconds": dur,
            "cost_usd": parsed["cost_usd"], "is_error": parsed["is_error"], "error": parsed["error"],
-           "bash_touched_keypulse": touched, "exit": code, "stderr": stderr[-300:]}
+           "bash_touched_penpal": touched, "exit": code, "stderr": stderr[-300:]}
     if host == "codex":
         row["usage"] = parsed["usage"]
         row["non_kp_tools"] = parsed["non_kp_tools"]
     return row
 
 
-def run_arm(arm: str, questions: list[Question], run_dir: Path, *, keypulse_bin: str, model: str | None = None,
+def run_arm(arm: str, questions: list[Question], run_dir: Path, *, penpal_bin: str, model: str | None = None,
             max_turns: int = 25, timeout: int = 900, sandbox_profile: Path | None = None,
             sandbox_exec: str = "sandbox-exec", claude: str = "claude", host: str = "claude",
             codex: str = "codex", log=print, jobs: int = 1) -> Path:
@@ -291,12 +291,12 @@ def run_arm(arm: str, questions: list[Question], run_dir: Path, *, keypulse_bin:
                 cid, token = grants[q.grant]
                 if host == "codex":
                     cfg = work / f"kp-{q.id}.sh"
-                    write_codex_wrapper(cfg, keypulse_bin=keypulse_bin, token=token, client=cid,
+                    write_codex_wrapper(cfg, penpal_bin=penpal_bin, token=token, client=cid,
                                         home=run_dir / "home")
                 else:
                     cfg = work / f"mcp-{q.id}.json"
                     cfg.write_text(json.dumps({"mcpServers": {"penpal": {
-                        "command": keypulse_bin, "args": ["mcp", "serve"],
+                        "command": penpal_bin, "args": ["mcp", "serve"],
                         "env": {"PENPAL_TOKEN": token, "PENPAL_CLIENT": cid, "HOME": str(run_dir / "home")}}}}))
                     cfg.chmod(0o600)
                 secrets = (token,)

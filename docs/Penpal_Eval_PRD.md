@@ -353,7 +353,7 @@ MCP 参数改名的契约矩阵：
 
 | 工具出口 | 新参数 | 过渡别名 | 用例与通过线 |
 |---|---|---|---|
-| `search_context`、`get_timeline` | `include_penpal_echoes` | `include_keypulse_echoes`（标记 deprecated，0.5.0 移除） | `tests/test_mainline_claude_to_mcp.py` 验证 schema 标记、新旧参数映射相同值和旧参数仍拒绝非布尔值；G1 schema 覆盖断言两种字段都已登记。 |
+| `search_context`、`get_timeline` | `include_penpal_echoes` | `include_keypulse_echoes`（0.5.0 已移除） | G1 schema 覆盖断言只登记 `include_penpal_echoes`。 |
 
 D37 的 bucket / grant 约定矩阵：
 
