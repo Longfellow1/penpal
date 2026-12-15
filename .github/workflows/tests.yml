@@ -1,7 +1,11 @@
 name: tests
 
 on:
+  # Branches are tested through their pull request; running on every branch push as well doubled
+  # each run (and each failure notice) and queued twice as many macOS jobs, which GitHub's macOS
+  # capacity then cancelled ("job was not acquired by Runner").
   push:
+    branches: [main]
   pull_request:
 
 jobs:
