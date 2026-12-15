@@ -68,6 +68,35 @@ def test_rename_waits_while_another_process_holds_the_old_database(home):
     assert _value(data / "penpal.db") == "kept"
 
 
+def test_old_name_stays_usable_while_other_processes_keep_it_open(home, caplog):
+    """A daemon and AI tools' MCP servers can hold keypulse.db for good, so the old name is a supported
+    name: Penpal keeps reading and writing it, creates no penpal.db beside it, and does not warn."""
+    import logging
+
+    data = home / ".penpal"
+    data.mkdir()
+    legacy = data / "keypulse.db"
+    _wal_db(legacy, "kept")
+    holder = sqlite3.connect(legacy)
+    holder.execute("SELECT x FROM t").fetchall()
+    try:
+        with caplog.at_level(logging.WARNING, logger=paths.LOGGER.name):
+            for _ in range(3):  # every later process resolves the path again
+                path = paths.get_db_path()
+                assert path == legacy
+                conn = paths.open_existing_db(path)
+                conn.execute("INSERT INTO t VALUES ('new')")
+                conn.commit()
+                conn.close()
+        assert not (data / "penpal.db").exists()
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+    finally:
+        holder.close()
+    conn = sqlite3.connect(legacy)
+    assert [row[0] for row in conn.execute("SELECT x FROM t")] == ["kept", "new", "new", "new"]
+    conn.close()
+
+
 def test_existing_penpal_db_wins_and_old_file_is_left_alone(home):
     data = home / ".penpal"
     data.mkdir()

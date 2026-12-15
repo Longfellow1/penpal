@@ -215,9 +215,12 @@ def adopt_legacy_db(path: Path) -> Path:
 
     The rename happens only while no other process has the old database open: leaving WAL mode
     succeeds only for the sole connection (and folds the WAL into the main file), and the exclusive
-    transaction then holds the file while it is renamed. If an old daemon or MCP server still has it
-    open, this process keeps using the old file and the rename is retried on the next start, so the
-    data is never split across two files.
+    transaction then holds the file while it is renamed. If any other Penpal process (daemon, HUD, an
+    AI tool's MCP server) still has it open, this process keeps using the old file and the rename is
+    tried again by the next process that resolves the path, so the data is never split across two files.
+
+    With a daemon and MCP servers running, that moment may never come, so ``keypulse.db`` is a
+    permanently supported name, not transition code: never remove this fallback (decided 2026-12-15).
     """
     if path.name != "penpal.db" or path.exists():
         return path
@@ -249,7 +252,8 @@ def _rename_legacy_db(path: Path, legacy: Path) -> Path:
         except sqlite3.Error as exc:
             if str(legacy) not in _DEFERRED_RENAMES:
                 _DEFERRED_RENAMES.add(str(legacy))
-                LOGGER.warning("legacy database in use, rename deferred: %s", type(exc).__name__)
+                # Expected while other Penpal processes run (see above), so not a warning users see.
+                LOGGER.debug("legacy database in use, rename deferred: %s", type(exc).__name__)
             return legacy
         if path.exists():  # another process finished the rename first
             return path

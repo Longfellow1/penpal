@@ -93,7 +93,8 @@ Penpal 有多个常驻进程：后台服务（launchd）、健康检查 job、HU
 - 过渡兼容代码登记在这里，到期删除：
   | 内容 | 位置 | 删除版本 |
   |---|---|---|
-  | KeyPulse 旧文件名一次性改名（`keypulse.db` / `keypulse.log` → `penpal.*`，旧名只按已存在的文件打开）、未搬迁 `~/.keypulse` 时的停止提示（`install.sh` 同样检查） | `penpal/utils/paths.py`、`penpal/store/db.py`、`install.sh`；配置里 `keypulse.db` 视为 `penpal.db`、`~/.keypulse` 下的路径视为 `~/.penpal` 并改写一次在 `penpal/config.py`；旧名备份计入保留和 purge 在 `penpal/store/backups.py` | 0.6.0（删前确认 0.6.0 对仍指向 `~/.keypulse` 的配置会停下提示，不会建空库） |
+  | 未搬迁 `~/.keypulse` 时的停止提示（`install.sh` 同样检查）；配置里 `~/.keypulse` 下的路径视为 `~/.penpal` 并改写一次；`keypulse.log` 一次性改名为 `penpal.log` | `penpal/utils/paths.py`、`install.sh`、`penpal/config.py` | 0.6.0（删前确认 0.6.0 对仍指向 `~/.keypulse` 的配置会停下提示，不会建空库） |
+  | `keypulse.db` 作为数据库文件名长期支持：能独占时顺手改名为 `penpal.db`，有其他 Penpal 进程（后台、HUD、AI 工具里的 MCP）开着就继续用旧名；旧名只按已存在的文件打开；配置里 `keypulse.db` 视为 `penpal.db`；旧名备份计入保留和 purge | `penpal/utils/paths.py`、`penpal/store/db.py`、`penpal/config.py`、`penpal/store/backups.py` | 不删除（2026-12-15 决定：后台和 MCP 常开时改名可能永远等不到，删掉会让这些用户看不到数据） |
 | doctor 对 KeyPulse 残留（旧 App、launchd plist、MCP 配置、PID/日志）的只读报告与 `maintenance clean-legacy` | `penpal/cli/legacy.py`、`penpal/cli/doctor.py`、`penpal/cli/maintenance.py` | 0.6.0 |
 | PR1 daemon runtime record v1 的读取兼容（缺少 config / schema identity 字段） | `penpal/foundation/runtime_record.py` | 0.5.0 |
 
