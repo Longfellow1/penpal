@@ -20,6 +20,8 @@ permissions:
 
 jobs:
   clean-install:
+    # The tap only ships final releases; a prerelease would wait for a formula that never comes.
+    if: ${{ !github.event.release.prerelease }}
     runs-on: macos-latest
     timeout-minutes: 60
     env:
