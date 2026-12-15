@@ -53,4 +53,5 @@ jobs:
           "$RUNNER_TEMP/wheel-venv/bin/penpal-mcp" --help
           "$RUNNER_TEMP/wheel-venv/bin/penpal" --help > /dev/null
           version="$("$RUNNER_TEMP/wheel-venv/bin/python" -c 'import penpal; print(penpal.__version__)')"
-          test "$version" = "$(python -c 'import json; print(json.load(open("'"$GITHUB_WORKSPACE"'/server.json"))["version"])')"
+          # Registry clients install packages[].version, so it must match the package too, not only the top level.
+          GITHUB_WORKSPACE="$GITHUB_WORKSPACE" "$RUNNER_TEMP/wheel-venv/bin/python" "$GITHUB_WORKSPACE/scripts/check_server_json_version.py" "$version"

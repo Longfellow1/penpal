@@ -5,6 +5,11 @@ name: clean-install
 
 on:
   workflow_dispatch:
+    inputs:
+      expected_version:
+        description: "Version the tap must install (e.g. 0.5.0); empty = whatever the tap has"
+        required: false
+        default: ""
   release:
     types: [published]
   schedule:
@@ -15,13 +20,34 @@ permissions:
 
 jobs:
   clean-install:
+    # The tap only ships final releases; a prerelease would wait for a formula that never comes.
+    if: ${{ !github.event.release.prerelease }}
     runs-on: macos-latest
     timeout-minutes: 60
     env:
       # Commit whose install.sh the curl line fetches (README says /main/; this pins it to the commit under test).
       TESTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      # A release run must test the formula for that release, not the previous one still in the tap.
+      EXPECTED_VERSION: ${{ github.event.release.tag_name || inputs.expected_version }}
     steps:
       # No actions/checkout: the install must work from the public URL alone, the way a user runs it.
+
+      - name: 0. Wait until the tap formula is the expected version
+        if: env.EXPECTED_VERSION != ''
+        run: |
+          set -euo pipefail
+          want="${EXPECTED_VERSION#v}"
+          formula_url="https://raw.githubusercontent.com/Longfellow1/homebrew-penpal/main/Formula/penpal.rb"
+          deadline=$((SECONDS + 45 * 60))
+          while true; do
+            have="$(curl -fsSL "$formula_url?ts=$SECONDS" | sed -nE 's/^  version "([^"]+)".*/\1/p' | head -n1 || true)"
+            echo "tap formula version: ${have:-unknown} (want $want)"
+            [ "$have" = "$want" ] && break
+            if (( SECONDS >= deadline )); then
+              echo "FAIL: tap formula is still ${have:-unknown} after 45 minutes; update the tap, then re-run"; exit 1
+            fi
+            sleep 60
+          done
 
       - name: 1. Install via README quick start (curl install.sh)
         run: |
@@ -48,6 +74,15 @@ jobs:
             *) echo "FAIL: penpal is not under Homebrew prefix"; exit 1 ;;
           esac
           brew list --versions penpal
+          if [ -n "$EXPECTED_VERSION" ]; then
+            installed="$(brew list --versions penpal | awk '{ print $2; exit }')"
+            [ "$installed" = "${EXPECTED_VERSION#v}" ] \
+              || { echo "FAIL: brew installed $installed, expected ${EXPECTED_VERSION#v}"; exit 1; }
+            reported="$("$(brew --prefix)/opt/penpal/libexec/bin/python" -c 'import penpal; print(penpal.__version__)')"
+            [ "$reported" = "${EXPECTED_VERSION#v}" ] \
+              || { echo "FAIL: penpal reports $reported, expected ${EXPECTED_VERSION#v}"; exit 1; }
+            echo "OK: installed and reported version is ${EXPECTED_VERSION#v}"
+          fi
           echo "\$ penpal --help"
           penpal --help > /dev/null
           echo "OK: penpal --help exits 0"
