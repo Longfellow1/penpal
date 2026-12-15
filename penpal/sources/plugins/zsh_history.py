@@ -131,17 +131,19 @@ def _entry(text: str, line: int) -> _Entry | None:
     return _Entry(time=when, elapsed=int(match.group("elapsed")), command=command, line=line)
 
 
-def _resume_point(prior: dict[str, Any], stat: os.stat_result, source: str) -> tuple[int, set[str]]:
-    """Byte offset to read from, and entry times to skip (only right after upgrading from the old reader)."""
+def _resume_point(prior: dict[str, Any], stat: os.stat_result, source: str) -> tuple[int, set[tuple[str, str]]]:
+    """Byte offset to read from, and (time, stored text) pairs to skip (only right after upgrading from the old reader)."""
     if prior.get("decoded") != CURSOR_VERSION:
         return 0, set()  # fresh install, or rows deleted by migration v26: read the whole file once
     if "offset" not in prior:
         # Upgrade from the timestamp reader: its rows used line-number refs, so re-reading the file
-        # would store each command a second time. Skip the times it already stored.
+        # would store each command a second time. Skip the commands it already stored: time and text
+        # together, because zsh records whole seconds and a second command typed in the same second
+        # was never stored by the old reader if the shell wrote it later.
         from penpal.store.repository import get_conn
 
-        rows = get_conn().execute("SELECT ts_start FROM raw_events WHERE source=?", (source,)).fetchall()
-        return 0, {str(row[0]) for row in rows}
+        rows = get_conn().execute("SELECT ts_start, content_text FROM raw_events WHERE source=?", (source,)).fetchall()
+        return 0, {(str(row[0]), str(row[1] or "")) for row in rows}
     offset = int(prior.get("offset") or 0)
     if prior.get("inode") != stat.st_ino or stat.st_size < offset:
         return 0, set()  # zsh rewrote the file (history trimmed): read it again; content refs dedupe
@@ -221,6 +223,7 @@ class ZshHistorySource(DataSource):
             return _windowed()
 
         from penpal.store.sync_repo import ensure_source, get_cursor
+        from penpal.sources.sink import redact_event  # stored text is the redacted command
 
         source_id = ensure_source(self.name, evidence_path)
         prior = get_cursor(source_id)
@@ -231,16 +234,17 @@ class ZshHistorySource(DataSource):
             # written since the last read, whatever its timestamp.
             with history_path.open("rb") as handle:
                 stat = os.fstat(handle.fileno())
-                offset, skip_times = _resume_point(prior, stat, self.name)
+                offset, skip_stored = _resume_point(prior, stat, self.name)
                 handle.seek(offset)
                 data = handle.read()
             entries, consumed = _parse_entries(data)
             for entry in entries:
-                if entry.time.isoformat() in skip_times:
-                    continue  # already stored by the line-number reader before this upgrade
                 event = self._event(entry, evidence_path)
-                if event is not None:
-                    yield event
+                if event is None:
+                    continue
+                if skip_stored and (entry.time.isoformat(), redact_event(event).intent or "") in skip_stored:
+                    continue  # already stored by the line-number reader before this upgrade
+                yield event
             self._pending_cursors[source_id] = {
                 "decoded": CURSOR_VERSION,
                 "offset": offset + consumed,
