@@ -424,8 +424,15 @@ install_previous_release() {
     return 1
   fi
   if ! penpal install init; then
-    fail_check "previous public release penpal install init failed"
-    return 1
+    # 0.4.1's init gives the first daemon start only 40s to show core-loop progress (0.5.0 waits
+    # 90s, #204). A slow macOS runner can miss that while the daemon still comes up, and init then
+    # stops before installing the rest (healthcheck). Run it once more so the baseline is complete;
+    # a second failure is a real baseline failure.
+    echo "previous public release penpal install init failed once; retrying"
+    if ! penpal install init; then
+      fail_check "previous public release penpal install init failed twice"
+      return 1
+    fi
   fi
   if ! wait_for_state running 60; then
     CHECK_REASON="previous public release did not reach running within 60s; baseline assumption broke ($(status_summary))"
