@@ -323,9 +323,10 @@ daemon_record_fingerprint() {
 
 candidate_versions() {
   local base_version
-  base_version="$(awk -F '"' '/^version = / { print $2; exit }' "$REPO_DIR/pyproject.toml")"
-  if [[ -z "$base_version" ]]; then
-    fail_check "could not read the project version from pyproject.toml"
+  # pyproject.toml takes the version dynamically from penpal.__version__.
+  base_version="$(awk -F '"' '/^__version__ = / { print $2; exit }' "$REPO_DIR/penpal/__init__.py")"
+  if [[ ! "$base_version" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+    fail_check "could not read the project version from penpal/__init__.py"
     return 1
   fi
   DRILL_VERSION_1="${base_version}.99-drill.1"

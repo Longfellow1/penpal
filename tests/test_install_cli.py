@@ -53,7 +53,7 @@ def test_install_script_homebrew_path_uses_qualified_names():
 
 
 @pytest.mark.macos("the install/launchd commands refuse to run off macOS by design")
-def test_install_launchd_writes_plists_with_absolute_keypulse_path(monkeypatch, tmp_path):
+def test_install_launchd_writes_plists_with_absolute_penpal_path(monkeypatch, tmp_path):
     executable = tmp_path / "bin" / "penpal"
     executable.parent.mkdir(parents=True)
     executable.write_text("#!/bin/sh\n", encoding="utf-8")
@@ -71,46 +71,10 @@ def test_install_launchd_writes_plists_with_absolute_keypulse_path(monkeypatch, 
     health_plist = launch_agents / "com.penpal.healthcheck.plist"
     for path in (daemon_plist, health_plist):
         assert path.exists()
-    assert not (launch_agents / "com.keypulse.daemon.plist").exists()
-    assert not (launch_agents / "com.keypulse.healthcheck.plist").exists()
-    assert not (launch_agents / "com.keypulse.hud.plist").exists()
-    assert not (launch_agents / "com.keypulse.obsidian-sync.plist").exists()
-    assert not (launch_agents / "com.keypulse.obsidian-sync-hourly.plist").exists()
 
     payload = plistlib.loads(daemon_plist.read_bytes())
     assert payload["ProgramArguments"] == [str(executable), "serve"]
     assert payload["StandardOutPath"] == str(tmp_path / ".penpal" / "logs" / "daemon.log")
-
-
-@pytest.mark.macos("the install/launchd commands refuse to run off macOS by design")
-def test_install_launchd_removes_legacy_obsidian_plists(monkeypatch, tmp_path):
-    executable = tmp_path / "bin" / "penpal"
-    executable.parent.mkdir(parents=True)
-    executable.write_text("#!/bin/sh\n", encoding="utf-8")
-    executable.chmod(0o755)
-    launch_agents = tmp_path / "Library" / "LaunchAgents"
-    launch_agents.mkdir(parents=True)
-    legacy = [
-        launch_agents / "com.keypulse.daemon.plist",
-        launch_agents / "com.keypulse.healthcheck.plist",
-        launch_agents / "com.keypulse.hud.plist",
-        launch_agents / "com.keypulse.obsidian-sync.plist",
-        launch_agents / "com.keypulse.obsidian-sync-hourly.plist",
-    ]
-    for path in legacy:
-        path.write_text("legacy", encoding="utf-8")
-
-    control_preflights: list[str] = []
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    monkeypatch.setattr("penpal.cli.install._penpal_executable_path", lambda: executable)
-    monkeypatch.setattr("penpal.cli.install.unload_legacy_jobs", lambda: control_preflights.append("control") or [])
-
-    result = CliRunner().invoke(main, ["install", "launchd", "--no-load"])
-
-    assert result.exit_code == 0
-    assert all(not path.exists() for path in legacy)
-    assert control_preflights == ["control"]
 
 
 def _prepare_main_doctor(monkeypatch, tmp_path):
@@ -333,7 +297,6 @@ def test_install_init_with_load_reloads_healthcheck_with_replace_even_when_uncha
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr("penpal.cli.install._penpal_executable_path", lambda: executable)
-    monkeypatch.setattr("penpal.cli.install.unload_legacy_jobs", lambda: [])
     monkeypatch.setattr("penpal.cli.install.control_restart", lambda *args, **kwargs: ControlResult(True, "restart"))
     monkeypatch.setattr("penpal.cli.install.launchd_label_loaded", lambda _label: True)
 
@@ -365,7 +328,6 @@ def _install_init_with_loaded_jobs(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr("penpal.cli.install._penpal_executable_path", lambda: executable)
-    monkeypatch.setattr("penpal.cli.install.unload_legacy_jobs", lambda: [])
     monkeypatch.setattr("penpal.cli.install.control_restart", lambda *args, **kwargs: ControlResult(True, "restart"))
     monkeypatch.setattr("penpal.cli.install.launchd_label_loaded", lambda _label: True)
     monkeypatch.setattr("penpal.cli.install._launchd_load_plist", lambda path, **kwargs: True)
@@ -422,7 +384,6 @@ def test_install_init_native_launcher_sets_daemon_program_arguments_and_prints_n
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr("penpal.cli.install._penpal_executable_path", lambda: executable)
-    monkeypatch.setattr("penpal.cli.install.unload_legacy_jobs", lambda: [])
     monkeypatch.setattr("penpal.cli.install._isolated", lambda: False)
     monkeypatch.setattr("penpal.cli.install.ensure_app_bundle", lambda exe: (launcher, "built", app_res))
     from penpal.runtime.control import ControlResult
@@ -458,7 +419,6 @@ def test_install_init_fallback_keeps_stable_entry_and_warns(monkeypatch, tmp_pat
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr("penpal.cli.install._penpal_executable_path", lambda: executable)
-    monkeypatch.setattr("penpal.cli.install.unload_legacy_jobs", lambda: [])
     monkeypatch.setattr("penpal.cli.install._isolated", lambda: False)
     monkeypatch.setattr("penpal.cli.install.ensure_app_bundle", lambda exe: (None, "fallback", app_res))
     from penpal.runtime.control import ControlResult
@@ -517,7 +477,6 @@ def test_install_init_no_load_does_not_cleanup_legacy_hud(monkeypatch, tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr("penpal.cli.install._penpal_executable_path", lambda: executable)
-    monkeypatch.setattr("penpal.cli.install.unload_legacy_jobs", lambda: [])
     monkeypatch.setattr("penpal.cli.install._cleanup_legacy_huds", lambda: called.append("cleanup"))
 
     runner = CliRunner()
@@ -528,7 +487,7 @@ def test_install_init_no_load_does_not_cleanup_legacy_hud(monkeypatch, tmp_path)
 
 
 @pytest.mark.macos("the install/launchd commands refuse to run off macOS by design")
-def test_install_legacy_unload_and_healthcheck_failures_use_simplified_chinese(monkeypatch, tmp_path):
+def test_install_healthcheck_failure_uses_simplified_chinese(monkeypatch, tmp_path):
     from penpal.runtime.control import ControlResult
 
     executable = tmp_path / "bin" / "penpal"
@@ -541,16 +500,8 @@ def test_install_legacy_unload_and_healthcheck_failures_use_simplified_chinese(m
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr("penpal.cli.install._penpal_executable_path", lambda: executable)
 
-    # 1. Test unload_legacy_jobs failure message in Simplified Chinese
-    monkeypatch.setattr("penpal.cli.install.unload_legacy_jobs", lambda: ["mock failure"])
     runner = CliRunner()
-    result = runner.invoke(main, ["install", "init"])
-    assert result.exit_code != 0
-    assert "无法卸载旧版 launchd 服务：" in result.output
-    assert "無法" not in result.output
-
-    # 2. Test healthcheck load failure message in Simplified Chinese
-    monkeypatch.setattr("penpal.cli.install.unload_legacy_jobs", lambda: [])
+    # healthcheck load failure message in Simplified Chinese
     monkeypatch.setattr("penpal.cli.install.control_restart", lambda *args, **kwargs: ControlResult(True, "restart"))
     monkeypatch.setattr("penpal.cli.install._launchd_load_plist", lambda path, **kwargs: False)
     result = runner.invoke(main, ["install", "init"])
