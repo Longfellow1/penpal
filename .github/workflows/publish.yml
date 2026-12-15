@@ -1,0 +1,59 @@
+name: publish
+
+# Uploads penpal-mcp to PyPI when a GitHub release is published. Authenticates with PyPI
+# trusted publishing (OIDC), so the repository holds no PyPI token. The PyPI project must list
+# this repository and workflow file (publish.yml) as a trusted publisher.
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # A prerelease must never reach PyPI: pip would not pick it by default, but uvx and pinned installs would.
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Release tag matches the package version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version="$(python -c 'import re; print(re.search(r"__version__ = \"(.+)\"", open("penpal/__init__.py").read()).group(1))')"
+          test "$TAG" = "v$version" || { echo "tag $TAG does not match penpal.__version__ $version"; exit 1; }
+          python scripts/check_server_json_version.py "$version"
+
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade build twine
+          python -m build
+          python -m twine check --strict dist/*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  pypi:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - uses: pypa/gh-action-pypi-publish@release/v1

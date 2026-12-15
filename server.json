@@ -3,7 +3,7 @@
   "name": "io.github.Longfellow1/penpal",
   "title": "Penpal",
   "description": "Local-first memory of your Mac activity for AI agents; the database never leaves your Mac.",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "websiteUrl": "https://github.com/Longfellow1/penpal",
   "repository": {
     "url": "https://github.com/Longfellow1/penpal",
@@ -14,7 +14,7 @@
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "penpal-mcp",
-      "version": "0.4.1",
+      "version": "0.5.0",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

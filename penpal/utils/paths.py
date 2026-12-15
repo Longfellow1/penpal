@@ -120,7 +120,7 @@ LEGACY_DIR_STOP_MESSAGE = (
     "  2. 确认旧进程都已退出：pgrep -fl keypulse 没有输出\n"
     "  3. 先备份：cp -Rp ~/.keypulse ~/keypulse-backup\n"
     "  4. 搬数据：mv ~/.keypulse ~/.penpal\n"
-    "  5. 重新安装服务：penpal install init，再用 penpal doctor 核对数据库路径和记录数\n"
+    "  5. 重新安装服务：penpal install init，再用 penpal status 核对数据库路径在 ~/.penpal 下、大小和搬之前相近（不是几十 KB 的空库）\n"
     "不要旧数据：把 ~/.keypulse 改名或删除后重试。\n"
     "Found an old KeyPulse data directory (~/.keypulse); Penpal 0.5.0 no longer moves it.\n"
     "To keep the data, in order:\n"
@@ -129,7 +129,7 @@ LEGACY_DIR_STOP_MESSAGE = (
     "  2. Check that no old process is left: pgrep -fl keypulse prints nothing\n"
     "  3. Back up first: cp -Rp ~/.keypulse ~/keypulse-backup\n"
     "  4. Move the data: mv ~/.keypulse ~/.penpal\n"
-    "  5. Reinstall the service: penpal install init, then check the database path and record count with penpal doctor\n"
+    "  5. Reinstall the service: penpal install init, then check with penpal status that the database path is under ~/.penpal and its size is close to before (not an empty database of a few dozen KB)\n"
     "To start fresh: rename or delete ~/.keypulse, then retry."
 )
 
