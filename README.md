@@ -153,7 +153,9 @@ daemon 单独写入轮转的 `penpal.log`（5 MiB，最多 3 个备份）。laun
 
 ## 许可
 
-Apache 2.0，见 [LICENSE](LICENSE)。
+Apache 2.0，见 [LICENSE](LICENSE)。贡献代码前请阅读 [CLA.md](CLA.md)。
+
+**商标**：「Penpal」名称和 Penpal logo 是 Harland 的商标。Apache 2.0 不授予商标使用权（见 LICENSE 第 6 条）。你可以按协议使用、修改和分发代码；发布修改版时请换用自己的名称和 logo，不要暗示它来自本项目或得到本项目认可。如实写明「基于 Penpal」不受此限。
 
 ## 作者
 

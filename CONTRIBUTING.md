@@ -202,6 +202,10 @@ sqlite3 ~/.penpal/data.db
 - GitHub Discussions: 功能讨论和想法交流
 - Email: Harland5588@outlook.com
 
+## 📄 贡献者许可协议（CLA）
+
+提交 PR 前，请阅读并同意 [CLA.md](CLA.md)。你保留自己贡献的著作权，同时授予维护者使用、修改和再许可的权利，包括将来以 Apache 2.0 以外的条款发布。在 PR 描述里勾选 CLA 一项，即表示你同意该协议。
+
 ## 📜 行为准则
 
 - 尊重他人
