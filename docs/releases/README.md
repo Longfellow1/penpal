@@ -11,4 +11,7 @@ Per-version notes live next to this file (`vX.Y.Z….md`). Before tagging a rele
    `url`, `sha256`, `version`, and any changed `resource` blocks. Before pushing the formula, check that
    it has a resource for every runtime dependency:
    `python3 scripts/check_formula_deps.py path/to/Formula/penpal.rb` (exit 1 lists what is missing).
-3. `clean-install.yml` runs on the published release and must turn green against the new formula.
+3. Publishing the GitHub release also runs `publish.yml`, which checks that the tag matches `penpal.__version__`
+   and `server.json`, then uploads `penpal-mcp` to PyPI through trusted publishing (no token in the repository).
+   The PyPI project lists `Longfellow1/penpal` and `publish.yml` as its trusted publisher.
+4. `clean-install.yml` runs on the published release and must turn green against the new formula.
