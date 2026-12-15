@@ -498,6 +498,44 @@ def test_zsh_upgrade_does_not_duplicate_what_the_old_reader_stored(tmp_path: Pat
     assert [row[0] for row in rows] == ["git status", "make test", "git push"]
 
 
+def test_zsh_upgrade_keeps_a_new_command_typed_in_the_same_second_as_a_stored_one(tmp_path: Path, zsh_db) -> None:
+    from penpal.sources.sink import persist_semantic_event
+    from penpal.store.db import get_conn
+    from penpal.store.sync_repo import ensure_source, save_cursor
+
+    history = tmp_path / ".zsh_history"
+    _zsh(history, b": 1764579600:0;git status\n", b": 1764579700:0;export API_KEY=sk-live-abcdefghijklmnop1234\n")
+    # The old reader stored both, the second one with its key masked.
+    for line_no, (ts, command) in enumerate(
+        [(1764579600, "git status"), (1764579700, "export API_KEY=sk-live-abcdefghijklmnop1234")], start=1
+    ):
+        persist_semantic_event(
+            SemanticEvent(
+                time=datetime.fromtimestamp(ts, tz=timezone.utc),
+                source="zsh_history",
+                actor="user",
+                intent=command,
+                artifact="shell:zsh",
+                raw_ref=f"zsh:line:{line_no}",
+                privacy_tier="green",
+                metadata={"elapsed_seconds": 0},
+            )
+        )
+    save_cursor(ensure_source("zsh_history", str(history.resolve())), {"decoded": 1})
+    # Another shell exits and writes a command typed in the same second as "git status".
+    _zsh(history, b": 1764579600:0;make test\n")
+
+    for event in _zsh_round(history, ZSH_START, ZSH_END):
+        persist_semantic_event(event)
+
+    rows = get_conn().execute(
+        "SELECT content_text FROM raw_events WHERE source='zsh_history' ORDER BY ts_start, id"
+    ).fetchall()
+    texts = [row[0] for row in rows]
+    assert texts[:2] == ["git status", "make test"]
+    assert len(texts) == 3 and "sk-live-abcdefghijklmnop1234" not in texts[2]
+
+
 def test_zsh_without_extended_history_says_why_nothing_is_captured(tmp_path: Path) -> None:
     history = tmp_path / ".zsh_history"
     _zsh(history, b"git status\n", b"make test\n")
