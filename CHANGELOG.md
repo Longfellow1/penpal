@@ -22,6 +22,7 @@
 - 打包：PyPI 页面有完整说明、Apache-2.0 许可和 macOS 分类；在 Mac 上直接 `pip install penpal-mcp` 就会带上采集需要的 pyobjc。
 - CI：每个 PR 都会构建 sdist/wheel、跑 `twine check --strict`、校验 `server.json`（顶层版本和 penpal-mcp 包版本都要等于代码版本），并用非可编辑方式安装后启动 `penpal-mcp --help`（#208）。
 - CI：升级演练加上"0.4.1 还用着 `~/.keypulse` 配置和 `keypulse.db`"的场景；发版后的干净安装会等 tap 更新到本次版本再核对装到的版本号（#208）。
+- CI：测试和导入检查只在 PR 和 main 上跑，分支推送不再重复跑一遍，同一个失败不会报两次（#210）。
 - 发布：GitHub release 发布时用可信发布（OIDC）上传 PyPI，不存令牌；预发布版本不会上传，上传任务走 `pypi` 环境。
 
 ### 安全
