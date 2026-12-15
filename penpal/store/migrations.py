@@ -22,10 +22,11 @@ from penpal.store.migration_v36 import migrate_v36
 from penpal.store.migration_v37 import migrate_v37
 from penpal.store.migration_v38 import migrate_v38
 from penpal.store.migration_v39 import migrate_v39
+from penpal.store.migration_v40 import migrate_v40
 
 LOGGER = logging.getLogger("penpal.store.migrations")
 
-SCHEMA_VERSION = 39
+SCHEMA_VERSION = 40
 
 MIGRATIONS = [
     # v1
@@ -264,6 +265,8 @@ MIGRATIONS = [
     migrate_v38,
     # v39 — rows from user-approved app stores (approved_sqlite, leveldb_reader) get their app's bucket (see migration_v39).
     migrate_v39,
+    # v40 — KeyPulse-era spellings via_keypulse and keypulse://event/ renamed to their Penpal names (see migration_v40).
+    migrate_v40,
 ]
 
 

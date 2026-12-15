@@ -46,20 +46,10 @@ done
 PENPAL_DIR="$HOME/.penpal"
 VENV_DIR="$PENPAL_DIR/venv"
 BIN_DIR="$HOME/.local/bin"
-# Piped runs (README: curl ... | bash) have no BASH_SOURCE and no checkout. The Homebrew
-# path must work there, so it fetches its one helper from the repo instead.
-PENPAL_RAW_BASE="https://raw.githubusercontent.com/Longfellow1/penpal/main"
+# Piped runs (README: curl ... | bash) have no BASH_SOURCE and no checkout; only --dev needs one.
 REPO_DIR=""
 if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
   REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-fi
-if [[ -n "$REPO_DIR" && -f "$REPO_DIR/scripts/compat-wrapper.sh" ]]; then
-  source "$REPO_DIR/scripts/compat-wrapper.sh"
-else
-  COMPAT_TMP="$(mktemp)"
-  curl -fsSL "$PENPAL_RAW_BASE/scripts/compat-wrapper.sh" -o "$COMPAT_TMP"
-  source "$COMPAT_TMP"
-  rm -f "$COMPAT_TMP"
 fi
 if [[ "$DEV_MODE" == true && -z "$REPO_DIR" ]]; then
   error "--dev needs a checkout. Run: git clone https://github.com/Longfellow1/penpal.git && cd penpal && bash install.sh --dev"
@@ -114,21 +104,6 @@ if [[ "$DEV_MODE" != true ]]; then
   success "Homebrew $(brew --version | head -n 1 | awk '{print $2}')"
 
   header "3/4  Installing Penpal"
-  # Pre-rename formula: remove it before touching taps so the qualified install below is
-  # unambiguous. Only the package is removed; user data in ~/.penpal is kept.
-  if brew list --formula keypulse &>/dev/null; then
-    info "Removing old keypulse formula (your data in ~/.penpal is not touched)…"
-    brew uninstall keypulse || warn "Could not uninstall keypulse; run manually: brew uninstall keypulse"
-  fi
-  # Users of the pre-rename tap (Longfellow1/keypulse) get it removed. brew refuses to untap
-  # while formulae from it are installed or it is untrusted; that is reported and tolerated.
-  old_taps="$(brew tap 2>/dev/null || true)"
-  if printf '%s\n' "$old_taps" | grep -qix 'longfellow1/keypulse'; then
-    info "Removing old tap Longfellow1/keypulse…"
-    if ! brew untap longfellow1/keypulse 2>/dev/null; then
-      warn "Could not remove old tap Longfellow1/keypulse; if the install below fails, run: brew untap longfellow1/keypulse"
-    fi
-  fi
   # The fully qualified name auto-taps Longfellow1/penpal, so no separate tap step is needed.
   if brew list --formula penpal &>/dev/null; then
     info "Penpal already installed; upgrading…"
@@ -140,11 +115,9 @@ if [[ "$DEV_MODE" != true ]]; then
 
   header "4/4  Initializing runtime"
   # README pipes this script from main while brew installs the latest release, so this path drives
-  # the formula only through its CLI: `install init` unloads legacy jobs and then migrates the data
-  # directory itself. Importing penpal modules here breaks whenever main is ahead of the release.
+  # the formula only through its CLI. Importing penpal modules here breaks whenever main is ahead
+  # of the release.
   penpal install init
-  mkdir -p "$BIN_DIR"
-  penpal_install_compat_wrapper "$BIN_DIR/keypulse"
 
   echo ""
   echo -e "${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}"
@@ -159,8 +132,6 @@ if [[ "$DEV_MODE" != true ]]; then
 fi
 
 # Only the developer path needs a system Python; the Homebrew formula brings its own.
-# Select Python before unloading old jobs; migration itself must happen only after
-# the old KeyPulse launchd services have been booted out.
 PYTHON=""
 for candidate in python3.13 python3.12 python3.11 python3; do
   if command -v "$candidate" &>/dev/null; then
@@ -181,60 +152,19 @@ if [[ -z "$PYTHON" ]]; then
 fi
 success "Python $($PYTHON --version 2>&1 | awk '{print $2}')  ($PYTHON)"
 
-# Runs the legacy-job preflight and data-dir migration through Penpal's runtime modules.
-check_data_dir_migration() {
-  local py="$1"
-  if ! "$py" -c '
-import sys
-from penpal.runtime.control import unload_legacy_jobs
-failures = unload_legacy_jobs()
-if failures:
-    print("Could not unload legacy launchd jobs: " + "; ".join(failures), file=sys.stderr)
-    sys.exit(1)
-from penpal.utils.paths import DataDirMigrationError, get_data_dir
-try:
-    get_data_dir()
-except DataDirMigrationError as exc:
-    print(exc, file=sys.stderr)
-    sys.exit(1)
-'; then
-    error "Data directory migration failed; the installer stopped without merging or copying data."
-    exit 1
-  fi
-}
-
 # ── 3. Create venv ────────────────────────────────────────────────────────────
-export PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}"
-check_data_dir_migration "$PYTHON"
-
 header "2/7  Setting up virtual environment"
 
 mkdir -p "$PENPAL_DIR"
 
 if [[ -d "$VENV_DIR" ]]; then
-  stale_shebang=false
-  for entrypoint in "$VENV_DIR/bin/penpal" "$VENV_DIR/bin/keypulse"; do
-    [[ -f "$entrypoint" ]] || continue
-    IFS= read -r shebang < "$entrypoint" || true
-    if [[ "$shebang" == *"$HOME/.keypulse/venv/"* ]]; then
-      stale_shebang=true
-      break
-    fi
-  done
-  if [[ "$stale_shebang" == true ]]; then
-    warn "Moved venv entry point still targets ~/.keypulse/venv; rebuilding it under ~/.penpal/venv."
+  warn "Venv already exists at $VENV_DIR — reusing"
+  # Ensure it's usable
+  if [[ ! -x "$VENV_DIR/bin/python" ]]; then
+    warn "Venv looks broken, recreating…"
     rm -rf "$VENV_DIR"
     "$PYTHON" -m venv "$VENV_DIR"
-    success "Venv rebuilt after data-directory migration"
-  else
-    warn "Venv already exists at $VENV_DIR — reusing"
-  # Ensure it's usable
-    if [[ ! -x "$VENV_DIR/bin/python" ]]; then
-      warn "Venv looks broken, recreating…"
-      rm -rf "$VENV_DIR"
-      "$PYTHON" -m venv "$VENV_DIR"
-      success "Venv recreated"
-    fi
+    success "Venv recreated"
   fi
 else
   info "Creating venv…"
@@ -284,7 +214,6 @@ exec "$VENV_DIR/bin/penpal" "\$@"
 WRAPPER
 chmod +x "$BIN_DIR/penpal"
 success "Wrapper written: $BIN_DIR/penpal"
-penpal_install_compat_wrapper "$BIN_DIR/keypulse"
 
 # Auto-add ~/.local/bin to shell profile if not already there
 PROFILE="$(detect_profile)"

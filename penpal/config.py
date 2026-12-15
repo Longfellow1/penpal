@@ -58,7 +58,6 @@ scope_type = "window"
 scope_value = "login"
 mode = "deny"
 """
-_CONFIG_STRING_LINE_RE = re.compile(r'^(\s*[A-Za-z_][\w.-]*\s*=\s*)"([^"\\]*)"(.*)$')
 
 class AppConfig(BaseModel):
     db_path: str = "~/.penpal/penpal.db"
@@ -295,20 +294,17 @@ class Config(BaseModel):
         load_dotenv_quiet()
         for p in _config_candidates():
             if p.exists():
-                config = read_config(p)
-                # A path still under the legacy ~/.keypulse (the migration marker dir) resolves to ~/.penpal.
-                from penpal.utils.paths import resolve_legacy_data_path
-
-                for field in ("db_path", "log_path"):
-                    setattr(config.app, field, resolve_legacy_data_path(getattr(config.app, field)))
-                return config
+                return read_config(p)
         return cls()
 
     @property
     def db_path_expanded(self) -> Path:
+        from penpal.utils.paths import adopt_legacy_db
+
         path = Path(self.app.db_path).expanduser()
-        legacy = path.with_name("keypulse.db") if path.name == "penpal.db" else None
-        return legacy if legacy is not None and not path.exists() and legacy.exists() else path
+        if path.name == "keypulse.db":  # a config written by 0.4 can still name the old file
+            path = path.with_name("penpal.db")
+        return adopt_legacy_db(path)
 
     @property
     def log_path_expanded(self) -> Path:
@@ -374,51 +370,6 @@ def write_default_config(path: Path | None = None, *, force: bool = False) -> st
     atomic_write_text(config_path, _DEFAULT_USER_CONFIG)
     read_config(config_path)
     return "updated" if existed else "created"
-
-
-def rewrite_legacy_config_paths(data_dir: Path, home: Path | None = None) -> bool:
-    """Rewrite legacy data paths in config.toml while preserving its formatting and a one-time backup."""
-    from penpal.utils.paths import (
-        CONFIG_BACKUP_NAME,
-        LEGACY_DATA_DIRNAME,
-        _guard_penpal_path,
-        resolve_legacy_data_path,
-    )
-
-    data_dir = _guard_penpal_path(data_dir)
-    config_path = _guard_penpal_path(data_dir / "config.toml")
-    try:
-        if config_path.is_symlink() or not config_path.is_file():
-            return False
-        original = config_path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
-        return False
-    if LEGACY_DATA_DIRNAME not in original:
-        return False
-
-    changed = False
-    lines: list[str] = []
-    for line in original.splitlines(keepends=True):
-        body = line.rstrip("\r\n")
-        eol = line[len(body):]
-        match = _CONFIG_STRING_LINE_RE.match(body)
-        if match:
-            new_value = resolve_legacy_data_path(match.group(2), home)
-            if new_value != match.group(2):
-                body = f'{match.group(1)}"{new_value}"{match.group(3)}'
-                changed = True
-        lines.append(body + eol)
-    if not changed:
-        return False
-
-    rewritten = "".join(lines)
-    tomllib.loads(rewritten)
-    backup = _guard_penpal_path(data_dir / CONFIG_BACKUP_NAME)
-    if not backup.exists():
-        atomic_write_text(backup, original)
-    atomic_write_text(config_path, rewritten)
-    read_toml(config_path)
-    return True
 
 
 _TABLE_HEADER_RE = re.compile(r"^[ \t]*\[[^\]\n]+\][ \t]*(?:#.*)?$", re.M)

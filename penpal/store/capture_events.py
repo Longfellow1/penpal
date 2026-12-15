@@ -17,7 +17,6 @@ CAPTURE_SEARCHABLE_EVENT_TYPES: tuple[str, ...] = (
 # Evidence for a capture event is Penpal's own record: the locator names the event itself, so it
 # is always available (there is no external original that could disappear).
 PENPAL_LOCATOR_PREFIX = "penpal://event/"
-LEGACY_LOCATOR_PREFIX = "keypulse://event/"
 
 
 def penpal_locator(event_id: int) -> str:
@@ -25,4 +24,4 @@ def penpal_locator(event_id: int) -> str:
 
 
 def is_penpal_locator(locator: str | None) -> bool:
-    return bool(locator) and locator.startswith((PENPAL_LOCATOR_PREFIX, LEGACY_LOCATOR_PREFIX))
+    return bool(locator) and locator.startswith(PENPAL_LOCATOR_PREFIX)

@@ -16,7 +16,6 @@ from penpal.i18n import T
 from . import main
 from .legacy import find_legacy_artifacts
 from ._shared import PLAIN_HELP, _runtime_fix_command, _runtime_status_line, console, get_config, require_db
-from .install import _stale_moved_dev_venv_script
 
 
 def _is_legacy_mcp_command(command: Any) -> bool:
@@ -170,10 +169,6 @@ def doctor(plain, json_output, fix):
     cfg = get_config()
     require_db(cfg)
 
-    stale_venv = _stale_moved_dev_venv_script()
-    if stale_venv:
-        checks["开发 venv 入口仍指向旧目录"] = False
-
     home = Path.home()
     legacy_artifacts = find_legacy_artifacts(
         home=home,
@@ -295,11 +290,6 @@ def doctor(plain, json_output, fix):
             print(f"source {row['source']}: UNAVAILABLE reason={row['reason']}; fix: {row['fix']}")
             if row["pane"]:
                 print(f"source {row['source']}: open \"{row['pane']}\"")
-        if stale_venv:
-            print(
-                f"venv_entry={stale_venv[0]} points to {stale_venv[1]}; "
-                "run `bash install.sh --dev` to rebuild the developer venv"
-            )
         for finding in legacy_mcp_configs:
             print(f"legacy_mcp_config={finding}; change the MCP server name and command to `penpal`")
         if legacy_artifacts:
@@ -321,12 +311,6 @@ def doctor(plain, json_output, fix):
         for row in unavailable_rows:
             table.add_row(f"数据源 {row['source']}", f"不可用（{row['reason']}）；{row['fix']}")
         console.print(table)
-        if stale_venv:
-            console.print(
-                f"venv entry {stale_venv[0]} points to {stale_venv[1]}; "
-                "run `bash install.sh --dev` to rebuild the developer venv",
-                markup=False,
-            )
         for finding in legacy_mcp_configs:
             console.print(
                 f"Legacy MCP config remains: {finding}; change the MCP server name and command to `penpal`",

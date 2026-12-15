@@ -11,15 +11,13 @@ import click
 from rich.table import Table
 from penpal.config import Config, write_default_config
 from penpal.store.db import init_db
-from penpal.utils.paths import get_data_dir, get_pid_path, get_hud_pid_path, get_log_path, get_config_path, get_launchd_plist_path, get_legacy_venv_dir
+from penpal.utils.paths import get_data_dir, get_pid_path, get_hud_pid_path, get_log_path, get_config_path, get_launchd_plist_path
 from penpal.runtime import ICON_OCCLUDED_HINT_ZH, evaluate, launchd_label_loaded
 from penpal.runtime.control import (
-    LEGACY_LAUNCHD_LABELS,
     load_job,
     restart as control_restart,
     stop_legacy_huds,
     unload_job,
-    unload_legacy_jobs,
 )
 from penpal.app_bundle import AppBundleError, ensure_app_bundle, installed_app, open_app, remove_launcher_stamp
 from penpal.foundation.runtime_plist import launchd_jobs, resolve_penpal_executable
@@ -53,21 +51,6 @@ _LAUNCHD_LABELS = (
     "com.penpal.healthcheck",
 )
 
-
-def _remove_legacy_launchd_jobs() -> list[str]:
-    removed: list[str] = []
-    failures = unload_legacy_jobs()
-    if failures:
-        details = "; ".join(failures)
-        raise click.ClickException(T(
-            f"无法卸载旧版 launchd 服务：{details}",
-            f"Could not unload legacy launchd jobs: {details}",
-        ))
-    for label in LEGACY_LAUNCHD_LABELS:
-        path = _launchd_plist_path(label)
-        if _unlink_if_exists(path):
-            removed.append(str(path))
-    return removed
 
 def _launchd_plist_path(label: str) -> Path:
     return get_launchd_plist_path(label)
@@ -109,7 +92,6 @@ def _install_launchd_jobs(
 ) -> list[tuple[str, Path, str, bool]]:
     executable = _penpal_executable_path()
     _install_logs_dir().mkdir(parents=True, exist_ok=True)
-    _remove_legacy_launchd_jobs()
     results: list[tuple[str, Path, str, bool]] = []
     pending: list[tuple[str, Path, str]] = []
     for label, payload in launchd_jobs(executable, launcher_path=launcher_path).items():
@@ -138,21 +120,6 @@ def install_group(ctx, no_connect: bool = False):
     if ctx.invoked_subcommand is None:
         ctx.invoke(install_init, no_connect=no_connect)
         return
-    if ctx.invoked_subcommand == "init":
-        failures = unload_legacy_jobs()
-        if failures:
-            raise click.ClickException(T(
-                f"无法卸载旧版 launchd 服务：{'; '.join(failures)}",
-                f"Could not unload legacy launchd jobs: {'; '.join(failures)}",
-            ))
-    try:
-        get_data_dir()
-    except Exception as exc:
-        from penpal.utils.paths import DataDirMigrationError
-
-        if isinstance(exc, DataDirMigrationError):
-            raise click.ClickException(str(exc)) from exc
-        raise
 
 def _echo_launchd_results(results: list[tuple[str, Path, str, bool]], *, plain: bool = False) -> None:
     for label, path, status_text, loaded in results:
@@ -185,20 +152,6 @@ def _show_keyboard_notice_once() -> None:
     click.echo(notice_text())
     click.echo("")
     mark_notice_shown()
-
-def _stale_moved_dev_venv_script() -> tuple[Path, str] | None:
-    bin_dir = get_data_dir() / "venv" / "bin"
-    old_venv = get_legacy_venv_dir()
-    for name in ("penpal", "keypulse"):
-        script = bin_dir / name
-        try:
-            with script.open(encoding="utf-8") as handle:
-                first_line = handle.readline().strip()
-        except OSError:
-            continue
-        if first_line.startswith("#!") and str(old_venv) in first_line:
-            return script, first_line[2:].strip()
-    return None
 
 def _isolated() -> bool:
     return os.environ.get("PENPAL_ISOLATED") == "1"
@@ -399,13 +352,6 @@ def install_doctor(plain):
         path = _launchd_plist_path(label)
         loaded = runtime_status.managed if label == "com.penpal.daemon" else _launchd_label_loaded(label)
         checks[f"launchd.{label}"] = (path.exists() and loaded, f"path={path},loaded={loaded}")
-    for label in LEGACY_LAUNCHD_LABELS:
-        path = _launchd_plist_path(label)
-        loaded = _launchd_label_loaded(label)
-        checks[f"legacy_launchd.{label}"] = (not path.exists() and not loaded, f"path={path},loaded={loaded}")
-    stale_venv = _stale_moved_dev_venv_script()
-    if stale_venv:
-        checks["dev_venv"] = (False, f"{stale_venv[0]} points to {stale_venv[1]}; rerun install.sh --dev")
 
     if plain:
         for name, (ok, detail) in checks.items():
@@ -643,7 +589,7 @@ def install_uninstall(remove_runtime, remove_data, force, plain):
         raise click.ClickException("--remove-data requires --force.")
 
     removed: list[str] = []
-    for label in (*_LAUNCHD_LABELS, *LEGACY_LAUNCHD_LABELS):
+    for label in _LAUNCHD_LABELS:
         path = _launchd_plist_path(label)
         if path.exists():
             _launchd_bootout(path)

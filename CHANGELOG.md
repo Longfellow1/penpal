@@ -50,6 +50,7 @@
 - 数据库升级到 v38：已存的文字按新规则重新打码一次，数据量大时首次启动会多花几秒；升级前会自动留一份备份。升级后旧版本会停下等待，不会改动新数据库。
 - 升级后第一次扫描 zsh 会把整个历史文件重读一遍，已经入库的命令会跳过，不会重复。
 - zsh 记录的去重键从"行号"改为"时间 + 命令内容"，这样 zsh 整理历史文件、行号整体移动时不会再存第二份。
+- 删除 KeyPulse 过渡兼容：用过 0.4 的直接升级，`~/.penpal` 里的 `keypulse.db`、`keypulse.log` 在第一次启动时改名为 `penpal.db`、`penpal.log`（旧库被占用时下次启动再改）；数据库升级到 v40，把旧记录里的 KeyPulse 写法改成 Penpal 写法。从没升级过的 KeyPulse 用户，启动时会停下并给出搬迁 `~/.keypulse` 的步骤，不再自动搬迁。`keypulse` 命令、`KEYPULSE_*` 环境变量、MCP 参数 `include_keypulse_echoes`、清洗配置键 `keypulse_server_names` 一并移除。
 
 ## [0.4.1] - 2026-10-28
 

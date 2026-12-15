@@ -144,7 +144,6 @@ def _haystack(row, *, with_label: bool = True) -> str:
 # Also hidden: keyboard chunks captured before the v24 tap fix (metadata.pre_fix_keyboard, set by v25).
 _NOT_ECHO_SQL = (
     "(CASE WHEN json_valid(e.metadata_json) THEN json_extract(e.metadata_json, '$.via_penpal') END) IS NOT 1"
-    " AND (CASE WHEN json_valid(e.metadata_json) THEN json_extract(e.metadata_json, '$.via_keypulse') END) IS NOT 1"
     " AND (CASE WHEN json_valid(e.metadata_json)"
     " THEN json_extract(e.metadata_json, '$.pre_fix_keyboard') END) IS NOT 1"
 )

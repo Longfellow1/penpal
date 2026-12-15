@@ -100,9 +100,9 @@ def test_a_work_grant_can_now_read_an_approved_cursor_store(db) -> None:
     assert search(token, ["approved marker"])["status"] != "no_results"
 
 
-def test_schema_version_is_39() -> None:
-    assert SCHEMA_VERSION == 39
-    assert MIGRATIONS[-1] is migrate_v39
+def test_v39_is_registered_as_version_39() -> None:
+    assert SCHEMA_VERSION >= 39
+    assert MIGRATIONS[38] is migrate_v39
 
 
 def test_v39_buckets_stored_null_rows_and_keeps_hand_set_buckets(db) -> None:

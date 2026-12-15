@@ -39,15 +39,6 @@ def test_detect_lang_defaults_to_en(monkeypatch):
     assert i18n.T("中文", "English") == "English"
 
 
-def test_detect_lang_reads_legacy_keypulse_env_with_notice(monkeypatch, capsys):
-    monkeypatch.delenv("PENPAL_LANG", raising=False)
-    monkeypatch.setenv("KEYPULSE_LANG", "zh")
-    _reset_lang_cache(monkeypatch)
-
-    assert i18n.detect_lang() == "zh"
-    assert "Deprecated environment variable KEYPULSE_LANG; use PENPAL_LANG" in capsys.readouterr().err
-
-
 def test_detect_lang_config_priority_and_fallbacks(monkeypatch):
     monkeypatch.delenv("PENPAL_LANG", raising=False)
     monkeypatch.delenv("KEYPULSE_LANG", raising=False)

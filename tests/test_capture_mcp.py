@@ -36,10 +36,10 @@ from mcp_helpers import search
 FAKE_KEY = "sk-test-FAKE0000000000000000000000"
 
 
-def test_new_capture_locator_uses_penpal_prefix_and_reads_legacy_prefix():
+def test_capture_locator_uses_penpal_prefix_only():
     assert penpal_locator(42) == "penpal://event/42"
     assert is_penpal_locator("penpal://event/42")
-    assert is_penpal_locator("keypulse://event/42")
+    assert not is_penpal_locator("keypulse://event/42")
     assert not is_penpal_locator("other://event/42")
 
 

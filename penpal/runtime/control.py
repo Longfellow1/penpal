@@ -19,11 +19,6 @@ from penpal.runtime.evaluate import RuntimeState, RuntimeStatus, active_hud_pid,
 from penpal.utils.paths import get_launchd_plist_path
 
 DAEMON_LABEL = "com.penpal.daemon"
-# KeyPulse-era jobs unloaded before the data-dir migration (ENGINEERING §7: remove in 0.5.0).
-LEGACY_LAUNCHD_LABELS = (
-    "com.keypulse.daemon", "com.keypulse.healthcheck", "com.keypulse.hud",
-    "com.keypulse.obsidian-sync", "com.keypulse.obsidian-sync-hourly",
-)
 TEARDOWN_TIMEOUT_SEC = 10.0
 # A fresh install's first start (migration, self-check, first core-loop tick) can take ~55 s.
 RESTART_SUCCESS_TIMEOUT_SEC = 90.0
@@ -36,7 +31,7 @@ Runner = Callable[..., subprocess.CompletedProcess]
 Probe = Callable[..., dict]
 Evaluator = Callable[[], RuntimeStatus]
 
-_HUD_PATTERNS = ("penpal hud", "penpal.cli hud", "keypulse hud", "keypulse.cli hud")
+_HUD_PATTERNS = ("penpal hud", "penpal.cli hud")
 _HUD_EXCLUDE_SUBCOMMANDS = (" hud status", " hud stop", " hud close", " hud start")
 
 
@@ -431,19 +426,6 @@ def unload_job(label: str, plist_path: Path | None = None, *, runner: Runner = _
     target = _target(label) if plist_path is None else _target(label)
     ok, _ = _run(["launchctl", "bootout", target], runner)
     return ok or not _loaded(label, runner, probe)
-
-
-def unload_legacy_jobs(*, runner: Runner = _default_runner, probe: Probe = probe_label) -> list[str]:
-    """Stop historical KeyPulse jobs before the data-directory migration runs."""
-    failures: list[str] = []
-    for label in LEGACY_LAUNCHD_LABELS:
-        loaded = _loaded(label, runner, probe)
-        if not loaded:
-            continue
-        ok, detail = _run(["launchctl", "bootout", _target(label)], runner)
-        if not ok and _loaded(label, runner, probe):
-            failures.append(f"{label}: {detail or 'still loaded'}")
-    return failures
 
 
 def relaunch_hud(

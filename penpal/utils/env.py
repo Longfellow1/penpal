@@ -1,31 +1,13 @@
 from __future__ import annotations
 
 import os
-import sys
 from pathlib import Path
 
 from penpal.utils.paths import get_data_dir
 
 
-_WARNED_LEGACY_ENV: set[str] = set()
-
-
-def get_env_compat(name: str, default: str | None = None) -> str | None:
-    """Read a Penpal environment variable, falling back to its KeyPulse name once with a notice."""
-    value = os.environ.get(name)
-    if value is not None:
-        return value
-    if not name.startswith("PENPAL_"):
-        return default
-
-    legacy_name = "KEYPULSE_" + name.removeprefix("PENPAL_")
-    value = os.environ.get(legacy_name)
-    if value is not None:
-        if legacy_name not in _WARNED_LEGACY_ENV:
-            print(f"Deprecated environment variable {legacy_name}; use {name} instead.", file=sys.stderr)
-            _WARNED_LEGACY_ENV.add(legacy_name)
-        return value
-    return default
+def get_env(name: str, default: str | None = None) -> str | None:
+    return os.environ.get(name, default)
 
 
 def load_dotenv_quiet(path: Path | None = None) -> int:

@@ -3,7 +3,7 @@ from __future__ import annotations
 import locale as _locale
 import logging
 
-from penpal.utils.env import get_env_compat
+from penpal.utils.env import get_env
 
 logger = logging.getLogger(__name__)
 
@@ -12,7 +12,7 @@ _LANG_CACHE: str | None = None
 
 def detect_lang() -> str:
     """Detect language. Priority: PENPAL_LANG > config app.language > LANG/LC_ALL > system locale > en."""
-    explicit = (get_env_compat("PENPAL_LANG", "") or "").strip().lower()
+    explicit = (get_env("PENPAL_LANG", "") or "").strip().lower()
     if explicit in {"zh", "en"}:
         return explicit
 

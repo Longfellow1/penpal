@@ -7,8 +7,25 @@ from pathlib import Path
 from typing import Iterable
 
 from penpal.i18n import T
-from penpal.runtime.control import LEGACY_LAUNCHD_LABELS
-from penpal.utils.paths import is_migration_marker_dir
+
+# Jobs the KeyPulse-era installer registered. Penpal no longer unloads them itself (0.5.0);
+# doctor points them out with the command that removes them.
+LEGACY_LAUNCHD_LABELS = (
+    "com.keypulse.daemon", "com.keypulse.healthcheck", "com.keypulse.hud",
+    "com.keypulse.obsidian-sync", "com.keypulse.obsidian-sync-hourly",
+)
+# The one file Penpal 0.4 left in ~/.keypulse after moving it to ~/.penpal.
+_MIGRATION_MARKER = "MIGRATED_TO_PENPAL"
+
+
+def _only_migration_marker(legacy_dir: Path) -> bool:
+    if legacy_dir.is_symlink():
+        return False
+    try:
+        children = list(legacy_dir.iterdir())
+    except OSError:
+        return False
+    return len(children) == 1 and children[0].name == _MIGRATION_MARKER and children[0].is_file()
 
 
 def _is_legacy_app(path: Path) -> bool:
@@ -68,7 +85,7 @@ def find_legacy_artifacts(
                 "kind": "legacy_launchd_plist",
                 "path": str(plist_path),
                 "why": _why("磁盘上仍有旧版 launchd 配置。", "An old launchd plist remains on disk."),
-                "fix_command": "penpal install init",
+                "fix_command": f"launchctl bootout gui/$(id -u)/{label}; rm {shlex.quote(str(plist_path))}",
             })
 
     for folder in (data_dir, data_dir / "run", data_dir / "logs"):
@@ -99,7 +116,7 @@ def find_legacy_artifacts(
 
     legacy_dir = home / ".keypulse"
     # The marker Penpal leaves after migrating is intentional, not clutter.
-    if (legacy_dir.exists() or legacy_dir.is_symlink()) and not is_migration_marker_dir(legacy_dir, data_dir):
+    if (legacy_dir.exists() or legacy_dir.is_symlink()) and not _only_migration_marker(legacy_dir):
         artifacts.append({
             "kind": "legacy_data_dir",
             "path": str(legacy_dir),

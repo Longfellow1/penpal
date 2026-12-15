@@ -262,7 +262,7 @@ def test_find_legacy_hud_pids_detects_variants_and_excludes_subcommands_and_vali
         current_pid=108,
     )
 
-    assert pids == [101, 102, 103, 110]
+    assert pids == [101, 103, 110]  # 102 is the pre-rename name, no longer matched
 
 
 def test_start_hud_refuses_when_legacy_hud_running(monkeypatch):

@@ -3,7 +3,7 @@ import sys
 
 import click
 from click import Context
-from penpal.utils.paths import DataDirMigrationError, get_data_dir
+from penpal.utils.paths import LegacyDataDirError, get_data_dir
 from penpal.i18n import T
 
 
@@ -35,13 +35,9 @@ from penpal.i18n import T
 )
 @click.pass_context
 def main(ctx: Context):
-    # install init must unload old KeyPulse jobs before path migration; its subgroup
-    # performs that preflight and then resolves the Penpal data directory.
-    if ctx.invoked_subcommand == "install":
-        return
     try:
         get_data_dir()
-    except DataDirMigrationError as exc:
+    except LegacyDataDirError as exc:
         raise click.ClickException(str(exc)) from exc
 
 def mcp_serve_main():
@@ -49,11 +45,6 @@ def mcp_serve_main():
 
     Runs through the root group so the same data-dir checks apply as for `penpal mcp serve`."""
     main(args=["mcp", "serve", *sys.argv[1:]], prog_name="penpal-mcp")
-
-def legacy_main():
-    """Compatibility entry point for the old command name."""
-    click.echo("Deprecated command: use `penpal` instead of `keypulse`.", err=True)
-    main()
 
 # Importing command modules registers their commands on the root group.
 from . import install as _install  # noqa: F401  # registers CLI commands

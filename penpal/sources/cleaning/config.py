@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import fnmatch
-import sys
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -67,6 +66,7 @@ class CleaningConfig:
     dedup_time_window_minutes: int = 10
     privacy_max_tier: str = "yellow"
     # MCP server names Penpal is registered under in the user's AI hosts (via_penpal marking).
+    # "keypulse" stays: transcripts written before the rename still call tools under that name.
     penpal_server_names: tuple[str, ...] = ("penpal", "keypulse")
 
 
@@ -91,13 +91,6 @@ def load_cleaning_config() -> CleaningConfig:
     dedup_window = _read_int(parsed, "dedup_time_window_minutes", defaults.dedup_time_window_minutes)
     privacy_max_tier = _read_privacy_tier(parsed, "privacy_max_tier", defaults.privacy_max_tier)
     server_names = _read_str_list(parsed, "penpal_server_names")
-    if not server_names:
-        server_names = _read_str_list(parsed, "keypulse_server_names")
-        if server_names:
-            print(
-                "Deprecated cleaning config key keypulse_server_names; use penpal_server_names instead.",
-                file=sys.stderr,
-            )
     return CleaningConfig(
         path_exclude_patterns=tuple(path_patterns),
         short_command_blacklist=tuple(short_commands),
