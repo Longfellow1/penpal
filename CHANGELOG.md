@@ -48,6 +48,7 @@
 - 数据库被短暂锁住时自动重试几次再写；重试后仍写不进去时，HUD、`penpal doctor` 和 MCP 都会显示"存储出错"和未保存条数；健康检查本身出错时显示"状态未知"而不是"一切正常"（#187）。
 - 多个进程不再同时升级数据库；遇到更新版本的数据库时提示升级 Penpal，不再反复重启（#187）。
 - KeyPulse 改名：几个进程在升级后同时启动时，可能在改名的瞬间新建一个空的 `keypulse.db`，之后的记录写进空库。现在新旧库名共用一把锁，旧名只按已存在的文件打开，绝不新建（#207）。
+- KeyPulse 改名：后台服务或 AI 工具里的 Penpal 开着时 `keypulse.db` 改不了名，每个命令都会打印"rename deferred"警告。现在把 `keypulse.db` 作为长期支持的文件名，不再警告，以后的版本也不删（#207）。
 - KeyPulse 改名：0.4 配置里 `db_path`/`log_path` 指向 `~/.keypulse` 的（单引号、双引号都算），会打开一个空库。现在读取时映射到 `~/.penpal`，并一次性改写配置、留 `config.toml.bak-pre-0.5` 备份（#207）。
 - KeyPulse 改名：`~/.keypulse` 里只有空文件时不再拦住全新安装；`install.sh` 也会在未搬迁时停下给出步骤；停下时的搬迁步骤补全（停掉全部 5 个旧服务、确认进程退出、先备份、重新安装服务）（#207）。
 - 旧名字的升级备份 `keypulse.db.v*.bak` 计入"只留 2 份"，`penpal purge` 一并删除（#207）。
@@ -74,7 +75,7 @@
 - 数据库升级到 v40（打码规则 v38、按 App 分区 v39、KeyPulse 写法改名 v40）：已存的文字按新规则重新打码一次，数据量大时首次启动会多花几秒；升级前会自动留一份备份。升级后旧版本会停下等待，不会改动新数据库。
 - 升级后第一次扫描 zsh 会把整个历史文件重读一遍，已经入库的命令会跳过，不会重复。
 - zsh 记录的去重键从"行号"改为"时间 + 命令内容"，这样 zsh 整理历史文件、行号整体移动时不会再存第二份。
-- 删除 KeyPulse 过渡兼容：用过 0.4 的直接升级，`~/.penpal` 里的 `keypulse.db`、`keypulse.log` 在第一次启动时改名为 `penpal.db`、`penpal.log`（旧库被占用时下次启动再改）；数据库升级到 v40，把旧记录里的 KeyPulse 写法改成 Penpal 写法。从没升级过的 KeyPulse 用户，启动时会停下并给出搬迁 `~/.keypulse` 的步骤，不再自动搬迁。`keypulse` 命令、`KEYPULSE_*` 环境变量、MCP 参数 `include_keypulse_echoes`、清洗配置键 `keypulse_server_names` 一并移除。
+- 删除 KeyPulse 过渡兼容：用过 0.4 的直接升级，`~/.penpal` 里的 `keypulse.log` 改名为 `penpal.log`；`keypulse.db` 在没有其他 Penpal 进程开着时改名为 `penpal.db`，否则继续使用，旧名长期支持（#207）；数据库升级到 v40，把旧记录里的 KeyPulse 写法改成 Penpal 写法。从没升级过的 KeyPulse 用户，启动时会停下并给出搬迁 `~/.keypulse` 的步骤，不再自动搬迁。`keypulse` 命令、`KEYPULSE_*` 环境变量、MCP 参数 `include_keypulse_echoes`、清洗配置键 `keypulse_server_names` 一并移除。
 
 ## [0.4.1] - 2026-10-28
 
