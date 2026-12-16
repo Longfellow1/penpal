@@ -284,6 +284,7 @@ def search_context(
     authority: Any = None,
     max_chars: Any = None,
     session_id: Any = None,
+    verbose: Any = False,
     *,
     client: Optional[str] = None,
 ) -> dict[str, Any]:
@@ -295,6 +296,10 @@ def search_context(
     payload = _redact_payload(_notice_captured_content(
         _search(decision.grant, keywords, time_range, sources, limit, include_penpal_echoes, authority, max_chars,
                 session_id)))
+    if not isinstance(verbose, bool):
+        payload = {"status": "invalid_argument", "message": "verbose must be a boolean"}
+    elif not verbose and payload.get("status") == "ok":
+        payload = _compact(payload)
     # The budget runs after redaction, so a replacement marker can never push the text past it.
     if max_chars is not None and payload.get("status") == "ok":
         payload["results"], payload["truncated"] = _fit_budget(payload["results"], max_chars)
@@ -304,6 +309,48 @@ def search_context(
     audit.record(client=decision.client, tool=TOOL_SEARCH_CONTEXT, allowed=True,
                  reason_code=payload.get("status", "error"), scope=decision.scope, result_count=count)
     return payload
+
+
+
+# Compact search results (R12): the agent reads the text and the few fields it acts on; the rest of
+# the record stays one call away (verbose=true, get_evidence). Fields are dropped only when they
+# say nothing: a single occurrence, no other source, evidence that is available, the fixed match
+# reason, a tool name the source already gives. Coverage keeps only what changes the reading (partial, unavailable sources).
+COMPACT_DETAIL_CHARS = 300
+
+
+def _compact_result(r: dict[str, Any]) -> dict[str, Any]:
+    r = dict(r)
+    if r.get("kind") == "memory":
+        detail = r.get("detail") or ""
+        if len(detail) > COMPACT_DETAIL_CHARS:
+            r["detail"], r["detail_truncated"] = detail[:COMPACT_DETAIL_CHARS - 1] + "…", True
+        elif not detail:
+            r.pop("detail", None)
+        return r
+    r.pop("match_reason", None)
+    if r.get("occurrences", 1) == 1:
+        for k in ("occurrences", "first_seen", "last_seen"):
+            r.pop(k, None)
+    if not r.get("also_seen_in"):
+        r.pop("also_seen_in", None)
+    if r.get("evidence_available") is True:
+        r.pop("evidence_available", None)
+    if r.get("tool") and r.get("tool") == r.get("source"):
+        r.pop("tool")  # the source already names the AI tool
+    return r
+
+
+def _compact(payload: dict[str, Any]) -> dict[str, Any]:
+    out = dict(payload)
+    out["results"] = [_compact_result(r) for r in payload.get("results") or []]
+    cov = payload.get("coverage")
+    if isinstance(cov, dict):
+        lean = {"partial": cov.get("partial", False)}
+        if cov.get("unavailable_sources"):
+            lean["unavailable_sources"] = cov["unavailable_sources"]
+        out["coverage"] = lean
+    return out
 
 
 def _merge_memory_hits(memory_hits: list, results: list, page: int) -> list:

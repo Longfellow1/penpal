@@ -32,7 +32,7 @@ def timeline(token, start, end, **kwargs):
 
 
 def _evidence_id_for(token, word, source):
-    data = tools.search_context(token, [word], sources=[source], client=client_of(token))
+    data = tools.search_context(token, [word], sources=[source], verbose=True, client=client_of(token))
     assert data["status"] == "ok", data
     return data["results"][0]
 

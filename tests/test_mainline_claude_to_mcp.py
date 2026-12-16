@@ -90,7 +90,7 @@ def _call(token, **args):
 
     async def run():
         async with create_connected_server_and_client_session(server._mcp_server) as client:
-            return await client.call_tool("search_context", args)
+            return await client.call_tool("search_context", {"verbose": True, **args})
 
     return asyncio.run(run())
 

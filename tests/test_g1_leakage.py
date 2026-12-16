@@ -42,7 +42,7 @@ def _isolated_home(tmp_path, monkeypatch):
 
 # ── coverage list: UPDATE THIS (and the batteries) when the MCP surface changes ──────────────
 G1_COVERED_TOOLS = {
-    "search_context": {"keywords", "time_range", "sources", "limit", "include_penpal_echoes", "authority", "max_chars", "session_id"},
+    "search_context": {"keywords", "time_range", "sources", "limit", "include_penpal_echoes", "authority", "max_chars", "session_id", "verbose"},
     "get_evidence": {"evidence_id", "full", "context_turns"},
     "get_timeline": {"start", "end", "sources", "limit", "cursor", "include_penpal_echoes"},
     # M2-3: its G1 tests (unseen / other-bucket ids, differential) live in tests/test_feedback.py

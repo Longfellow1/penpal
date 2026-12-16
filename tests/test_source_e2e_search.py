@@ -101,7 +101,7 @@ def test_fixture_import_store_search_and_open_evidence(home, monkeypatch, name):
     assert imported, f"{name}: import produced no events"
 
     token = _token()
-    found = tools.search_context(token, [keyword], sources=[name], client=client_of(token))
+    found = tools.search_context(token, [keyword], sources=[name], verbose=True, client=client_of(token))
     assert found["status"] == "ok", found
     hit = next(r for r in found["results"] if r["source"] == name)
     assert hit["evidence_available"] is True
