@@ -11,8 +11,13 @@ from typing import Optional
 from penpal.capabilities.capture_facts import CAPTURE_FACT_CAPS as _CAPTURE_FACT_CAPS
 from penpal.capabilities.registry import CapabilityRegistry, get_default_registry
 from penpal.capture.browser_automation_state import clear_browser_automation_denied_browsers_on_startup
+from penpal.capture.objc_pool import autorelease_pool
 from penpal.config import Config
 from penpal.foundation.runtime_logs import LAUNCHD_LOG_CHECK_INTERVAL_SEC, cap_launchd_output_logs
+from penpal.foundation.process_memory import (
+    MCP_MEMORY_WARN_MB, MEMORY_RESTART_MB, MEMORY_SAMPLE_INTERVAL_SEC, MemoryGuard, mcp_memory,
+    restarted_recently, write_restart_note,
+)
 from penpal.foundation.runtime_identity import IdentityWatcher, RELOAD_EXIT_CODE
 from penpal.i18n import T
 from penpal.utils.lock import SingleInstanceLock
@@ -120,6 +125,59 @@ def _reload_in_place() -> None:
     sys.exit(RELOAD_EXIT_CODE)
 
 
+def _stop_and_reload(scheduler, manager, lock: SingleInstanceLock) -> None:
+    """Flush and stop the capture stack, then exec a fresh daemon in place."""
+    try:
+        scheduler.stop()
+    except Exception as exc:
+        logger.error("error stopping sources scheduler during reload: %s", type(exc).__name__)
+    try:
+        manager.stop()
+    except DatabaseSchemaTooNewError:
+        logger.error("newer database schema prevents the old daemon from flushing")
+    except Exception as exc:
+        logger.error("error stopping capture manager during reload: %s", type(exc).__name__)
+    try:
+        manager._write_runtime_record(force=True)
+    except Exception as exc:
+        logger.error("error writing runtime record during reload: %s", type(exc).__name__)
+    lock.release()
+    _reload_in_place()
+
+
+def _check_memory(guard: MemoryGuard, manager, now_monotonic: float) -> int | None:
+    """Sample the daemon's memory; when a restart is due, leave a note and return the MB figure."""
+    restart_mb = guard.check(now_monotonic)
+    manager.set_resident_mb(guard.last_mb)
+    if restart_mb is None:
+        return None
+    logger.warning(
+        "daemon memory at %d MB (limit %d MB); restarting in place to free it", restart_mb, MEMORY_RESTART_MB,
+    )
+    try:
+        write_restart_note(restart_mb)
+    except OSError as exc:
+        logger.warning("could not record the memory restart: %s", type(exc).__name__)
+    return restart_mb
+
+
+_MEMORY_LOG_EVERY = 60  # samples, so about once an hour
+
+
+def _sample_mcp_memory(manager, guard: MemoryGuard) -> None:
+    """Record how much the `penpal mcp serve` processes hold, and log both figures hourly."""
+    try:
+        processes, total_mb = mcp_memory()
+    except Exception as exc:
+        logger.warning("could not sample MCP server memory: %s", type(exc).__name__)
+        return
+    manager.set_mcp_memory(processes, total_mb)
+    count = getattr(manager, "_memory_log_count", 0)
+    if count % _MEMORY_LOG_EVERY == 0 or total_mb >= MCP_MEMORY_WARN_MB:
+        logger.info("memory: daemon %s MB, mcp serve %d processes %d MB", guard.last_mb, processes, total_mb)
+    manager._memory_log_count = count + 1
+
+
 def _suspend_for_new_schema(config: Config, config_path: str | Path | None,
                             lock: SingleInstanceLock, recorded_schema: int) -> None:
     logger.error(
@@ -161,7 +219,9 @@ def _spawn_self_check_supervisor(interval_sec: float = 60.0, registry: Capabilit
         while True:
             time.sleep(interval_sec)
             try:
-                _run_capability_self_check(cap_registry)
+                # The permission probes call into Accessibility / Quartz from this thread.
+                with autorelease_pool():
+                    _run_capability_self_check(cap_registry)
             except Exception as exc:
                 logger.error(f"self-check supervisor tick failed: {exc}")
 
@@ -269,7 +329,12 @@ def run(config: Optional[Config] = None, *, config_path: str | Path | None = Non
         )
         next_log_cap = time.monotonic() + LAUNCHD_LOG_CHECK_INTERVAL_SEC
         next_hud_supervision = time.monotonic() + 60.0
+        previous_record = manager._runtime_record
+        memory_guard = MemoryGuard(restarted_recently=restarted_recently(
+            previous_record.memory_restarted_at if previous_record else None,
+        ))
 
+        next_mcp_sample = time.monotonic() + 5.0
         while True:
             now_monotonic = time.monotonic()
             if now_monotonic >= next_log_cap:
@@ -291,22 +356,12 @@ def run(config: Optional[Config] = None, *, config_path: str | Path | None = Non
                 identity_changed = False
             if identity_changed:
                 logger.info("runtime identity changed; flushing and reloading daemon")
-                try:
-                    scheduler.stop()
-                except Exception as exc:
-                    logger.error("error stopping sources scheduler during reload: %s", type(exc).__name__)
-                try:
-                    manager.stop()
-                except DatabaseSchemaTooNewError:
-                    logger.error("newer database schema prevents the old daemon from flushing")
-                except Exception as exc:
-                    logger.error("error stopping capture manager during reload: %s", type(exc).__name__)
-                try:
-                    manager._write_runtime_record(force=True)
-                except Exception as exc:
-                    logger.error("error writing runtime record during reload: %s", type(exc).__name__)
-                lock.release()
-                _reload_in_place()
+                _stop_and_reload(scheduler, manager, lock)
+            if now_monotonic >= next_mcp_sample:
+                _sample_mcp_memory(manager, memory_guard)
+                next_mcp_sample = now_monotonic + MEMORY_SAMPLE_INTERVAL_SEC
+            if _check_memory(memory_guard, manager, now_monotonic) is not None:
+                _stop_and_reload(scheduler, manager, lock)
             time.sleep(1)
     except Exception as e:
         logger.error("Fatal error: %s", type(e).__name__)
