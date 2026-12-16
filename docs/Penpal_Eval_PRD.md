@@ -325,6 +325,7 @@ python scripts/bench/perf_freshness.py \\
 | R7 | 菜单栏可见 | HUD 启动后自检图标是否真的显示 | 不可见时如实上报，`hud status` 不得显示"正常" |
 | R8 | HUD 崩溃 / 卡死自动恢复 | 模拟 HUD 异常退出（留有 hud.json）及主线程假死 | 崩溃生成 `hud.dead` 警告并在约 2 分钟内自动重开；卡死在 2 次连续检测后由 `restart_hud` 先 SIGTERM/SIGKILL 再重开；主动退出不触发重开；重启预算约束生效（每小时 ≤3 次，冷却 15 分钟） |
 | R9 | 修复入口 | 对可修复问题调用 `repair` 及运行 `penpal doctor --fix` / HUD「修复」 | 规范 issue code；每个可修复问题均有明确动作与结果反馈；卡死/崩溃 HUD 修复（`doctor --fix` / `restart_hud`）先终止活进程再重开；`doctor --fix` 修复后重新评估并输出前后对比；HUD 面板仅对内部可执行修复显示按钮并在修复后自动重检 |
+| R10 | 内存自保（2026-12-16 事故） | 运行记录注入自身 / MCP 进程内存；`MemoryGuard` 与 MCP stdin 注入超限采样 | 后台服务 ≥800 MB、全部 `penpal mcp serve` 合计 ≥1600 MB 时各出口给出点名 Penpal 的 `memory.*` 警告且不改变运行状态；单进程连续 2 次 ≥1.5 GB 自动原地重启（MCP 带会话交接、有请求在途时等待）；重启后 24 小时内显示 `memory.restarted`；1 小时内不二次重启（无重启循环） |
 
 R1 HUD 一致性补充矩阵（无记录代表可选 HUD 未安装，不产生 HUD 问题）：
 
@@ -341,6 +342,18 @@ R1 HUD 一致性补充矩阵（无记录代表可选 HUD 未安装，不产生 H
 可见信号限制：macOS 26 的 System Settings 可以关闭第三方 status item，但当前公开 API 无法读取该设置，且 `NSStatusItem.isVisible` 可能仍为 true。macOS 26 的菜单栏图标由「控制中心」绘制，App 自己的窗口遮挡状态不代表用户能否看到，HUD 在 macOS 26 上只用 `isVisible`。此情况下矩阵中的 false 状态无法由应用确认；R7 必须由负责人手动确认 System Settings 与菜单栏中的实际图标。
 
 R1–R6 进 CI；R7 依赖真实桌面，发版前手测一次。
+
+R10 内存矩阵（`tests/test_memory_guard.py`、`tests/test_mcp_memory_guard.py`）：
+
+| 运行记录 / 采样 | `evaluate()` | 动作 |
+|---|---|---|
+| `resident_mb` < 800、`mcp_resident_mb` < 1600 | 无 `memory` issue | 无 |
+| `resident_mb` ≥ 800 | `memory.high` 警告（点名 Penpal 与 MB，可修复：重启） | HUD 显示「修复」 |
+| `mcp_resident_mb` ≥ 1600 | `memory.mcp_high` 警告（进程数与合计 MB） | 无（单进程超限自行重启） |
+| 后台服务连续 2 次采样 ≥ 1536 MB | — | 写重启记号，原地 exec；新进程把记号写进 `memory_restarted_*` |
+| `memory_restarted_at` 在 24 小时内 | `memory.restarted` 警告 | 无 |
+| 上次内存重启不到 1 小时又超限 | `memory.high` | 只告警不重启 |
+| 旧记录无内存字段 / 字段类型错误 | 视为 0，其余字段照常解析 | 无 |
 
 PR 5 日志与遗留资产回归由默认 pytest gate 覆盖：旧日志迁移/并存、轮转备份数、launchd 输出文件限额、遗留物扫描、doctor 文本/JSON 与限定清理范围。该回归不增加运行状态出口，也不改变 R1–R7 的状态矩阵。
 
