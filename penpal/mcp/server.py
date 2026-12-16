@@ -97,7 +97,7 @@ def _result(payload: dict) -> CallToolResult:
     )
 
 
-COMMIT_DESCRIPTION = """Save settled facts, preferences, decisions or reusable procedures, one line of at most 500 characters each and at most 20 per call; skip guesses, credentials, logs and code. New memories remain unconfirmed until the user runs `penpal memory confirm`; unconfirmed procedures are visible only to their authoring tool, and search results carry confirmed. A tool may supersede only memories it wrote. Requires write access; on permission_denied tell the user and do not retry."""
+COMMIT_DESCRIPTION = """Save settled facts, preferences, decisions or reusable procedures, one line of at most 500 characters each and at most 20 per call; skip guesses, credentials, logs and code. New memories remain unconfirmed until the user runs `penpal memory confirm`; unconfirmed procedures are visible only to their authoring tool, and search results carry confirmed. A tool may supersede only memories it wrote. Before saving, each item is checked against active memories in the same project (or global): when some share most of its wording, that item is not saved and comes back with status "needs_confirmation" and candidates (id, content, type, confirmed, similarity). Then supersede your own outdated memory, drop the item if it repeats one, or ask the user and resend with acknowledge_conflicts true. Requires write access; on permission_denied tell the user and do not retry."""
 
 UPDATE_DESCRIPTION = """Change only a memory your tool wrote. action "correct" replaces it with a complete commit_memory item; "revoke" withdraws it; "invalidate" marks it as no longer true. New memories remain unconfirmed until the user runs `penpal memory confirm`; unconfirmed procedures are visible only to their authoring tool, and search results carry confirmed. Requires write access."""
 
@@ -128,6 +128,7 @@ _MEMORY_ITEM_SCHEMA = {
         "supersedes": {"type": "string", "description": "Optional mem_ ID of an older memory this one replaces."},
         "bucket": {"type": "string", "description": "Optional. Only needed without evidence_ids when Penpal asks for it."},
         "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+        "acknowledge_conflicts": {"type": "boolean", "description": "Set true to save even though needs_confirmation listed similar or conflicting memories."},
     },
     "required": ["type", "scope", "content"],
 }

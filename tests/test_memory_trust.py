@@ -61,7 +61,8 @@ def test_visibility_ranking_and_confirmation(db):
     beta = auth.create_grant("beta", buckets=["Work"], operations=("read", "write"))
     procedure = commit(alpha, "alpha", item("synthetic procedure marker", "procedure"))["items"][0]["id"]
     fact = commit(alpha, "alpha", item("synthetic fact marker extra"))["items"][0]["id"]
-    confirmed = commit(beta, "beta", item("synthetic fact marker"))["items"][0]["id"]
+    # a near-duplicate of alpha's fact on purpose: this test is about ranking, not the conflict precheck
+    confirmed = commit(beta, "beta", item("synthetic fact marker", acknowledge_conflicts=True))["items"][0]["id"]
     assert CliRunner().invoke(main, ["memory", "confirm", confirmed]).exit_code == 0
     assert memory_hits(alpha, "alpha", "procedure")[0]["id"] == procedure
     assert memory_hits(beta, "beta", "procedure") == []
