@@ -7,6 +7,7 @@ from typing import Iterable, Optional
 from penpal.capture.watchers.browser import DEFAULT_SUPPORTED_BROWSERS
 from penpal.search.backends import resolve_search_backend
 from penpal.search.deliverables import extract_deliverables
+from penpal.search.synonyms import expand
 from penpal.store.capture_events import CAPTURE_SEARCHABLE_EVENT_TYPES
 from penpal.store.context_label import CONTEXT_LABEL_SOURCES
 from penpal.store.db import get_conn
@@ -117,6 +118,22 @@ def _duration(start: Optional[str], end: Optional[str]) -> str:
     return f"{seconds}s"
 
 
+def _focus_duration(row: dict) -> str:
+    """Time actually spent in a window session; a session that folded revisits counts only the visits."""
+    seconds = None
+    event_id = row.get("id") if row.get("id") is not None else row.get("event_id")
+    if isinstance(event_id, int):
+        found = get_conn().execute(
+            "SELECT json_extract(metadata_json, '$.focused_seconds') FROM raw_events WHERE id = ? "
+            "AND json_valid(metadata_json)", (event_id,)).fetchone()
+        if found and isinstance(found[0], (int, float)):
+            seconds = float(found[0])
+    if seconds is None:
+        return _duration(row.get("occurred_at"), row.get("ts_end"))
+    start = datetime(2000, 1, 1)
+    return _duration(start.isoformat(), (start + timedelta(seconds=int(seconds))).isoformat())
+
+
 def display_text(row: dict) -> str:
     """Text a Host sees for an event. Capture rows are labelled with their app (a window focus
     session is app | title | duration) so the Host knows what kind of record it is; other rows are
@@ -126,7 +143,7 @@ def display_text(row: dict) -> str:
         return content
     app = (row.get("app_name") or "").strip()
     if row.get("event_type") == "window_focus_session":
-        parts = [app, (row.get("window_title") or "").strip(), _duration(row.get("occurred_at"), row.get("ts_end"))]
+        parts = [app, (row.get("window_title") or "").strip(), _focus_duration(row)]
         return " | ".join(p for p in parts if p)
     return f"[{app}] {content}" if app else content
 
@@ -228,10 +245,23 @@ def _normalize_keywords(keywords: list[str]) -> list[str]:
     return out
 
 
-def _matched(row, terms: list[str]) -> list[str]:
-    """Distinct keywords that occur in this document (case-insensitive substring, document only)."""
+def _matched(row, terms: list[str], groups: Optional[dict[str, list[str]]] = None) -> list[str]:
+    """Distinct keywords that occur in this document (case-insensitive substring, document only).
+    With groups, a keyword also counts when one of its synonyms occurs."""
     text = _haystack(row)
-    return [t for t in terms if t.lower() in text]
+    return [t for t in terms if any(v.lower() in text for v in (groups or {}).get(t, [t]))]
+
+
+def _used_forms(row, terms: list[str], groups: dict[str, list[str]]) -> list[str]:
+    """For each keyword, the form found in this document (the keyword itself first), else the keyword."""
+    text = _haystack(row)
+    return [next((v for v in groups.get(t, [t]) if v.lower() in text), t) for t in terms]
+
+
+def _synonym_groups(terms: list[str]) -> tuple[dict[str, list[str]], list[str]]:
+    """Each keyword's synonym group, and every form to match (keywords first, de-duplicated)."""
+    groups = {t: expand(t) for t in terms}
+    return groups, _normalize_keywords([v for t in terms for v in groups[t]])
 
 
 def normalize_keywords(keywords: list[str]) -> list[str]:
@@ -321,7 +351,7 @@ def keyword_in_scope(
     if scope is None:
         return False
     scope_where, scope_params = scope
-    match_sql, match_params = _match_clause(terms)
+    match_sql, match_params = _match_clause(_synonym_groups(terms)[1])
     sql = "SELECT 1 FROM raw_events e WHERE %s LIMIT 1" % " AND ".join([match_sql, *scope_where])
     return get_conn().execute(sql, [*match_params, *scope_params]).fetchone() is not None
 
@@ -364,7 +394,8 @@ def search_events(
         buckets=buckets, event_type=event_type, include_penpal_echoes=include_penpal_echoes)
     if scope is None:
         return []
-    match_sql, params = _match_clause(terms)
+    groups, forms = _synonym_groups(terms)
+    match_sql, params = _match_clause(forms)
     scope_where, scope_params = scope
     where = [match_sql, *scope_where]
     params = [*params, *scope_params]
@@ -390,9 +421,11 @@ def search_events(
     rows = get_conn().execute(sql, params).fetchall()
     scored = []
     for r in rows:
-        found = _matched(r, terms)
+        found = _matched(r, terms, groups)
         if found:
-            scored.append((len(found), round(_doc_score(r, terms), 6), r["semantic_weight"] or 0.0, r, found))
+            # score the form each keyword was found in, so a synonym hit ranks like the keyword would
+            used = _used_forms(r, terms, groups)
+            scored.append((len(found), round(_doc_score(r, used), 6), r["semantic_weight"] or 0.0, r, found))
     # Stable sort over a recency-ordered list (ts DESC, id DESC): coverage, document score,
     # semantic_weight, then recency. Deterministic for identical input.
     scored.sort(key=lambda x: x[:3], reverse=True)
@@ -400,7 +433,7 @@ def search_events(
     for r, found, occurrences, first_seen, last_seen, also_seen_in in _collapse(scored)[:limit]:
         d = dict(r)
         d.pop("semantic_weight", None)
-        d["snippet"] = _snippet(display_text(d), found)
+        d["snippet"] = _snippet(display_text(d), _used_forms(r, found, groups))
         d["deliverables"] = extract_deliverables(d.get("content_text"))
         for k in ("content_text", "window_title", "app_name", "event_type", "ts_end"):
             d.pop(k, None)

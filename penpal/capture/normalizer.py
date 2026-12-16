@@ -4,6 +4,7 @@ import json
 from datetime import datetime, timezone
 from typing import Optional
 from penpal.store.models import RawEvent
+from penpal.capture.ime import strip_ime_pinyin
 from penpal.capture.policy import redact_url
 
 
@@ -55,6 +56,7 @@ def normalize_keyboard_chunk_event(
         "Notion",
         "Visual Studio Code",
     } else 0.5
+    text = strip_ime_pinyin(text)
     return RawEvent(
         source="keyboard_chunk",
         event_type="keyboard_chunk",
