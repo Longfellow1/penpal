@@ -138,10 +138,12 @@ class NSWorkspaceEventSource:
             # eating ~60% of total daemon CPU. The wait both throttles the
             # pump rate and wakes promptly on shutdown.
             while not self._stop_event.is_set():
-                run_loop.runMode_beforeDate_(
-                    NSDefaultRunLoopMode,
-                    NSDate.dateWithTimeIntervalSinceNow_(0.2),
-                )
+                # Each pump autoreleases a date plus whatever the notifications carry; drain them.
+                with objc.autorelease_pool():
+                    run_loop.runMode_beforeDate_(
+                        NSDefaultRunLoopMode,
+                        NSDate.dateWithTimeIntervalSinceNow_(0.2),
+                    )
                 if self._stop_event.wait(0.2):
                     break
         except Exception as exc:  # pragma: no cover - defensive runtime guard

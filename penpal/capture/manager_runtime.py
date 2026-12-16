@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from penpal import __version__
 from penpal.config import config_fingerprint
 from penpal.capture.capture_control import disabled_sources, is_capture_paused
+from penpal.foundation.process_memory import take_restart_note
 from penpal.foundation.runtime_record import RECORD_WRITE_INTERVAL_SEC
 from penpal.foundation.runtime_identity import code_fingerprint, make_identity
 from penpal.foundation.runtime_launchd import process_start_time
@@ -166,6 +167,11 @@ def _write_runtime_record(manager, force: bool = False) -> None:
             progress=dict(manager._runtime_progress),
             components=manager._component_snapshot(),
             record_format_version=previous.record_format_version,
+            resident_mb=getattr(manager, "_resident_mb", 0),
+            memory_restarted_at=previous.memory_restarted_at,
+            memory_restarted_mb=previous.memory_restarted_mb,
+            mcp_processes=getattr(manager, "_mcp_memory", (0, 0))[0],
+            mcp_resident_mb=getattr(manager, "_mcp_memory", (0, 0))[1],
         )
         write_record(record)
         manager._runtime_record = record
@@ -182,6 +188,7 @@ def initialize_runtime_record(manager, started_at: str) -> None:
         supported_schema_version=SCHEMA_VERSION,
     )
     manager._runtime_identity = identity
+    restart_note = take_restart_note()
     manager._runtime_record = RuntimeRecord(
         generation=str(uuid.uuid4()),
         pid=os.getpid(),
@@ -193,5 +200,7 @@ def initialize_runtime_record(manager, started_at: str) -> None:
         started_at=started_at,
         written_at=started_at,
         progress=dict(manager._runtime_progress),
+        memory_restarted_at=restart_note[0] if restart_note else "",
+        memory_restarted_mb=restart_note[1] if restart_note else 0,
     )
     manager._write_runtime_record(force=True)

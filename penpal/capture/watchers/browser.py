@@ -6,6 +6,8 @@ import time
 from typing import Optional
 
 from penpal.capture.base import BaseWatcher
+from penpal.capture.browser_automation_state import NOT_RUNNING_MARKER, only_if_running
+from penpal.capture.objc_pool import autorelease_pool, plain_str
 from penpal.capture.normalizer import normalize_browser_tab_event
 from penpal.utils.logging import get_logger
 
@@ -25,14 +27,19 @@ def _get_frontmost_app_name() -> Optional[str]:
     try:
         from AppKit import NSWorkspace
 
-        app = NSWorkspace.sharedWorkspace().frontmostApplication()
-        return app.localizedName() if app else None
+        with autorelease_pool():
+            app = NSWorkspace.sharedWorkspace().frontmostApplication()
+            return plain_str(app.localizedName()) if app else None
     except Exception as exc:
         logger.debug("BrowserWatcher frontmost app unavailable: %s", exc)
         return None
 
 
 def _build_applescript(browser_name: str) -> str:
+    return only_if_running(browser_name, _tab_script(browser_name))
+
+
+def _tab_script(browser_name: str) -> str:
     if browser_name == "Safari":
         return f'''
 tell application "{browser_name}"
@@ -90,7 +97,7 @@ def _is_permission_error(stderr: str, returncode: int) -> bool:
 
 def _parse_browser_output(stdout: str) -> tuple[str, str] | None:
     payload = (stdout or "").replace("\r\n", "\n").replace("\r", "\n")
-    if not payload.strip():
+    if not payload.strip() or NOT_RUNNING_MARKER in payload:
         return None
     url, title = payload.split("\n", 1) if "\n" in payload else (payload, "")
     url = url.strip()

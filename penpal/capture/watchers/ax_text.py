@@ -7,6 +7,21 @@ from typing import Callable
 from penpal.capture.active_app import SYSTEM_OVERLAY_APPS
 from penpal.capture.base import BaseWatcher
 from penpal.capture.normalizer import normalize_ax_text_event
+from penpal.capture.objc_pool import autorelease_pool, plain_str
+
+# The focused field of an editor or terminal can hold megabytes (a whole file, a long scrollback). Every
+# second that text was hashed and run through every privacy regex before being cut to the stored
+# 2000 characters, which pinned a core and fragmented memory. Keep only the first part, cut at a line end
+# so no secret is left half-matched at the edge (an unterminated private key is still redacted to its end).
+AX_TEXT_READ_LIMIT = 16_000
+
+
+def cap_focused_text(text: str, limit: int = AX_TEXT_READ_LIMIT) -> str:
+    if len(text) <= limit:
+        return text
+    head = text[:limit]
+    line_end = head.rfind("\n")
+    return head[:line_end] if line_end > 0 else head
 
 
 AXTextPayload = dict[str, str | None]
@@ -58,7 +73,7 @@ def _read_ax_attribute(application_services_module, element, attribute: str) -> 
     text = _coerce_text(value)
     if text is None:
         return None
-    return text.strip()
+    return str(text).strip()
 
 
 def _read_ax_element(application_services_module, element, attribute: str):
@@ -75,6 +90,11 @@ def read_frontmost_ax_text(
     appkit_module=None,
     application_services_module=None,
 ) -> AXTextPayload | None:
+    with autorelease_pool():
+        return _read_frontmost_ax_text(appkit_module, application_services_module)
+
+
+def _read_frontmost_ax_text(appkit_module, application_services_module) -> AXTextPayload | None:
     try:
         appkit = appkit_module
         if appkit is None:
@@ -91,12 +111,12 @@ def read_frontmost_ax_text(
         if not app:
             return _empty_payload()
 
-        app_name = app.localizedName()
+        app_name = plain_str(app.localizedName())
         if app_name in SYSTEM_OVERLAY_APPS:
             return _empty_payload()
 
-        process_name = app.bundleIdentifier() or app_name
-        pid = app.processIdentifier()
+        process_name = plain_str(app.bundleIdentifier()) or app_name
+        pid = int(app.processIdentifier())
         app_element = application_services.AXUIElementCreateApplication(pid)
         focused_element = _read_ax_element(application_services, app_element, "AXFocusedUIElement")
         focused_window = _read_ax_element(application_services, app_element, "AXFocusedWindow")
@@ -156,7 +176,7 @@ class AXTextWatcher(BaseWatcher):
         payload = self._text_reader()
         if not payload:
             return None
-        text = (payload.get("text") or "").strip()
+        text = cap_focused_text((payload.get("text") or "").strip())
         if not text:
             return None
         event = normalize_ax_text_event(

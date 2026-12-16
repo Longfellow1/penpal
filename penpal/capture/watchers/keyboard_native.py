@@ -4,6 +4,7 @@ import threading
 import time
 from typing import Callable
 
+from penpal.capture.objc_pool import autorelease_pool
 from penpal.capture.watchers.window import _get_frontmost_app
 
 import logging
@@ -134,6 +135,11 @@ class MacOSKeyboardInputSource:
         self._status = "starting"
 
         def handle_event(_proxy, _event_type, event, _refcon):
+            # Runs on this thread's CFRunLoop for every key press: drain what each press autoreleases.
+            with autorelease_pool():
+                return on_key(event)
+
+        def on_key(event):
             if not self._running.is_set():
                 return event
             secure_input = _is_secure_input_enabled()

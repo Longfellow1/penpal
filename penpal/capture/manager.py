@@ -48,6 +48,10 @@ class CaptureManager:
         self._runtime_components: dict[str, Component] = {}
         self._runtime_record_lock = threading.RLock()
         self._runtime_last_written_mono = 0.0
+        # The daemon's own memory, sampled by the main loop's MemoryGuard (MB, 0 = not sampled yet).
+        self._resident_mb = 0
+        # (count, total MB) of this user's `penpal mcp serve` processes, sampled by the main loop.
+        self._mcp_memory: tuple[int, int] = (0, 0)
         self._source_counts: dict[str, int] = {}
         self._source_last_event_at: dict[str, str] = {}
         # D27: gate hits by "source:reason" (counts only, never content)
@@ -213,6 +217,13 @@ class CaptureManager:
 
     def set_runtime_component(self, name: str, state: str, detail: str = "") -> None:
         return manager_runtime.set_runtime_component(self, name, state, detail)
+
+    def set_resident_mb(self, mb: int | None) -> None:
+        """Store the daemon's latest memory sample for the runtime record."""
+        self._resident_mb = int(mb) if mb and mb > 0 else 0
+
+    def set_mcp_memory(self, processes: int, total_mb: int) -> None:
+        self._mcp_memory = (max(0, int(processes)), max(0, int(total_mb)))
 
     def _component_snapshot(self) -> dict[str, Component]:
         return manager_runtime._component_snapshot(self)

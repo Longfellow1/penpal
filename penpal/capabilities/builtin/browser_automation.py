@@ -8,8 +8,10 @@ from penpal.capture.browser_automation_state import (  # noqa: F401  (re-exporte
     _DENIED_BROWSERS_KEY,
     _DENIED_FAILURES_KEY,
     _DENIED_DAILY_LIMIT,
+    NOT_RUNNING_MARKER,
     _load_denied_browsers,
     clear_browser_automation_denied_browsers_on_startup,
+    only_if_running,
     is_browser_automation_denied,
     mark_browser_automation_denied,
 )
@@ -48,7 +50,7 @@ class BrowserAutomationCapability(Capability):
         for browser in relevant:
             if browser in denied:
                 continue
-            script = f'tell application "{browser}" to count of windows'
+            script = only_if_running(browser, f'tell application "{browser}" to count of windows')
             try:
                 result = subprocess.run(
                     ["osascript", "-e", script],
@@ -64,7 +66,7 @@ class BrowserAutomationCapability(Capability):
             if is_browser_automation_denied(stderr, result.returncode):
                 mark_browser_automation_denied(browser)
                 continue
-            if result.returncode == 0:
+            if result.returncode == 0 and NOT_RUNNING_MARKER not in (result.stdout or ""):
                 return HealthState(ok=True, code="ok", last_checked=now_ts(), detail=None)
 
         relevant_denied = sorted(set(_load_denied_browsers()) & set(relevant))

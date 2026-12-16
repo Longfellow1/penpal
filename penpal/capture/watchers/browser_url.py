@@ -5,6 +5,8 @@ import subprocess
 import time
 
 from penpal.capture.browser_automation_state import (
+    NOT_RUNNING_MARKER,
+    only_if_running,
     is_browser_automation_denied,
     mark_browser_automation_denied,
 )
@@ -18,6 +20,10 @@ logger = get_logger("watcher.browser_url")
 
 
 def _build_applescript(browser_name: str) -> str:
+    return only_if_running(browser_name, _tab_script(browser_name))
+
+
+def _tab_script(browser_name: str) -> str:
     if browser_name == "Safari":
         return '''
 tell application "Safari"
@@ -82,7 +88,7 @@ def _is_unsupported_browser_dialect(stderr: str, returncode: int) -> bool:
 
 def _parse_browser_output(stdout: str) -> tuple[str, str] | None:
     payload = (stdout or "").strip()
-    if not payload:
+    if not payload or NOT_RUNNING_MARKER in payload:
         return None
     if "|||" in payload:
         url, title = payload.split("|||", 1)
