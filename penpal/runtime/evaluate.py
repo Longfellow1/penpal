@@ -450,6 +450,44 @@ def _component_issues(components: dict[str, Component]) -> tuple[Issue, ...]:
     return tuple(issues)
 
 
+def _memory_issues(record: RuntimeRecord, now: datetime) -> tuple[Issue, ...]:
+    """Name Penpal when it holds too much memory, so a slow Mac can be traced back to it."""
+    from penpal.foundation.process_memory import (
+        MCP_MEMORY_WARN_MB, MEMORY_RESTART_NOTICE_SEC, over_warn_limit, seconds_since,
+    )
+
+    issues: list[Issue] = []
+    if record.resident_mb and over_warn_limit(record.resident_mb):
+        mb = record.resident_mb
+        issues.append(Issue(
+            "memory", "warning",
+            f"Penpal 后台服务正占用 {mb} MB 内存，可能让电脑变慢。重启 Penpal 可以释放。",
+            f"Penpal's background service is using {mb} MB of memory and may slow your Mac. Restarting Penpal frees it.",
+            "penpal restart", "Penpal 内存占用", "Penpal memory", code="memory.high",
+        ))
+    if record.mcp_resident_mb and record.mcp_resident_mb >= MCP_MEMORY_WARN_MB:
+        mb, count = record.mcp_resident_mb, record.mcp_processes
+        issues.append(Issue(
+            "memory", "warning",
+            f"Penpal 为 AI 工具开的 {count} 个连接进程（penpal mcp serve）共占用 {mb} MB 内存，可能让电脑变慢。"
+            "单个超过 1.5 GB 会自动重启；关掉不用的 AI 工具会话也能释放。",
+            f"Penpal's {count} AI-tool connection processes (penpal mcp serve) are using {mb} MB of memory "
+            "and may slow your Mac. Any one above 1.5 GB restarts itself; closing unused AI tool sessions also frees memory.",
+            "penpal doctor", "Penpal 内存占用", "Penpal memory", code="memory.mcp_high",
+        ))
+    age = seconds_since(record.memory_restarted_at, now)
+    if age is not None and 0 <= age < MEMORY_RESTART_NOTICE_SEC and record.memory_restarted_mb:
+        mb = record.memory_restarted_mb
+        issues.append(Issue(
+            "memory", "warning",
+            f"Penpal 后台服务内存涨到 {mb} MB，已自动重启释放。如果反复出现，请运行 penpal doctor 并反馈日志。",
+            f"Penpal's background service reached {mb} MB of memory and restarted itself to free it. "
+            "If this keeps happening, run penpal doctor and send us the log.",
+            "penpal doctor", "Penpal 内存占用", "Penpal memory", code="memory.restarted",
+        ))
+    return tuple(issues)
+
+
 def evaluate(
     now: datetime | None = None,
     *,
@@ -536,7 +574,11 @@ def evaluate(
         else:
             state = RuntimeState.RUNNING
 
-    issues = tuple(filter(None, (_state_issue(state),))) + _component_issues(record.components)
+    issues = (
+        tuple(filter(None, (_state_issue(state),)))
+        + _component_issues(record.components)
+        + _memory_issues(record, now)
+    )
     return _attach_hud(RuntimeStatus(
         state, issues, record.components, record.progress, record.pid, record.generation, loaded,
     ), hud_status, hud_issues)
