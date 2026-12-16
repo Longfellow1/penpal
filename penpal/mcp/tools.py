@@ -66,6 +66,8 @@ AUTHORITY_LEVELS = (AUTHORITY_USER_CONFIRMED, AUTHORITY_MODEL_INFERRED, AUTHORIT
 AUTHORITY_MESSAGE = "authority must be a non-empty list of user_confirmed, model_inferred, raw_record"
 MAX_CHARS_MIN, MAX_CHARS_MAX = 100, 100_000
 MAX_CHARS_MESSAGE = f"max_chars must be an integer between {MAX_CHARS_MIN} and {MAX_CHARS_MAX}"
+SESSION_ID_MAX = 200
+SESSION_ID_MESSAGE = f"session_id must be a non-empty string of at most {SESSION_ID_MAX} characters"
 _BUDGET_MIN_PIECE = 40  # a result cut shorter than this says nothing useful; stop instead
 
 
@@ -275,6 +277,7 @@ def search_context(
     include_penpal_echoes: Any = False,
     authority: Any = None,
     max_chars: Any = None,
+    session_id: Any = None,
     *,
     client: Optional[str] = None,
 ) -> dict[str, Any]:
@@ -284,7 +287,8 @@ def search_context(
                      reason_code=decision.reason, scope=decision.scope)
         return permission_denied()
     payload = _redact_payload(_notice_captured_content(
-        _search(decision.grant, keywords, time_range, sources, limit, include_penpal_echoes, authority, max_chars)))
+        _search(decision.grant, keywords, time_range, sources, limit, include_penpal_echoes, authority, max_chars,
+                session_id)))
     # The budget runs after redaction, so a replacement marker can never push the text past it.
     if max_chars is not None and payload.get("status") == "ok":
         payload["results"], payload["truncated"] = _fit_budget(payload["results"], max_chars)
@@ -303,7 +307,8 @@ def _merge_memory_hits(memory_hits: list, results: list, page: int) -> list:
 
 
 def _search(grant: Grant, keywords: Any, time_range: Any, sources: Any, limit: Any,
-            include_echoes: Any = False, authority: Any = None, max_chars: Any = None) -> dict[str, Any]:
+            include_echoes: Any = False, authority: Any = None, max_chars: Any = None,
+            session_id: Any = None) -> dict[str, Any]:
 
     # Fixed-text validation: caller-supplied values are never echoed back.
     if sources is not None and not (isinstance(sources, list) and all(isinstance(x, str) for x in sources)):
@@ -316,6 +321,9 @@ def _search(grant: Grant, keywords: Any, time_range: Any, sources: Any, limit: A
         return {"status": "invalid_argument", "message": AUTHORITY_MESSAGE}
     if not _valid_max_chars(max_chars):
         return {"status": "invalid_argument", "message": MAX_CHARS_MESSAGE}
+    if session_id is not None and not (isinstance(session_id, str) and session_id.strip()
+                                       and len(session_id) <= SESSION_ID_MAX):
+        return {"status": "invalid_argument", "message": SESSION_ID_MESSAGE}
 
     try:
         start, end = _parse_time_range(time_range)
@@ -349,12 +357,13 @@ def _search(grant: Grant, keywords: Any, time_range: Any, sources: Any, limit: A
         for norm in normalize_keywords([raw]):
             first_index.setdefault(norm.lower(), index)
     try:
-        hits = search_events(keywords, limit=limit, **scope)
+        hits = search_events(keywords, limit=limit, session_id=session_id, **scope)
         in_scope = {term: keyword_in_scope(term, **scope) for term in terms}
         from penpal.memory.writer import visible
 
         memory_hits = []
-        if effective_sources is None or effective_sources:
+        # Memories belong to no single conversation: a session filter returns events only.
+        if session_id is None and (effective_sources is None or effective_sources):
             conn = get_conn()
             conditions = ["status = 'active'", "superseded_by IS NULL"]
             params = []
@@ -444,6 +453,9 @@ def _search(grant: Grant, keywords: Any, time_range: Any, sources: Any, limit: A
             # Fixed format, no caller text echoed.
             "match_reason": f"{_MATCH_REASON}: {h['matched']} of {h['keyword_count']} keywords",
             "authority": AUTHORITY_RAW_RECORD,
+            # Which AI tool and conversation recorded it; present only on AI conversation rows.
+            **({"tool": h["tool"]} if h.get("tool") else {}),
+            **({"session_id": h["session_id"]} if h.get("session_id") else {}),
         }
         for h in hits
     ]
