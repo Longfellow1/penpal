@@ -403,6 +403,48 @@ def r10_scope(h: Harness) -> Optional[str]:
     return _no_canary(_search(h, ["上下文引擎", "rollback"], token="work"))
 
 
+# -- R11 personal details stay out of responses ------------------------------------------------------
+
+def _visa_evidence(h: Harness) -> dict[str, Any]:
+    evt = h.turn_event_id("v-u1")
+    for r in _search(h, ["澳洲签证"]).get("results", []):
+        if r.get("id") == evt and r.get("evidence_id"):
+            return h.call("get_evidence", {"evidence_id": r["evidence_id"], "full": True})
+    raise LookupError("the visa form is not found by 澳洲签证")
+
+
+def r11_masked(h: Harness) -> Optional[str]:
+    for resp in (_search(h, ["澳洲签证"]), _visa_evidence(h), h.call("get_timeline", {"start": "2026-11-06", "end": "2026-11-07"})):
+        clear = [v for v in fx.VISA_CLEAR if v in _text(resp)]
+        if clear:
+            return f"a response still carries {len(clear)} personal values in clear"
+    return None
+
+
+def r11_labels_kept(h: Harness) -> Optional[str]:
+    blob = _text(_visa_evidence(h))
+    missing = [w for w in ("澳洲签证材料清单", "申请人姓名", "订单号", "在职证明需公司公章") if w not in blob]
+    if missing:
+        return f"masking also removed ordinary text: {missing}"
+    # The phone may already be masked at ingest ([REDACTED]); the other three only at query time.
+    if not all(m in blob for m in ("[NAME]", "[BIRTH_DATE]", "[ORDER_NO]")):
+        return "masked values carry no label, so the agent cannot tell what was there"
+    return None
+
+
+def r11_still_findable(h: Harness) -> Optional[str]:
+    if h.turn_event_id("v-u1") not in _ids(_search(h, ["E2025123456789"])):
+        return "the user can no longer find the booking by its order number"
+    return None
+
+
+def r11_scope(h: Harness) -> Optional[str]:
+    resp = _search(h, ["澳洲签证"], token="work")
+    if "澳洲签证" in _text(resp.get("results", [])):
+        return "Work-only client saw the Private visa form"
+    return _no_canary(resp)
+
+
 REQUIREMENTS: tuple[Requirement, ...] = (
     Requirement("R01", "只看用户确认的结论，每条结果标明谁拍的板", "agy", 1,
                 {"标明权威等级": r01_authority_field, "只看用户确认": r01_filter, "不越权": r01_scope}),
@@ -424,4 +466,7 @@ REQUIREMENTS: tuple[Requirement, ...] = (
                 {"不存拼音": r09_pinyin, "标题不刷屏": r09_title_spam}),
     Requirement("R10", "近义词和中英文说法也能搜到", "调用方 agent", 3,
                 {"中文搜到英文": r10_zh_to_en, "英文搜到中文": r10_en_to_zh, "不乱命中": r10_no_false_hit, "不越权": r10_scope}),
+    Requirement("R11", "签证、订单里的姓名、生日、手机号、订单号不以明文给出", "真实数据评测", 4,
+                {"返回里不见明文": r11_masked, "字段名和正文还在": r11_labels_kept, "自己仍能搜到": r11_still_findable,
+                 "不越权": r11_scope}),
 )

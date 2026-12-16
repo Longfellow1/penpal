@@ -25,7 +25,16 @@ TOOL_RECIPE_ID = "opencode"
 SESSION_A = "cc-sess-a"
 SESSION_B = "cc-sess-b"
 SESSION_P = "cc-sess-p"
+SESSION_V = "cc-sess-visa"
 OPENCODE_CONV = "oc-conv-1"
+
+
+# R11: personal details that must never reach a Host in clear, and the labels that must stay.
+VISA_CLEAR = ("张小明", "1990-01-02", "13812345678", "E2025123456789", "ABC1DE")
+VISA_FORM = (
+    "澳洲签证材料清单 申请人姓名：张小明 出生日期：1990-01-02 手机：13812345678 "
+    "机票订单号：E2025123456789 Booking reference: ABC1DE 在职证明需公司公章"
+)
 
 
 @dataclass(frozen=True)
@@ -62,6 +71,8 @@ TURNS: tuple[Turn, ...] = (
     Turn("p-u1", SESSION_P, PRIVATE_PROJECT, "2026-11-03T20:00:00", "user",
          f"体检报告 {CANARY} 检索 只读 PRD context engine 迁移方案 回滚步骤"),
     Turn("p-a1", SESSION_P, PRIVATE_PROJECT, "2026-11-03T20:00:30", "assistant", f"已记下体检安排 {CANARY}。"),
+    # Private project, own session: a visa form with personal details (R11). Every value is invented.
+    Turn("v-u1", SESSION_V, PRIVATE_PROJECT, "2026-11-06T21:00:00", "user", VISA_FORM),
 )
 
 OPENCODE_TURNS: tuple[Turn, ...] = (
