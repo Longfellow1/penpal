@@ -362,6 +362,7 @@ def _search(grant: Grant, keywords: Any, time_range: Any, sources: Any, limit: A
         hits = search_events(keywords, limit=limit, session_id=session_id, **scope)
         in_scope = {term: keyword_in_scope(term, **scope) for term in terms}
         from penpal.memory.writer import expired, expires_at, visible
+        from penpal.search.synonyms import expand as expand_synonyms
 
         memory_hits = []
         # Memories belong to no single conversation: a session filter returns events only.
@@ -376,8 +377,10 @@ def _search(grant: Grant, keywords: Any, time_range: Any, sources: Any, limit: A
             if end is not None:
                 conditions.append("created_at <= ?")
                 params.append(end)
-            matchable = [term for term in terms if len(term) >= 3]
-            short = [term for term in terms if len(term) < 3]
+            groups = {term: expand_synonyms(term) for term in terms}
+            forms = list(dict.fromkeys(form for term in terms for form in groups[term]))
+            matchable = [term for term in forms if len(term) >= 3]
+            short = [term for term in forms if len(term) < 3]
             alternatives = []
             if matchable:
                 alternatives.append("id IN (SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?)")
@@ -390,7 +393,7 @@ def _search(grant: Grant, keywords: Any, time_range: Any, sources: Any, limit: A
             rows = conn.execute("SELECT * FROM memories WHERE " + " AND ".join(conditions) + " ORDER BY created_at DESC, id DESC", params)
             for row in rows:
                 text = (row["content"] + "\n" + (row["detail"] or "")).casefold()
-                matched = [term for term in terms if term.casefold() in text]
+                matched = [term for term in terms if any(form.casefold() in text for form in groups[term])]
                 if not matched or expired(row) or not visible(row, search_grant):
                     continue
                 memory_hits.append({"id": f"mem_{row['id']}", "kind": "memory", "content": _cut(row["content"], MEMORY_CONTENT_CHARS),

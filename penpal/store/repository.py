@@ -1,6 +1,6 @@
 import sqlite3
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from penpal.foundation.desensitizer import redact_secrets
 from penpal.store.capture_events import CAPTURE_SEARCHABLE_EVENT_TYPES, penpal_locator
@@ -16,6 +16,53 @@ def _now() -> str:
 
 
 # ── RawEvent ─────────────────────────────────────────────────────────────────
+
+# Switching back to the same page or window within this gap extends the earlier visit instead of
+# storing the title again (caller requirement R09: 20 tab switches must not become 20 identical rows).
+WINDOW_REVISIT_GAP = timedelta(minutes=30)
+
+
+def _seconds(start: Optional[str], end: Optional[str]) -> float:
+    try:
+        return max(0.0, (datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds())
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _merge_window_revisit(conn: sqlite3.Connection, e: RawEvent) -> Optional[int]:
+    """Fold a focus session into the latest visit of the same window title (same app and bucket)
+    that ended at most WINDOW_REVISIT_GAP earlier. The visit keeps its first start, moves its end,
+    and counts visits and focused seconds in metadata so the shown duration stays true."""
+    if e.event_type != "window_focus_session" or not (e.window_title or "").strip():
+        return None
+    try:
+        start = datetime.fromisoformat(e.ts_start)
+    except (TypeError, ValueError):
+        return None
+    row = conn.execute(
+        """SELECT id, ts_start, ts_end, metadata_json FROM raw_events
+           WHERE source = ? AND event_type = ? AND app_name IS ? AND window_title = ? AND bucket IS ?
+             AND ts_start <= ? AND ts_end IS NOT NULL AND ts_end >= ?
+           ORDER BY ts_start DESC, id DESC LIMIT 1""",
+        (e.source, e.event_type, e.app_name, e.window_title, e.bucket, e.ts_start,
+         (start - WINDOW_REVISIT_GAP).isoformat()),
+    ).fetchone()
+    if row is None:
+        return None
+    if e.ts_start <= row["ts_end"]:  # already inside this visit (a retried emission): nothing to add
+        return row["id"]
+    try:
+        meta = json.loads(row["metadata_json"] or "{}")
+        meta = meta if isinstance(meta, dict) else {}
+    except ValueError:
+        meta = {}
+    meta["visits"] = int(meta.get("visits", 1)) + 1
+    meta["focused_seconds"] = round(float(meta.get("focused_seconds", _seconds(row["ts_start"], row["ts_end"])))
+                                    + _seconds(e.ts_start, e.ts_end), 3)
+    end = max(row["ts_end"], e.ts_end or e.ts_start)
+    conn.execute("UPDATE raw_events SET ts_end = ?, metadata_json = ? WHERE id = ?",
+                 (end, json.dumps(meta, ensure_ascii=False), row["id"]))
+    return row["id"]
 
 def insert_raw_event(
     e: RawEvent,
@@ -47,6 +94,11 @@ def insert_raw_event(
             conn, e.source, e.app_name, e.process_name, metadata_json=e.metadata_json, ts_start=e.ts_start,
             window_title=e.window_title,
         )
+    merged = _merge_window_revisit(conn, e)
+    if merged is not None:
+        if commit:
+            conn.commit()
+        return merged
     cur = conn.execute(
         """INSERT INTO raw_events
            (source, event_type, ts_start, ts_end, app_name, window_title,
