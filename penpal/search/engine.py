@@ -571,7 +571,7 @@ def scoped_evidence(
         f"""
         SELECT ev.id AS evidence_id, ev.event_id, ev.locator, ev.offset_or_line AS line, ev.available AS stored_available,
                e.source, e.ts_start AS occurred_at, e.bucket, e.content_text, e.window_title, e.app_name,
-               e.event_type, e.ts_end
+               e.event_type, e.ts_end, {SESSION_SQL} AS session_id
         FROM evidence ev JOIN raw_events e ON e.id = ev.event_id
         WHERE {' AND '.join(where)}
         """,
@@ -581,6 +581,47 @@ def scoped_evidence(
         return None
     out = dict(row)
     out["excerpt_text"] = display_text(out)
+    return out
+
+
+MAX_CONTEXT_TURNS = 10
+_ROLE_SQL = f"json_extract({_META_SQL}, '$.role')"
+
+
+def session_neighbours(
+    event_id: int,
+    *,
+    session_id: str,
+    source: str,
+    occurred_at: str,
+    turns: int,
+    sources: Optional[list[str]],
+    buckets: list[str],
+    event_type: "str | Iterable[str]" = "semantic_event",
+) -> list[dict]:
+    """Up to `turns` rows before and after an event in the same AI conversation (same source and
+    session), oldest first, each with its offset (-turns..turns, the event itself left out). Only rows
+    inside the scope are candidates, so a turn the client may not see is skipped, never shown."""
+    scope = _scope_clauses(since_ts=None, until_ts=None, sources=sources, buckets=buckets,
+                           event_type=event_type, include_penpal_echoes=True)
+    if scope is None or turns <= 0:
+        return []
+    scope_where, scope_params = scope
+    base = " AND ".join([*scope_where, "e.source = ?", f"{SESSION_SQL} = ?", "e.id != ?"])
+    cols = (f"e.id, e.ts_start AS occurred_at, e.content_text, e.window_title, e.app_name, e.event_type, e.ts_end, "
+            f"{_ROLE_SQL} AS role")
+    params = [*scope_params, source, session_id, event_id, occurred_at, occurred_at, event_id, turns]
+    conn = get_conn()
+    before = conn.execute(
+        f"SELECT {cols} FROM raw_events e WHERE {base} AND (e.ts_start < ? OR (e.ts_start = ? AND e.id < ?)) "
+        "ORDER BY e.ts_start DESC, e.id DESC LIMIT ?", params).fetchall()
+    after = conn.execute(
+        f"SELECT {cols} FROM raw_events e WHERE {base} AND (e.ts_start > ? OR (e.ts_start = ? AND e.id > ?)) "
+        "ORDER BY e.ts_start ASC, e.id ASC LIMIT ?", params).fetchall()
+    out = [{**dict(r), "offset": -(i + 1)} for i, r in enumerate(before)][::-1]
+    out += [{**dict(r), "offset": i + 1} for i, r in enumerate(after)]
+    for row in out:
+        row["text"] = display_text(row)
     return out
 
 

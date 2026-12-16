@@ -39,7 +39,7 @@ Status: "ok" (results: id, snippet, occurred_at, source, bucket, evidence_id, ev
 
 EVIDENCE_DESCRIPTION = """Resolve a search_context / get_timeline evidence_id (evd_...) to where the result came from, within the scope the user granted this client.
 
-Use it to cite or verify a result. Returns the source, occurred_at, a short stored excerpt and the original location (file path + line, or repo + commit). It never returns more of the original than that excerpt.
+Use it to cite or verify a result. Returns the source, occurred_at, a short stored excerpt and the original location (file path + line, or repo + commit). full=true adds evidence.text, Penpal's whole stored copy of that message (use it when the excerpt is cut). context_turns=N adds evidence.context: up to N turns before and after it in the same AI conversation (id, offset, occurred_at, role when known, text), only those this client may see; [] when the record is not part of a conversation.
 
 Status: "ok" (evidence with locator, available=true), "source_unavailable" (the original file or commit no longer exists: tell the user the original source is no longer accessible, cite the stored excerpt, and do not present any link or path as openable), "not_found" (unknown id, or not available to this client: same answer for both), "invalid_argument", "permission_denied"."""
 
@@ -184,8 +184,13 @@ def build_server(
     def get_evidence(
         evidence_id: Annotated[Any, Field(json_schema_extra={
             "type": "string", "description": "An evidence_id (evd_...) from search_context or get_timeline."})],
+        full: Annotated[Any, Field(json_schema_extra={
+            "type": "boolean", "description": "Default false. true adds evidence.text, the whole stored message instead of the short excerpt."})] = False,
+        context_turns: Annotated[Any, Field(json_schema_extra={
+            "type": "integer", "minimum": 0, "maximum": tools.MAX_CONTEXT_TURNS,
+            "description": "Default 0. Up to this many turns before and after it in the same AI conversation, as evidence.context."})] = 0,
     ) -> CallToolResult:
-        payload = tools.get_evidence(token_provider(), evidence_id, client=client_provider())
+        payload = tools.get_evidence(token_provider(), evidence_id, full, context_turns, client=client_provider())
         return _result(payload)
 
     @server.tool(description=TIMELINE_DESCRIPTION)

@@ -43,7 +43,7 @@ def _isolated_home(tmp_path, monkeypatch):
 # ── coverage list: UPDATE THIS (and the batteries) when the MCP surface changes ──────────────
 G1_COVERED_TOOLS = {
     "search_context": {"keywords", "time_range", "sources", "limit", "include_penpal_echoes", "authority", "max_chars", "session_id"},
-    "get_evidence": {"evidence_id"},
+    "get_evidence": {"evidence_id", "full", "context_turns"},
     "get_timeline": {"start", "end", "sources", "limit", "cursor", "include_penpal_echoes"},
     # M2-3: its G1 tests (unseen / other-bucket ids, differential) live in tests/test_feedback.py
     "rate_result": {"result_id", "verdict", "note", "query"},
@@ -83,6 +83,9 @@ G1_COVERED_RESPONSE_FIELDS = {
     "evidence.locator.line", "evidence.locator.repo", "evidence.locator.commit",
     # capture events (D26): locator {"type": "penpal", "event_id": ...}
     "evidence.locator.event_id",
+    # full=true: Penpal's stored copy of this in-scope row; context_turns: in-scope rows of the same conversation
+    "evidence.text", "evidence.context", "evidence.context[].id", "evidence.context[].offset",
+    "evidence.context[].occurred_at", "evidence.context[].role", "evidence.context[].text",
 }
 
 # ── synthetic corpus ─────────────────────────────────────────────────────────────────────────
@@ -356,6 +359,8 @@ def test_g1_canary_scan_get_evidence_and_get_timeline(canary_db) -> None:
         ghost = tools.get_evidence(token, "evd_987654321", client="host")
         assert ghost["status"] == "not_found"
         for eid in _evidence_ids_all() + _evidence_junk():
+            wide = tools.get_evidence(token, eid, True, 10, client="host")
+            _assert_no_canary(json.dumps(wide, ensure_ascii=False), f"get_evidence full {eid!r}", scope_name)
             resp = tools.get_evidence(token, eid, client="host")
             _assert_no_canary(json.dumps(resp, ensure_ascii=False), f"get_evidence {eid!r}", scope_name)
             if resp["status"] in ("ok", "source_unavailable"):
@@ -378,7 +383,8 @@ def test_g1_canary_scan_new_tools_through_mcp_transport(canary_db) -> None:
     c = CANARIES[0]
     calls = [("get_evidence", {"evidence_id": e}) for e in (_evidence_ids_all() + _evidence_junk())[::4]]
     calls += [("get_evidence", {"evidence_id": c}), ("get_evidence", {"evidence_id": [c]}), ("get_evidence", {"evidence_id": 3}),
-              ("get_evidence", {}), ("get_evidence", {"evidence_id": "evd_1", "unexpected": c})]
+              ("get_evidence", {}), ("get_evidence", {"evidence_id": "evd_1", "unexpected": c}),
+              ("get_evidence", {"evidence_id": "evd_1", "full": c}), ("get_evidence", {"evidence_id": "evd_1", "context_turns": 11})]
     calls += [("get_timeline", q) for q in _timeline_battery()[::2]]
     calls += [("get_timeline", {"start": c, "end": c}), ("get_timeline", {"start": [c], "end": "2026-01-01"}),
               ("get_timeline", {"start": "2026-01-01", "end": "2026-02-01", "limit": c}),
@@ -514,6 +520,7 @@ def _responses_for(db: Path, with_out_of_scope: bool, scope_name: str) -> list[b
     # (extra DB: out-of-scope evidence, clean DB: nonexistent) must be answered identically.
     in_scope_rows = len(IN_SCOPE) + sum(1 for *_, canary in OUT_OF_SCOPE if _is_in_scope(canary, scope_name))
     out += [dump(tools.get_evidence(token, f"evd_{i}", client="host")) for i in range(0, in_scope_rows + 80)]
+    out += [dump(tools.get_evidence(token, f"evd_{i}", True, 10, client="host")) for i in range(0, in_scope_rows + 80)]
     out += [dump(tools.get_evidence(token, e, client="host")) for e in _evidence_junk()]
     out += [dump(_run_timeline(token, q)) for q in _timeline_battery(with_id_cursors=False)]
     out.append(dump(tools.get_evidence("kp_nope", "evd_1", client="host")))
@@ -554,8 +561,8 @@ def test_g1_differential_catches_injected_evidence_existence_hint(tmp_path, monk
     """get_evidence must not answer differently for 'exists but out of scope' vs 'does not exist'."""
     real = tools.get_evidence
 
-    def hinting(token, evidence_id, **k):
-        resp = real(token, evidence_id, **k)
+    def hinting(token, evidence_id, *a, **k):
+        resp = real(token, evidence_id, *a, **k)
         if resp.get("status") == "not_found" and isinstance(evidence_id, str) and evidence_id[4:].isdigit() and len(evidence_id) < 15:
             n = get_conn().execute("SELECT count(*) FROM evidence WHERE id = ?", (int(evidence_id[4:]),)).fetchone()[0]
             resp = {**resp, "message": resp["message"] + (" (exists elsewhere)" if n else "")}

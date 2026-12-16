@@ -233,11 +233,11 @@ def r05_full_text(h: Harness) -> Optional[str]:
 def r05_context(h: Harness) -> Optional[str]:
     evd = _evidence_of(h, "a-a3", ["迁移方案"])
     resp = h.call("get_evidence", {"evidence_id": evd, "context_turns": 2})
-    ctx = resp.get("context")
+    ctx = resp.get("evidence", {}).get("context")
     if not isinstance(ctx, list) or not ctx:
         return "no context turns returned"
     blob = _text(ctx)
-    need = [t for t in fx.TURNS if t.id in ("a-u2", "a-a2", "a-u3", "a-u4", "a-a4")]
+    need = [t for t in fx.TURNS if t.id in ("a-a2", "a-u3", "a-u4", "a-a4")]
     missing = [t.id for t in need if t.text[:20] not in blob]
     if missing:
         return f"context is missing turns {missing}"
