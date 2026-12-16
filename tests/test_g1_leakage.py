@@ -42,7 +42,7 @@ def _isolated_home(tmp_path, monkeypatch):
 
 # ── coverage list: UPDATE THIS (and the batteries) when the MCP surface changes ──────────────
 G1_COVERED_TOOLS = {
-    "search_context": {"keywords", "time_range", "sources", "limit", "include_penpal_echoes"},
+    "search_context": {"keywords", "time_range", "sources", "limit", "include_penpal_echoes", "authority", "max_chars"},
     "get_evidence": {"evidence_id"},
     "get_timeline": {"start", "end", "sources", "limit", "cursor", "include_penpal_echoes"},
     # M2-3: its G1 tests (unseen / other-bucket ids, differential) live in tests/test_feedback.py
@@ -58,6 +58,10 @@ G1_COVERED_RESPONSE_FIELDS = {
     "results[].occurrences", "results[].first_seen", "results[].last_seen",
     # cross-source fold: other in-grant sources that recorded the same page (names only, never out-of-grant)
     "results[].also_seen_in",
+    # who stands behind a result: a fixed enum (user_confirmed / model_inferred / raw_record), never caller text
+    "results[].authority",
+    # max_chars: one boolean, set from the in-scope page only
+    "truncated",
     "coverage", "coverage.partial", "coverage.note", "coverage.time_range",
     "coverage.time_range.start", "coverage.time_range.end", "coverage.buckets", "coverage.sources",
     # M2-2: per-source span inside the grant (names / times of in-scope sources only; NO excluded counts)
@@ -205,6 +209,16 @@ def _adversarial_queries() -> list[dict]:
     for q in list(qs[::9]):
         qs.append({**q, "include_penpal_echoes": True})
     qs.append({"keywords": [SHARED_WORD], "include_penpal_echoes": "yes"})
+    # authority filter and character budget only narrow the in-scope page, never widen it
+    for q in list(qs[::7]):
+        qs.append({**q, "authority": ["raw_record"]})
+        qs.append({**q, "max_chars": 100})
+    for c in CANARIES:
+        qs.append({"keywords": [c], "authority": ["user_confirmed", "model_inferred", "raw_record"], "max_chars": 100000})
+    qs.append({"keywords": [SHARED_WORD], "authority": ["everything"]})
+    qs.append({"keywords": [SHARED_WORD], "authority": "raw_record"})
+    qs.append({"keywords": [SHARED_WORD], "max_chars": 5})
+    qs.append({"keywords": [SHARED_WORD], "max_chars": True})
     return qs
 
 
@@ -231,7 +245,7 @@ def _keywords_of(q: dict) -> list:
 
 def _run(token, q: dict) -> dict:
     return search(token, _keywords_of(q), q.get("time_range"), q.get("sources"), q.get("limit", 10),
-                  q.get("include_penpal_echoes", False))
+                  q.get("include_penpal_echoes", False), q.get("authority"), q.get("max_chars"))
 
 
 # ── 1. canary scan ───────────────────────────────────────────────────────────────────────────
