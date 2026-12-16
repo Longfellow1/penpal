@@ -57,6 +57,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--out", default="caller-report.json")
     args = ap.parse_args(argv)
     logging.disable(logging.WARNING)
+    try:
+        return _main(args)
+    finally:
+        logging.disable(logging.NOTSET)  # main() is also called from tests; leave logging as it was
+
+
+def _main(args: argparse.Namespace) -> int:
 
     wanted = {x.strip() for x in args.only.split(",") if x.strip()}
     reqs = tuple(r for r in REQUIREMENTS if not wanted or r.id in wanted)
