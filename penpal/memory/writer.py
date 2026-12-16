@@ -5,7 +5,7 @@ import hashlib
 import json
 import math
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from penpal.foundation.desensitizer import desensitize, redact_secrets
 from penpal.foundation.project import normalize_project
@@ -17,6 +17,29 @@ from penpal.store.capture_events import CAPTURE_SEARCHABLE_EVENT_TYPES
 
 class Denied(ValueError):
     pass
+
+
+MEMORY_TYPES = ("fact", "preference", "decision", "procedure", "active_handoff")
+HANDOFF = "active_handoff"
+HANDOFF_TTL = timedelta(hours=24)  # a hand-off note is for the next session, not for good
+
+
+def expires_at(row) -> datetime | None:
+    """When a hand-off note stops being shown; None for every other memory type."""
+    if row["type"] != HANDOFF:
+        return None
+    try:
+        start = datetime.fromisoformat(row["valid_from"] or row["created_at"])
+    except (TypeError, ValueError):
+        return datetime.min.replace(tzinfo=timezone.utc)
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=timezone.utc)
+    return start + HANDOFF_TTL
+
+
+def expired(row, now: datetime | None = None) -> bool:
+    end = expires_at(row)
+    return end is not None and end <= (now or datetime.now(timezone.utc))
 
 
 def source_default_bucket(client_id: str) -> str | None:
@@ -115,7 +138,7 @@ def conflict_candidates(conn, content: str, scope: str, project, digest: str, gr
         (*params, digest))
     found = []
     for row in rows:
-        if not visible(row, grant):
+        if expired(row) or not visible(row, grant):
             continue
         theirs = _features(row["content"])
         shared = len(mine & theirs)
@@ -137,7 +160,7 @@ def commit_one(conn, item, grant):
     if not isinstance(item, dict):
         raise ValueError("each item must be an object")
     kind, content, scope = item.get("type"), item.get("content"), item.get("scope")
-    if kind not in ("fact", "preference", "decision", "procedure") or scope not in ("global", "project"):
+    if kind not in MEMORY_TYPES or scope not in ("global", "project"):
         raise ValueError("invalid type or scope")
     # splitlines() also breaks on \v, \f, \x1c-\x1e, \x85, \u2028 and \u2029, which renderers show as new lines.
     if not isinstance(content, str) or not content.strip() or len(content.splitlines()) != 1:
@@ -179,7 +202,8 @@ def commit_one(conn, item, grant):
         raise ValueError("acknowledge_conflicts must be a boolean")
     normalized = " ".join(content.casefold().split())
     digest = hashlib.sha256(json.dumps([kind, scope, project, normalized], ensure_ascii=False).encode()).hexdigest()
-    if old is None and not acknowledged:
+    # A hand-off note is meant to be replaced by the next one, so it is never held for confirmation.
+    if old is None and not acknowledged and kind != HANDOFF:
         candidates = conflict_candidates(conn, content, scope, project, digest, grant)
         if candidates:
             # Nothing is written: the caller decides whether this replaces, repeats or contradicts them.
@@ -187,7 +211,7 @@ def commit_one(conn, item, grant):
                     "message": "Similar or conflicting memories exist here. Supersede your own, or resend with "
                                "acknowledge_conflicts true after checking with the user."}
     candidates = conn.execute("SELECT * FROM memories WHERE content_hash = ? AND status = 'active' AND superseded_by IS NULL", (digest,)).fetchall()
-    matching = [r for r in candidates if visible(r, grant) and (r["confirmed_at"] is not None or _owned(r, grant))]
+    matching = [r for r in candidates if not expired(r) and visible(r, grant) and (r["confirmed_at"] is not None or _owned(r, grant))]
     duplicate = matching[0] if matching else None
     if old is not None and any(row["id"] == old["id"] for row in matching):
         raise ValueError("memory cannot supersede itself")

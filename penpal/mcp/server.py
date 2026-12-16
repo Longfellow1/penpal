@@ -10,7 +10,7 @@ from pydantic import Field
 
 from penpal import __version__
 from penpal.health.capture_health import HEALTH_UNKNOWN, current_capture_health
-from penpal.mcp import memory_tools, recipe_tools, tools
+from penpal.mcp import brief, memory_tools, recipe_tools, tools
 from penpal.mcp.auth import CLIENT_ENV, TOKEN_ENV
 from penpal.utils.env import get_env
 
@@ -35,11 +35,15 @@ Examples:
 - "which docker command did I run to start the db" -> keywords ["docker", "database"], sources ["zsh_history"]
 - "what was I doing last week on the Redis queue" (today 2026-10-10) -> keywords ["Redis", "队列", "queue"], time_range {"start": "2026-09-28", "end": "2026-10-04"}
 
-Status: "ok" (results: id, snippet, occurred_at, source, bucket, evidence_id, evidence_available, match, match_reason, occurrences, first_seen, last_seen, authority, and on AI conversation rows tool (claude_code, codex_cli, or the ai_tools recipe such as opencode) and session_id; plus coverage, and truncated when max_chars was given), "no_results", "invalid_argument" (fixed message: fix the call), "permission_denied" (client token invalid or not allowed). On no_results retry once with alternative keywords or synonyms before telling the user nothing was found; never guess content. Cite results by source and occurred_at. Every response also carries coverage.by_source: for each source inside the user's grant, its earliest / latest event time and has_events_in_range (any event inside the requested time_range, or overall when none was given). Use it to explain an empty or weak answer: a source with has_events_in_range=false has no data for that period (say "nothing recorded for <source> in that period, its data spans earliest..latest"), a source missing from by_source has no recorded data within the granted scope; never claim an event did not happen, only that nothing was recorded within the granted scope."""
+Status: "ok" (results: id, snippet, occurred_at, source, bucket, evidence_id, evidence_available, match, match_reason, occurrences, first_seen, last_seen, authority, and on AI conversation rows tool (claude_code, codex_cli, or the ai_tools recipe such as opencode) and session_id; deliverables lists the links and file paths written in the record ({kind: url|path, value}); plus coverage, and truncated when max_chars was given), "no_results", "invalid_argument" (fixed message: fix the call), "permission_denied" (client token invalid or not allowed). On no_results retry once with alternative keywords or synonyms before telling the user nothing was found; never guess content. Cite results by source and occurred_at. Every response also carries coverage.by_source: for each source inside the user's grant, its earliest / latest event time and has_events_in_range (any event inside the requested time_range, or overall when none was given). Use it to explain an empty or weak answer: a source with has_events_in_range=false has no data for that period (say "nothing recorded for <source> in that period, its data spans earliest..latest"), a source missing from by_source has no recorded data within the granted scope; never claim an event did not happen, only that nothing was recorded within the granted scope."""
+
+BRIEF_DESCRIPTION = """Cold-start pack for one project, at most 2000 characters, within the scope the user granted this client. Call it when you start work on a project or resume after a break, before searching.
+Pass project as the repository or project name. Returns red_lines (decisions and preferences the user confirmed: do not undo them without asking), mainline (other memories, newest first, then the newest activity), open_items (recent records that mention a to-do or next step) and doc_links ({kind: url|path, value} written in the project's records). Items carry id (mem_/evt_), text and authority or source; truncated=true means the 2000-character cap cut something. Use search_context or get_evidence for more.
+Status: "ok", "not_found" (no such project, or nothing in it is available to this client: same answer for both), "invalid_argument", "permission_denied"."""
 
 EVIDENCE_DESCRIPTION = """Resolve a search_context / get_timeline evidence_id (evd_...) to where the result came from, within the scope the user granted this client.
 
-Use it to cite or verify a result. Returns the source, occurred_at, a short stored excerpt and the original location (file path + line, or repo + commit). It never returns more of the original than that excerpt.
+Use it to cite or verify a result. Returns the source, occurred_at, a short stored excerpt and the original location (file path + line, or repo + commit). full=true adds evidence.text, Penpal's whole stored copy of that message (use it when the excerpt is cut). context_turns=N adds evidence.context: up to N turns before and after it in the same AI conversation (id, offset, occurred_at, role when known, text), only those this client may see; [] when the record is not part of a conversation.
 
 Status: "ok" (evidence with locator, available=true), "source_unavailable" (the original file or commit no longer exists: tell the user the original source is no longer accessible, cite the stored excerpt, and do not present any link or path as openable), "not_found" (unknown id, or not available to this client: same answer for both), "invalid_argument", "permission_denied"."""
 
@@ -97,7 +101,7 @@ def _result(payload: dict) -> CallToolResult:
     )
 
 
-COMMIT_DESCRIPTION = """Save settled facts, preferences, decisions or reusable procedures, one line of at most 500 characters each and at most 20 per call; skip guesses, credentials, logs and code. New memories remain unconfirmed until the user runs `penpal memory confirm`; unconfirmed procedures are visible only to their authoring tool, and search results carry confirmed. A tool may supersede only memories it wrote. Before saving, each item is checked against active memories in the same project (or global): when some share most of its wording, that item is not saved and comes back with status "needs_confirmation" and candidates (id, content, type, confirmed, similarity). Then supersede your own outdated memory, drop the item if it repeats one, or ask the user and resend with acknowledge_conflicts true. Requires write access; on permission_denied tell the user and do not retry."""
+COMMIT_DESCRIPTION = """Save settled facts, preferences, decisions or reusable procedures, one line of at most 500 characters each and at most 20 per call; skip guesses, credentials, logs and code. Use type "active_handoff" for a note to the next session (what is in progress, which file, what is next): it is shown for 24 hours, then no longer returned, and is never held for confirmation. New memories remain unconfirmed until the user runs `penpal memory confirm`; unconfirmed procedures are visible only to their authoring tool, and search results carry confirmed. A tool may supersede only memories it wrote. Before saving, each item is checked against active memories in the same project (or global): when some share most of its wording, that item is not saved and comes back with status "needs_confirmation" and candidates (id, content, type, confirmed, similarity). Then supersede your own outdated memory, drop the item if it repeats one, or ask the user and resend with acknowledge_conflicts true. Requires write access; on permission_denied tell the user and do not retry."""
 
 UPDATE_DESCRIPTION = """Change only a memory your tool wrote. action "correct" replaces it with a complete commit_memory item; "revoke" withdraws it; "invalidate" marks it as no longer true. New memories remain unconfirmed until the user runs `penpal memory confirm`; unconfirmed procedures are visible only to their authoring tool, and search results carry confirmed. Requires write access."""
 
@@ -119,7 +123,7 @@ Rules: Penpal must verify the tool is installed (an .app in /Applications, a non
 _MEMORY_ITEM_SCHEMA = {
     "type": "object",
     "properties": {
-        "type": {"enum": ["fact", "preference", "decision", "procedure"]},
+        "type": {"enum": ["fact", "preference", "decision", "procedure", "active_handoff"]},
         "scope": {"enum": ["global", "project"]},
         "content": {"type": "string", "maxLength": 500, "description": "One line of at most 500 characters; no credentials."},
         "project": {"type": "string", "description": "Required when scope is project: the current repository or project name."},
@@ -184,9 +188,21 @@ def build_server(
     def get_evidence(
         evidence_id: Annotated[Any, Field(json_schema_extra={
             "type": "string", "description": "An evidence_id (evd_...) from search_context or get_timeline."})],
+        full: Annotated[Any, Field(json_schema_extra={
+            "type": "boolean", "description": "Default false. true adds evidence.text, the whole stored message instead of the short excerpt."})] = False,
+        context_turns: Annotated[Any, Field(json_schema_extra={
+            "type": "integer", "minimum": 0, "maximum": tools.MAX_CONTEXT_TURNS,
+            "description": "Default 0. Up to this many turns before and after it in the same AI conversation, as evidence.context."})] = 0,
     ) -> CallToolResult:
-        payload = tools.get_evidence(token_provider(), evidence_id, client=client_provider())
+        payload = tools.get_evidence(token_provider(), evidence_id, full, context_turns, client=client_provider())
         return _result(payload)
+
+    @server.tool(description=BRIEF_DESCRIPTION)
+    def get_project_brief(
+        project: Annotated[Any, Field(json_schema_extra={
+            "type": "string", "maxLength": 200, "description": "The repository or project name."})],
+    ) -> CallToolResult:
+        return _result(brief.get_project_brief(token_provider(), project, client=client_provider()))
 
     @server.tool(description=TIMELINE_DESCRIPTION)
     def get_timeline(

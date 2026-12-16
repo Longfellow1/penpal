@@ -46,6 +46,7 @@ TOOL_TEXT = {
     "search_context": ("搜索", "Search"),
     "get_evidence": ("打开出处", "Evidence"),
     "get_timeline": ("时间线", "Timeline"),
+    "get_project_brief": ("项目简报", "Project brief"),
     "rate_result": ("评价", "Feedback"),
 }
 DENY_TEXT = {

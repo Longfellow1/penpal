@@ -76,3 +76,30 @@ def test_bad_acknowledge_flag_is_rejected(db, tokens):
 
 def test_features_mix_cjk_pairs_and_words():
     assert _features("检索接口 Read-Only") == {"检索", "索接", "接口", "read", "only"}
+
+
+def test_handoff_expires_after_a_day_and_skips_the_precheck(db, tokens):
+    from penpal.mcp import tools
+
+    note = item("handoff: finish tools.py budget, then run the eval", type="active_handoff")
+    first = commit(tokens["a"], "a", note)
+    assert first["id"].startswith("mem_")
+    nearly = commit(tokens["a"], "a", item("handoff: finish tools.py budget, then run the eval again", type="active_handoff"))
+    assert nearly["id"].startswith("mem_")  # never held for confirmation
+    found = tools.search_context(tokens["a"], ["tools.py"], None, None, 20, False, client="a")
+    hit = next(r for r in found["results"] if r["id"] == first["id"])
+    assert hit["type"] == "active_handoff" and "expires_at" in hit
+    db.execute("UPDATE memories SET valid_from = '2026-01-01T00:00:00+00:00', created_at = '2026-01-01T00:00:00+00:00'")
+    db.commit()
+    gone = tools.search_context(tokens["a"], ["tools.py"], None, None, 20, False, client="a")
+    assert gone["status"] == "no_results"
+    again = commit(tokens["a"], "a", note)  # an expired duplicate is not reused
+    assert again["id"] != first["id"] and again["merged"] is False
+
+
+def test_handoff_does_not_change_other_memories(db, tokens):
+    from penpal.memory.writer import expired
+
+    commit(tokens["a"], "a", item("keep the search api read only"))
+    db.execute("UPDATE memories SET valid_from = '2020-01-01T00:00:00+00:00'")
+    assert not any(expired(r) for r in db.execute("SELECT * FROM memories"))

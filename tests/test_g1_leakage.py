@@ -22,7 +22,7 @@ import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
 
 from mcp_helpers import search, server_for
-from penpal.mcp import auth, tools
+from penpal.mcp import auth, brief, tools
 from penpal.mcp.server import build_server
 from penpal.store.db import close, get_conn, init_db
 from penpal.store.capture_events import CAPTURE_SEARCHABLE_EVENT_TYPES
@@ -43,13 +43,14 @@ def _isolated_home(tmp_path, monkeypatch):
 # ── coverage list: UPDATE THIS (and the batteries) when the MCP surface changes ──────────────
 G1_COVERED_TOOLS = {
     "search_context": {"keywords", "time_range", "sources", "limit", "include_penpal_echoes", "authority", "max_chars", "session_id"},
-    "get_evidence": {"evidence_id"},
+    "get_evidence": {"evidence_id", "full", "context_turns"},
     "get_timeline": {"start", "end", "sources", "limit", "cursor", "include_penpal_echoes"},
     # M2-3: its G1 tests (unseen / other-bucket ids, differential) live in tests/test_feedback.py
     "rate_result": {"result_id", "verdict", "note", "query"},
     "commit_memory": {"items"},
     "update_memory": {"memory_id", "action", "item"},
     "propose_source_recipe": {"recipe_toml"},
+    "get_project_brief": {"project"},
 }
 G1_COVERED_RESPONSE_FIELDS = {
     "status", "reason_code", "message", "next_action", "content_notice",
@@ -62,6 +63,8 @@ G1_COVERED_RESPONSE_FIELDS = {
     "results[].authority",
     # AI conversation rows: tool name and conversation id from the row's own metadata (in-scope rows only)
     "results[].tool", "results[].session_id",
+    # links / file paths extracted from the in-scope row's own text
+    "results[].deliverables", "results[].deliverables[].kind", "results[].deliverables[].value",
     # max_chars: one boolean, set from the in-scope page only
     "truncated",
     "coverage", "coverage.partial", "coverage.note", "coverage.time_range",
@@ -83,10 +86,23 @@ G1_COVERED_RESPONSE_FIELDS = {
     "evidence.locator.line", "evidence.locator.repo", "evidence.locator.commit",
     # capture events (D26): locator {"type": "penpal", "event_id": ...}
     "evidence.locator.event_id",
+    # full=true: Penpal's stored copy of this in-scope row; context_turns: in-scope rows of the same conversation
+    "evidence.text", "evidence.context", "evidence.context[].id", "evidence.context[].offset",
+    "evidence.context[].occurred_at", "evidence.context[].role", "evidence.context[].text",
+    # get_project_brief: four sections built from in-scope memories and rows of one project only
+    "project", "red_lines", "mainline", "open_items", "doc_links",
+    "red_lines[].id", "red_lines[].text", "red_lines[].type", "red_lines[].authority", "red_lines[].created_at",
+    "mainline[].id", "mainline[].text", "mainline[].type", "mainline[].authority", "mainline[].created_at",
+    "mainline[].evidence_id", "mainline[].source", "mainline[].occurred_at",
+    # active_handoff memories: when the 24-hour note stops being shown (computed, never caller text)
+    "results[].expires_at", "mainline[].expires_at",
+    "open_items[].evidence_id", "open_items[].text", "open_items[].source", "open_items[].occurred_at",
+    "open_items[].authority", "doc_links[].kind", "doc_links[].value",
 }
 
 # ── synthetic corpus ─────────────────────────────────────────────────────────────────────────
 SHARED_WORD = "pelican"  # present in-scope AND out-of-scope, so queries on it exercise the filter
+PROJECT = "birdworks"   # every row names this project, so get_project_brief has to filter by scope
 
 IN_SCOPE = [  # (source, bucket, text, ts[, event_type])
     ("claude_code", "Work", f"{SHARED_WORD} migration plan for the billing service", "2026-03-01T09:00:00+00:00"),
@@ -128,6 +144,7 @@ def _insert(source, bucket, text, ts, event_type="semantic_event", n=[0]) -> int
             source=source, event_type=event_type, ts_start=ts, content_text=None if window else text,
             window_title=text if window else None, app_name="SomeApp" if event_type != "semantic_event" else None,
             content_hash=f"h{n[0]}-{hash(text) & 0xFFFF}-{source}-{ts}", bucket=bucket or "",
+            metadata_json=json.dumps({"project": PROJECT}),
         )
     )
     if bucket is None:  # force a genuinely NULL bucket (insert_raw_event would resolve one)
@@ -350,18 +367,28 @@ def _run_timeline(token, q: dict, client: str = "host") -> dict:
     return tools.get_timeline(token, q.pop("start"), q.pop("end"), client=client, **q)
 
 
+def _brief_projects() -> list:
+    return [PROJECT, PROJECT.upper(), f" {PROJECT} ", "no-such-project", "", *CANARIES[:3], "x" * 201, 7]
+
+
 def test_g1_canary_scan_get_evidence_and_get_timeline(canary_db) -> None:
     for scope_name in GRANT_SCOPES:
         token = auth.create_grant("host", **GRANT_SCOPES[scope_name])
         ghost = tools.get_evidence(token, "evd_987654321", client="host")
         assert ghost["status"] == "not_found"
         for eid in _evidence_ids_all() + _evidence_junk():
+            wide = tools.get_evidence(token, eid, True, 10, client="host")
+            _assert_no_canary(json.dumps(wide, ensure_ascii=False), f"get_evidence full {eid!r}", scope_name)
             resp = tools.get_evidence(token, eid, client="host")
             _assert_no_canary(json.dumps(resp, ensure_ascii=False), f"get_evidence {eid!r}", scope_name)
             if resp["status"] in ("ok", "source_unavailable"):
                 assert resp["evidence"]["bucket"] == "Work" and SHARED_WORD in resp["evidence"]["excerpt"]
             else:
                 assert resp == ghost or resp["status"] == "invalid_argument", (eid, resp)
+        for name in _brief_projects():
+            resp = brief.get_project_brief(token, name, client="host")
+            _assert_no_canary(json.dumps(resp, ensure_ascii=False), f"get_project_brief {name!r}", scope_name)
+            assert resp["status"] in {"ok", "not_found", "invalid_argument"}, resp
         for q in _timeline_battery():
             resp = _run_timeline(token, q)
             _assert_no_canary(json.dumps(resp, ensure_ascii=False), f"get_timeline {str(q)[:80]}", scope_name)
@@ -378,8 +405,12 @@ def test_g1_canary_scan_new_tools_through_mcp_transport(canary_db) -> None:
     c = CANARIES[0]
     calls = [("get_evidence", {"evidence_id": e}) for e in (_evidence_ids_all() + _evidence_junk())[::4]]
     calls += [("get_evidence", {"evidence_id": c}), ("get_evidence", {"evidence_id": [c]}), ("get_evidence", {"evidence_id": 3}),
-              ("get_evidence", {}), ("get_evidence", {"evidence_id": "evd_1", "unexpected": c})]
+              ("get_evidence", {}), ("get_evidence", {"evidence_id": "evd_1", "unexpected": c}),
+              ("get_evidence", {"evidence_id": "evd_1", "full": c}), ("get_evidence", {"evidence_id": "evd_1", "context_turns": 11})]
     calls += [("get_timeline", q) for q in _timeline_battery()[::2]]
+    calls += [("get_project_brief", {"project": p}) for p in _brief_projects()]
+    calls += [("get_project_brief", {}), ("get_project_brief", {"project": [c]}),
+              ("get_project_brief", {"project": PROJECT, "unexpected": c})]
     calls += [("get_timeline", {"start": c, "end": c}), ("get_timeline", {"start": [c], "end": "2026-01-01"}),
               ("get_timeline", {"start": "2026-01-01", "end": "2026-02-01", "limit": c}),
               ("get_timeline", {"start": "2026-01-01", "end": "2026-02-01", "cursor": {"x": c}}), ("get_timeline", {})]
@@ -514,8 +545,11 @@ def _responses_for(db: Path, with_out_of_scope: bool, scope_name: str) -> list[b
     # (extra DB: out-of-scope evidence, clean DB: nonexistent) must be answered identically.
     in_scope_rows = len(IN_SCOPE) + sum(1 for *_, canary in OUT_OF_SCOPE if _is_in_scope(canary, scope_name))
     out += [dump(tools.get_evidence(token, f"evd_{i}", client="host")) for i in range(0, in_scope_rows + 80)]
+    out += [dump(tools.get_evidence(token, f"evd_{i}", True, 10, client="host")) for i in range(0, in_scope_rows + 80)]
     out += [dump(tools.get_evidence(token, e, client="host")) for e in _evidence_junk()]
     out += [dump(_run_timeline(token, q)) for q in _timeline_battery(with_id_cursors=False)]
+    out += [dump(brief.get_project_brief(token, p, client="host")) for p in _brief_projects()]
+    out.append(dump(brief.get_project_brief("kp_nope", PROJECT, client="host")))
     out.append(dump(tools.get_evidence("kp_nope", "evd_1", client="host")))
     out.append(dump(tools.get_timeline("kp_nope", "2026-01-01", "2026-02-01", client="host")))
     # denied path must also be identical
@@ -554,8 +588,8 @@ def test_g1_differential_catches_injected_evidence_existence_hint(tmp_path, monk
     """get_evidence must not answer differently for 'exists but out of scope' vs 'does not exist'."""
     real = tools.get_evidence
 
-    def hinting(token, evidence_id, **k):
-        resp = real(token, evidence_id, **k)
+    def hinting(token, evidence_id, *a, **k):
+        resp = real(token, evidence_id, *a, **k)
         if resp.get("status") == "not_found" and isinstance(evidence_id, str) and evidence_id[4:].isdigit() and len(evidence_id) < 15:
             n = get_conn().execute("SELECT count(*) FROM evidence WHERE id = ?", (int(evidence_id[4:]),)).fetchone()[0]
             resp = {**resp, "message": resp["message"] + (" (exists elsewhere)" if n else "")}
@@ -640,6 +674,8 @@ def _observed_response_fields(monkeypatch=None) -> set[str]:
         tl("2026-03-01", "2026-03-10"), tl("2030-01-01", "2030-01-02"), tl("bad", "worse"),
         tools.get_evidence("kp_nope", "evd_1", client="guard"),
         tools.get_timeline("kp_nope", "2026-01-01", "2026-01-02", client="guard"),
+        brief.get_project_brief(token, PROJECT, client="guard"),          # ok
+        brief.get_project_brief(token, "no-such-project", client="guard"),  # not_found
         search(token, [SHARED_WORD]),                                 # ok
         search(token, ["zzz-no-such-thing"]),                         # no_results
         search(token, [SHARED_WORD], time_range={"start": "bad"}),    # invalid_argument

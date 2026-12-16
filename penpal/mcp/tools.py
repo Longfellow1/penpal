@@ -10,8 +10,8 @@ from penpal.mcp import audit
 from penpal.mcp.auth import Grant, check_access
 from penpal.foundation.desensitizer import mask_emails, redact_documents, redact_secrets
 from penpal.search.engine import (
-    TIMELINE_DEFAULT_LIMIT, TIMELINE_MAX_LIMIT, keyword_in_scope, normalize_keywords, parse_time_bound, scoped_evidence,
-    search_events, source_coverage, timeline_events,
+    MAX_CONTEXT_TURNS, TIMELINE_DEFAULT_LIMIT, TIMELINE_MAX_LIMIT, keyword_in_scope, normalize_keywords,
+    parse_time_bound, scoped_evidence, search_events, session_neighbours, source_coverage, timeline_events,
 )
 from penpal.foundation.sqlite_rules import is_blocked_sqlite
 from penpal.sources.cleaning.path_filter import is_excluded_path
@@ -42,6 +42,8 @@ TOOL_COMMIT_MEMORY = "commit_memory"
 TOOL_UPDATE_MEMORY = "update_memory"
 TOOL_PROPOSE_SOURCE_RECIPE = "propose_source_recipe"
 EXCERPT_CHARS = 400
+FULL_TEXT_CHARS = 32_000  # what sources store per message (sources.types.MAX_INTENT_CHARS)
+CONTEXT_MESSAGE = f"context_turns must be an integer between 0 and {MAX_CONTEXT_TURNS}"
 # New memories are capped at 500 characters on write; older or imported rows are cut here.
 MEMORY_CONTENT_CHARS = 2000
 EVIDENCE_NOT_FOUND = {"status": "not_found", "message": "No evidence with this id is available to this client."}
@@ -359,7 +361,7 @@ def _search(grant: Grant, keywords: Any, time_range: Any, sources: Any, limit: A
     try:
         hits = search_events(keywords, limit=limit, session_id=session_id, **scope)
         in_scope = {term: keyword_in_scope(term, **scope) for term in terms}
-        from penpal.memory.writer import visible
+        from penpal.memory.writer import expired, expires_at, visible
 
         memory_hits = []
         # Memories belong to no single conversation: a session filter returns events only.
@@ -389,7 +391,7 @@ def _search(grant: Grant, keywords: Any, time_range: Any, sources: Any, limit: A
             for row in rows:
                 text = (row["content"] + "\n" + (row["detail"] or "")).casefold()
                 matched = [term for term in terms if term.casefold() in text]
-                if not matched or not visible(row, search_grant):
+                if not matched or expired(row) or not visible(row, search_grant):
                     continue
                 memory_hits.append({"id": f"mem_{row['id']}", "kind": "memory", "content": _cut(row["content"], MEMORY_CONTENT_CHARS),
                                     "detail": (row["detail"] or "")[:2000], "type": row["type"],
@@ -398,7 +400,8 @@ def _search(grant: Grant, keywords: Any, time_range: Any, sources: Any, limit: A
                                     "confirmed": row["confirmed_at"] is not None,
                                     "authority": AUTHORITY_USER_CONFIRMED if row["confirmed_at"] is not None
                                     else AUTHORITY_MODEL_INFERRED,
-                                    "evidence_ids": json.loads(row["evidence_ids"]), "_matched": matched})
+                                    "evidence_ids": json.loads(row["evidence_ids"]), "_matched": matched,
+                                    **({"expires_at": handoff_end.isoformat()} if (handoff_end := expires_at(row)) else {})})
         # Confirmed memories lead, then most matched terms; memories take at most half the page, so the raw
         # events that carry verifiable evidence are not crowded out by many short summaries.
         memory_hits.sort(key=lambda hit: (hit["confirmed"], len(hit["_matched"])), reverse=True)
@@ -456,6 +459,8 @@ def _search(grant: Grant, keywords: Any, time_range: Any, sources: Any, limit: A
             # Which AI tool and conversation recorded it; present only on AI conversation rows.
             **({"tool": h["tool"]} if h.get("tool") else {}),
             **({"session_id": h["session_id"]} if h.get("session_id") else {}),
+            # Links and file paths written in the record itself (the whole stored text, not the snippet).
+            **({"deliverables": h["deliverables"]} if h.get("deliverables") else {}),
         }
         for h in hits
     ]
@@ -506,11 +511,12 @@ def _scope_sources(grant: Grant, sources: Optional[list[str]]) -> Optional[list[
     return list(grant.sources) if sources is None else [x for x in sources if x in grant.sources]
 
 
-def get_evidence(token: Optional[str], evidence_id: Any, *, client: Optional[str] = None) -> dict[str, Any]:
+def get_evidence(token: Optional[str], evidence_id: Any, full: Any = False, context_turns: Any = 0, *,
+                 client: Optional[str] = None) -> dict[str, Any]:
     decision, denied = _gate(token, client, TOOL_GET_EVIDENCE)
     if denied is not None:
         return denied
-    payload = _redact_payload(_notice_captured_content(_get_evidence(decision.grant, evidence_id)))
+    payload = _redact_payload(_notice_captured_content(_get_evidence(decision.grant, evidence_id, full, context_turns)))
     if payload.get("status") in ("ok", "source_unavailable", "not_resolvable") and "evidence" in payload:
         ev = payload["evidence"]
         _record_returned(decision.grant, {"results": [{"id": ev.get("event_id"), "evidence_id": ev.get("id")}]}, None)
@@ -520,9 +526,13 @@ def get_evidence(token: Optional[str], evidence_id: Any, *, client: Optional[str
     return payload
 
 
-def _get_evidence(grant: Grant, evidence_id: Any) -> dict[str, Any]:
+def _get_evidence(grant: Grant, evidence_id: Any, full: Any = False, context_turns: Any = 0) -> dict[str, Any]:
     if not isinstance(evidence_id, str):
         return {"status": "invalid_argument", "message": "evidence_id must be a string such as evd_123"}
+    if not isinstance(full, bool):
+        return {"status": "invalid_argument", "message": "full must be a boolean"}
+    if isinstance(context_turns, bool) or not isinstance(context_turns, int) or not 0 <= context_turns <= MAX_CONTEXT_TURNS:
+        return {"status": "invalid_argument", "message": CONTEXT_MESSAGE}
     # Malformed, nonexistent and out-of-scope ids all get the identical not_found body.
     numeric = _parse_evidence_id(evidence_id)
     if numeric is None:
@@ -548,6 +558,21 @@ def _get_evidence(grant: Grant, evidence_id: Any) -> dict[str, Any]:
         "available": available,
         "locator": None,
     }
+    # Penpal's own stored copy: available whether or not the original file still exists.
+    if full:
+        evidence["text"] = (row["excerpt_text"] or "")[:FULL_TEXT_CHARS]
+    if context_turns and row["session_id"]:
+        evidence["context"] = [
+            {"id": f"evt_{n['id']}", "offset": n["offset"], "occurred_at": n["occurred_at"],
+             **({"role": n["role"]} if n["role"] in ("user", "assistant") else {}),
+             "text": n["text"] if full else _cut(" ".join(n["text"].split()), EXCERPT_CHARS)}
+            for n in session_neighbours(row["event_id"], session_id=row["session_id"], source=row["source"],
+                                        occurred_at=row["occurred_at"], turns=context_turns,
+                                        sources=_scope_sources(grant, None), buckets=list(grant.buckets),
+                                        event_type=SEARCHABLE_EVENT_TYPES)
+        ]
+    elif context_turns:
+        evidence["context"] = []
     if is_unresolvable_locator(row["locator"]):
         reason = NOT_RESOLVABLE_MESSAGES.get(unresolvable_source(row["locator"]), NOT_RESOLVABLE_DEFAULT)
         return {"status": "not_resolvable", "message": reason, "evidence": evidence}
