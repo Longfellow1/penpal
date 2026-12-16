@@ -5,6 +5,8 @@ import json
 import os
 import secrets
 import sys
+import time
+from datetime import datetime, timezone
 from io import TextIOWrapper
 from pathlib import Path
 from typing import Any
@@ -16,6 +18,7 @@ from mcp.shared.message import SessionMessage
 from mcp.types import JSONRPCError, JSONRPCMessage, JSONRPCRequest, JSONRPCResponse
 
 from penpal.config import Config
+from penpal.foundation.process_memory import MemoryGuard, restarted_recently
 from penpal.foundation.runtime_identity import IdentityWatcher, RuntimeIdentity
 from penpal.runtime.evaluate import current_identity, loaded_identity
 from penpal.runtime.process import current_exec_command, exec_self
@@ -33,11 +36,14 @@ class _RequestTracker:
 class _IdentityAwareStdin:
     """Own stdin buffering so buffered host messages can be delivered before an exec."""
 
-    def __init__(self, watcher: IdentityWatcher, tracker: _RequestTracker, handoff: dict[str, Any]):
+    def __init__(self, watcher: IdentityWatcher, tracker: _RequestTracker, handoff: dict[str, Any],
+                 memory_guard: MemoryGuard | None = None):
         self.fd = 0
         self.watcher = watcher
         self.tracker = tracker
         self.handoff = handoff
+        self.memory_guard = memory_guard
+        self.memory_restart_mb: int | None = None
         self.reload_requested = False
         self.buffer = bytearray()
         self.eof = False
@@ -59,6 +65,13 @@ class _IdentityAwareStdin:
                     return line.decode("utf-8", errors="replace")
                 raise StopAsyncIteration
 
+            if not self.reload_requested and self.memory_guard is not None:
+                # A host keeps this process for its whole session; past the limit, hand the session
+                # to a fresh process at the next idle moment instead of growing until the Mac swaps.
+                restart_mb = self.memory_guard.check(time.monotonic())
+                if restart_mb is not None:
+                    self.memory_restart_mb = restart_mb
+                    self.reload_requested = True
             if not self.reload_requested:
                 try:
                     self.reload_requested = self.watcher.check()
@@ -88,6 +101,16 @@ class _IdentityAwareStdin:
             "tool_signature": self.handoff.get("tool_signature"),
             "generation": int(self.handoff.get("generation", 0)) + 1,
         }
+        if self.memory_restart_mb is not None:
+            state["memory_restarted_at"] = datetime.now(timezone.utc).isoformat()
+            state["memory_restarted_mb"] = self.memory_restart_mb
+            print(
+                f"penpal mcp serve memory restart mb={self.memory_restart_mb} pid={os.getpid()}",
+                file=sys.stderr,
+                flush=True,
+            )
+        elif self.handoff.get("memory_restarted_at"):
+            state["memory_restarted_at"] = self.handoff["memory_restarted_at"]
         os.environ[_HANDOFF_ENV] = json.dumps(state, separators=(",", ":"))
         print(
             f"penpal mcp serve reload generation={state['generation']} pid={os.getpid()}",
@@ -225,7 +248,8 @@ async def _serve_async(
     )
     handoff["tool_signature"] = current_signature
     stdin = _IdentityAwareStdin(
-        IdentityWatcher(start_identity, lambda: current_identity(config)), tracker, handoff
+        IdentityWatcher(start_identity, lambda: current_identity(config)), tracker, handoff,
+        memory_guard=MemoryGuard(restarted_recently=restarted_recently(handoff.get("memory_restarted_at"))),
     )
     stdout = _FlushAwareStdout(tracker)
     async with stdio_server(stdin=stdin, stdout=stdout) as (read_stream, write_stream):
