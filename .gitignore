@@ -72,3 +72,4 @@ eval-report.json
 # Local runtime data and sandbox homes created by dev runs; never commit them (real user data).
 .keypulse/
 .sandbox-home/
+caller-report.json
