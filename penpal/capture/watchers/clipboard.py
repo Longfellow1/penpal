@@ -7,6 +7,7 @@ from typing import Optional
 
 from penpal.capture.active_app import get_active_app, get_active_bundle_id
 from penpal.capture.base import BaseWatcher
+from penpal.capture.objc_pool import autorelease_pool
 from penpal.capture.normalizer import normalize_clipboard_event
 from penpal.utils.logging import get_logger
 
@@ -59,7 +60,8 @@ class ClipboardWatcher(BaseWatcher):
                 time.sleep(POLL_INTERVAL)
                 continue
             try:
-                count = pb.changeCount()
+                with autorelease_pool():
+                    count = int(pb.changeCount())
                 if count != self._last_count:
                     self._last_count = count
                     self._on_pasteboard_change(pb, NSPasteboardTypeString)
@@ -71,12 +73,14 @@ class ClipboardWatcher(BaseWatcher):
             time.sleep(POLL_INTERVAL)
 
     def _on_pasteboard_change(self, pb, string_type) -> None:
-        if is_concealed_pasteboard(pb.types()):
-            logger.debug("Clipboard copy marked concealed, skipping")  # never log content
-            return
-        text = pb.stringForType_(string_type)
-        if text and isinstance(text, str):
-            self._handle_copy(str(text))
+        with autorelease_pool():
+            if is_concealed_pasteboard(pb.types()):
+                logger.debug("Clipboard copy marked concealed, skipping")  # never log content
+                return
+            text = pb.stringForType_(string_type)
+            text = str(text) if text and isinstance(text, str) else None
+        if text:
+            self._handle_copy(text)
 
     def _handle_copy(self, text: str):
         now = time.monotonic()

@@ -56,10 +56,20 @@ class RuntimeRecord:
     config_fingerprint: str = "unknown"
     database_schema_version: int = 0
     record_format_version: int = CURRENT_RECORD_FORMAT_VERSION
+    # Optional, written by the daemon about itself; records without them read as 0 / "".
+    resident_mb: int = 0
+    memory_restarted_at: str = ""
+    memory_restarted_mb: int = 0
+    mcp_processes: int = 0
+    mcp_resident_mb: int = 0
 
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _non_negative_int(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
 
 
 def _record_from_dict(value: Any) -> RuntimeRecord | None:
@@ -112,6 +122,11 @@ def _record_from_dict(value: Any) -> RuntimeRecord | None:
         written_at=value["written_at"], progress=progress, components=components,
         config_fingerprint=config_fingerprint, database_schema_version=database_schema_version,
         record_format_version=format_version,
+        resident_mb=_non_negative_int(value.get("resident_mb")),
+        memory_restarted_at=value.get("memory_restarted_at") if isinstance(value.get("memory_restarted_at"), str) else "",
+        memory_restarted_mb=_non_negative_int(value.get("memory_restarted_mb")),
+        mcp_processes=_non_negative_int(value.get("mcp_processes")),
+        mcp_resident_mb=_non_negative_int(value.get("mcp_resident_mb")),
     )
 
 

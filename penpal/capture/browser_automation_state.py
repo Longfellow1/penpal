@@ -17,6 +17,26 @@ _DENIED_FAILURES_KEY = "browser_automation_denied_failures"
 _DENIED_DAILY_LIMIT = 3
 
 
+NOT_RUNNING_MARKER = "penpal:not-running"
+
+
+def only_if_running(app_name: str, script: str) -> str:
+    """Wrap an AppleScript so it never launches `app_name`.
+
+    `tell application "X"` starts X when it is not running. Penpal must only read from a browser the user
+    has open: a launched-in-the-background browser holds gigabytes that Activity Monitor charges to the
+    browser, so the slowdown never looks like Penpal's. When the app is not running the script prints
+    NOT_RUNNING_MARKER instead.
+    """
+    return (
+        f'if application "{app_name}" is running then\n'
+        f"{script.strip()}\n"
+        "else\n"
+        f'    return "{NOT_RUNNING_MARKER}"\n'
+        "end if\n"
+    )
+
+
 def _normalize_browser_name(name: str) -> str:
     return " ".join(str(name or "").strip().split())
 

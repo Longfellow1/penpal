@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Optional
 
+from penpal.capture.objc_pool import autorelease_pool, plain_str
 from penpal.foundation.capture_rules import SYSTEM_OVERLAY_APPS
 from penpal.utils.logging import get_logger
 
@@ -19,11 +20,12 @@ def get_active_app() -> tuple[Optional[str], Optional[int]]:
     global _last_known_app, _last_known_pid
     try:
         from AppKit import NSWorkspace
-        app = NSWorkspace.sharedWorkspace().frontmostApplication()
-        if not app:
-            return _last_known_app, _last_known_pid
-        name = app.localizedName()
-        pid = app.processIdentifier()
+        with autorelease_pool():
+            app = NSWorkspace.sharedWorkspace().frontmostApplication()
+            if not app:
+                return _last_known_app, _last_known_pid
+            name = plain_str(app.localizedName())
+            pid = int(app.processIdentifier())
         if name in SYSTEM_OVERLAY_APPS:
             return _last_known_app, _last_known_pid
         _last_known_app = name
@@ -38,9 +40,10 @@ def get_active_bundle_id() -> Optional[str]:
     """Bundle id of the frontmost app (None if unknown). Lets bundle-id exclusions cover clipboard."""
     try:
         from AppKit import NSWorkspace
-        app = NSWorkspace.sharedWorkspace().frontmostApplication()
-        bundle = app.bundleIdentifier() if app else None
-        return str(bundle) if bundle else None
+        with autorelease_pool():
+            app = NSWorkspace.sharedWorkspace().frontmostApplication()
+            bundle = app.bundleIdentifier() if app else None
+            return str(bundle) if bundle else None
     except Exception as exc:
         logger.debug("get_active_bundle_id error: %s", exc)
         return None
@@ -51,10 +54,11 @@ def is_system_overlay_active() -> bool:
     Use this to decide whether to skip content reads (ax_text)."""
     try:
         from AppKit import NSWorkspace
-        app = NSWorkspace.sharedWorkspace().frontmostApplication()
-        if not app:
-            return True
-        return app.localizedName() in SYSTEM_OVERLAY_APPS
+        with autorelease_pool():
+            app = NSWorkspace.sharedWorkspace().frontmostApplication()
+            if not app:
+                return True
+            return plain_str(app.localizedName()) in SYSTEM_OVERLAY_APPS
     except Exception:
         return False
 
