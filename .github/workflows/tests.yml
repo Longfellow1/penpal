@@ -25,12 +25,17 @@ jobs:
         # Fails if M1 evidence recall@5 drops, or M2 no-answer false-hit rate rises, by more than 2pp,
         # or if the eval set changed without a re-approved baseline (Eval PRD §3.3.4).
         run: python -m evals.run --out eval-report.json --baseline evals/baseline.json
+      - name: Caller-requirement eval (E9) + gate on evals/caller/ledger.json
+        # Fails if a requirement listed as passing in the ledger regresses. Not-yet-built ones are reported, not gated.
+        run: python -m evals.caller --gate --out caller-report.json
       - name: Upload eval report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: eval-report
-          path: eval-report.json
+          path: |
+            eval-report.json
+            caller-report.json
           if-no-files-found: ignore
 
   pytest-linux:
