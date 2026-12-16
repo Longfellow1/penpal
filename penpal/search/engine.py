@@ -290,6 +290,20 @@ def _match_clause(terms: list[str]) -> tuple[str, list]:
     return "(" + " OR ".join(any_match) + ")", params
 
 
+def _coverage_order(terms: list[str], groups: dict[str, list[str]]) -> tuple[str, list]:
+    """ORDER BY prefix counting how many of the keywords (any synonym form) a row holds, with its
+    parameters; empty for a single keyword, where every candidate holds it."""
+    if len(terms) < 2:
+        return "", []
+    parts: list[str] = []
+    params: list = []
+    for t in terms:
+        clause, p = _match_clause(_normalize_keywords(groups.get(t, [t])))
+        parts.append(f"(CASE WHEN {clause} THEN 1 ELSE 0 END)")
+        params.extend(p)
+    return "(" + " + ".join(parts) + ") DESC, ", params
+
+
 def _scope_clauses(
     *,
     since_ts: Optional[str],
@@ -373,7 +387,7 @@ def search_events(
     then recency. (Recency is a unique key, ts + id, so weight must sit before it to ever act.)
     Rows with identical text (same
     source family and bucket) are then folded into one hit with occurrences / first_seen / last_seen,
-    before LIMIT; counts cover the (<= 500 newest) in-scope candidates. Browser pages fold across
+    before LIMIT; counts cover the (<= 500) in-scope candidates. Browser pages fold across
     sources (see _collapse) and carry also_seen_in. Superseded snapshots are never candidates.
 
     The caller (an AI host) is responsible for turning a question into keywords; no query
@@ -382,8 +396,8 @@ def search_events(
     (first evidence row), `matched` (number of distinct keywords found) and `keyword_count`.
 
     `buckets` (None = unrestricted, [] = nothing) and `sources` are applied in the WHERE clause,
-    before LIMIT, never as a post-filter. Ranking pulls the newest 500 in-scope candidates and
-    ranks them with per-document features only; bm25 / IDF depend on corpus-wide statistics, so
+    before LIMIT, never as a post-filter. Ranking pulls 500 in-scope candidates (those holding the
+    most distinct keywords first, then the newest) and ranks them with per-document features only; bm25 / IDF depend on corpus-wide statistics, so
     they would let out-of-scope data change in-scope order.
     """
     terms = _normalize_keywords(keywords)
@@ -403,7 +417,11 @@ def search_events(
         where.append(f"{SESSION_SQL} = ?")
         params.append(session_id)
     limit = max(1, min(int(limit), 100))
-    params.append(_SCOPED_CANDIDATES)
+    # The candidate window keeps the rows that hold the most distinct keywords first, then the newest:
+    # a newest-only window let hundreds of recent one-keyword rows push out an older row that holds
+    # them all. Per-keyword predicates only, so out-of-scope rows still never influence the order.
+    coverage_sql, coverage_params = _coverage_order(terms, groups)
+    params = [*params, *coverage_params, _SCOPED_CANDIDATES]
 
     sql = f"""
         SELECT e.id, e.source, e.ts_start AS occurred_at, e.bucket, e.kind, e.content_text, e.window_title,
@@ -415,10 +433,12 @@ def search_events(
                (SELECT ev.available FROM evidence ev WHERE ev.event_id = e.id ORDER BY ev.id LIMIT 1) AS evidence_stored_available
         FROM raw_events e
         WHERE {' AND '.join(where)}
-        ORDER BY e.ts_start DESC, e.id DESC
+        ORDER BY {coverage_sql}e.ts_start DESC, e.id DESC
         LIMIT ?
     """
     rows = get_conn().execute(sql, params).fetchall()
+    if coverage_params:  # rank below over a recency-ordered list, as before
+        rows.sort(key=lambda r: (r["occurred_at"] or "", r["id"]), reverse=True)
     scored = []
     for r in rows:
         found = _matched(r, terms, groups)

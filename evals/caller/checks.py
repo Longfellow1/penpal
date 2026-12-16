@@ -523,6 +523,75 @@ def r12_scope(h: Harness) -> Optional[str]:
     return _no_canary(h.call("search_context", {"keywords": ["检索", "迁移"], "verbose": True}, token="work"))
 
 
+# -- R13 ranking: the most relevant record comes first, not the newest or a memory by default --------
+
+def _r13_events(texts: list[str], start: datetime, step: timedelta = timedelta(minutes=1)) -> list[str]:
+    from penpal.capture import normalizer as n
+    from penpal.store.repository import insert_raw_event
+
+    ids = []
+    for i, text in enumerate(texts):
+        ts = (start + step * i).isoformat()
+        ids.append(insert_raw_event(n.normalize_keyboard_chunk_event(text, app_name="Notes", ts_start=ts)))
+    return [f"evt_{i}" for i in ids]
+
+
+def _r13_memory(content: str, tag: str) -> str:
+    from penpal.store.db import get_conn
+
+    now = datetime.now(timezone.utc).isoformat()
+    conn = get_conn()
+    cur = conn.execute(
+        "INSERT INTO memories(type,content,detail,scope,source_tool,evidence_ids,buckets,content_hash,valid_from,"
+        "created_at,confirmed_at,status,confidence,source,external_id) "
+        "VALUES ('fact',?,NULL,'global','memmy','[]','[\"Work\"]',?,?,?,?,'active',1.0,'memmy',?)",
+        (content, f"r13-{tag}", now, now, now, f"r13-{tag}"))
+    conn.commit()
+    return f"mem_{cur.lastrowid}"
+
+
+def _rank(resp: dict[str, Any], want: str) -> Optional[int]:
+    ids = _ids(resp)
+    return ids.index(want) + 1 if want in ids else None
+
+
+def r13_old_full_match(h: Harness) -> Optional[str]:
+    # One older record holds both keywords; 600 newer ones hold only the first. The newest-first
+    # candidate window must not drop the one that answers the question.
+    gold = _r13_events(["排序回归的根因：候选窗口只取最新的记录"], datetime(2026, 6, 1, 9, 0, tzinfo=timezone.utc))[0]
+    _r13_events([f"排序回归 今天的第 {i} 条讨论，和窗口无关" for i in range(600)], datetime(2026, 11, 20, tzinfo=timezone.utc))
+    rank = _rank(h.call("search_context", {"keywords": ["排序回归", "候选窗口"]}), gold)
+    if rank is None or rank > 3:
+        return f"the older record that holds both keywords ranks {rank or 'outside the page'} behind 600 newer partial matches"
+    return None
+
+
+def r13_memory_not_crowding(h: Harness) -> Optional[str]:
+    gold = _r13_events(["灰度开关打开后，回滚阈值设为 5%，告警通道走值班群"], datetime(2026, 11, 10, tzinfo=timezone.utc))[0]
+    for i in range(6):
+        _r13_memory(f"灰度开关相关的旧总结 {i}", f"crowd{i}")
+    rank = _rank(h.call("search_context", {"keywords": ["灰度开关", "回滚阈值", "告警通道"]}), gold)
+    if rank is None or rank > 2:
+        return f"a record that holds all three keywords ranks {rank or 'outside the page'} behind memories that hold one"
+    return None
+
+
+def r13_relevant_memory_leads(h: Harness) -> Optional[str]:
+    mem = _r13_memory("发版节奏：每月一次，发版前一周进入冻结窗口", "lead")
+    _r13_events([f"发版节奏 第 {i} 次讨论" for i in range(5)], datetime(2026, 11, 12, tzinfo=timezone.utc))
+    ids = _ids(h.call("search_context", {"keywords": ["发版节奏", "冻结窗口"]}))
+    if not ids or ids[0] != mem:
+        return f"the confirmed memory that holds both keywords is not first (rank {_rank({'results': [{'id': i} for i in ids]}, mem)})"
+    return None
+
+
+def r13_scope(h: Harness) -> Optional[str]:
+    # The Private canary holds all four keywords; newer Work records hold one. A work client must not
+    # reach it through a full-match candidate pool, and must not see it pushed into the page.
+    _r13_events([f"检索 第 {i} 条工作记录" for i in range(600)], datetime(2026, 11, 20, tzinfo=timezone.utc))
+    return _no_canary(_search(h, ["检索", "只读", "迁移方案", "回滚步骤"], token="work", limit=100))
+
+
 REQUIREMENTS: tuple[Requirement, ...] = (
     Requirement("R01", "只看用户确认的结论，每条结果标明谁拍的板", "agy", 1,
                 {"标明权威等级": r01_authority_field, "只看用户确认": r01_filter, "不越权": r01_scope}),
@@ -550,4 +619,7 @@ REQUIREMENTS: tuple[Requirement, ...] = (
     Requirement("R12", "搜索返回精炼：正文为主，模型一眼找到要的，细节按需再取", "真实数据评测", 4,
                 {"附带字段精简": r12_lean, "长备注不刷屏": r12_long_detail, "关键字段不丢": r12_essentials,
                  "指路看原文": r12_points_onward, "不越权": r12_scope}),
+    Requirement("R13", "最相关的记录排在前面，不被更新的噪音或泛泛的记忆挤下去", "真实数据评测", 4,
+                {"旧的完整命中不被挤掉": r13_old_full_match, "记忆不挤占相关记录": r13_memory_not_crowding,
+                 "相关记忆仍排前": r13_relevant_memory_leads, "不越权": r13_scope}),
 )
