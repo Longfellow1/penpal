@@ -353,10 +353,29 @@ def _compact(payload: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _merge_memory_hits(memory_hits: list, results: list, page: int) -> list:
-    """Memories lead the page but take at most half of it while events also matched."""
+def _merge_memory_hits(memory_hits: list, results: list, page: int, event_coverage: list[float]) -> list:
+    """Memories and events share one order by keyword coverage (the share of the caller's keywords a
+    hit holds); at equal coverage a memory leads. The best user-confirmed memory always leads (R02),
+    but only that one jumps ahead of better-covered events, and memories take at most half the page,
+    so a pile of loosely related summaries cannot push out the record that answers (R13)."""
     quota = (page + 1) // 2 if results else page
-    return (memory_hits[:quota] + results)[:page]
+    memories = memory_hits[:quota]
+    merged: list = []
+    m = e = 0
+    if memories and memories[0].get("confirmed"):
+        merged.append(memories[0])
+        m = 1
+    while len(merged) < page and (m < len(memories) or e < len(results)):
+        take_memory = m < len(memories) and (e >= len(results) or memories[m]["_cov"] >= event_coverage[e])
+        if take_memory:
+            merged.append(memories[m])
+            m += 1
+        else:
+            merged.append(results[e])
+            e += 1
+    for hit in memory_hits:
+        hit.pop("_cov", None)
+    return merged
 
 
 def _search(grant: Grant, keywords: Any, time_range: Any, sources: Any, limit: Any,
@@ -456,8 +475,8 @@ def _search(grant: Grant, keywords: Any, time_range: Any, sources: Any, limit: A
                                     else AUTHORITY_MODEL_INFERRED,
                                     "evidence_ids": json.loads(row["evidence_ids"]), "_matched": matched,
                                     **({"expires_at": handoff_end.isoformat()} if (handoff_end := expires_at(row)) else {})})
-        # Confirmed memories lead, then most matched terms; memories take at most half the page, so the raw
-        # events that carry verifiable evidence are not crowded out by many short summaries.
+        # Confirmed memories lead, then most matched terms; the merge with events below places them
+        # by keyword coverage, so loosely related summaries do not crowd out the record that answers.
         memory_hits.sort(key=lambda hit: (hit["confirmed"], len(hit["_matched"])), reverse=True)
         if authority is not None:
             memory_hits = [hit for hit in memory_hits if hit["authority"] in authority]
@@ -470,6 +489,7 @@ def _search(grant: Grant, keywords: Any, time_range: Any, sources: Any, limit: A
     coverage = _coverage(grant, start, end)
     in_results = {term: sum(1 for h in hits if term in h.get("matched_terms", ())) for term in terms}
     for hit in memory_hits:
+        hit["_cov"] = len(hit["_matched"]) / max(1, len(terms))
         for term in hit.pop("_matched"):
             in_scope[term] = True
             in_results[term] += 1
@@ -518,7 +538,8 @@ def _search(grant: Grant, keywords: Any, time_range: Any, sources: Any, limit: A
         }
         for h in hits
     ]
-    return {"status": "ok", "results": _merge_memory_hits(memory_hits, results, max(1, min(limit, 100))), "coverage": coverage, "keywords": keyword_feedback}
+    return {"status": "ok", "results": _merge_memory_hits(memory_hits, results, max(1, min(limit, 100)),
+                                                         [h["matched"] / max(1, h["keyword_count"]) for h in hits]), "coverage": coverage, "keywords": keyword_feedback}
 
 
 # Fixed next-step hints on no_results (a closed enum: never built from caller text).
