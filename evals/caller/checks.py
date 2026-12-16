@@ -445,6 +445,84 @@ def r11_scope(h: Harness) -> Optional[str]:
     return _no_canary(resp)
 
 
+# -- R12 compact results: the text the agent needs, not a wall of metadata --------------------------
+
+_R12_OVERHEAD = 220  # average characters per event result outside its snippet
+_R12_DETAIL = 300
+
+
+def _overhead(r: dict[str, Any]) -> int:
+    return len(_text(r)) - len(_result_text(r))
+
+
+def r12_lean(h: Harness) -> Optional[str]:
+    resp = h.call("search_context", {"keywords": ["检索"]})
+    events = [r for r in resp.get("results", []) if str(r.get("id", "")).startswith("evt_")]
+    if not events:
+        return "no event results to measure"
+    avg = sum(_overhead(r) for r in events) // len(events)
+    if avg > _R12_OVERHEAD:
+        return f"each result carries {avg} characters besides its text (target {_R12_OVERHEAD})"
+    top = len(_text({k: v for k, v in resp.items() if k != "results"}))
+    if top > 600:
+        return f"the response carries {top} characters besides its results"
+    return None
+
+
+def r12_long_detail(h: Harness) -> Optional[str]:
+    from penpal.store.db import get_conn
+
+    # Long details arrive through memory imports (commit_memory takes none); insert one like an import.
+    detail = "长备注：" + "迁移每张表后核对行数和校验和，不一致立即停止。" * 30
+    now = datetime.now(timezone.utc).isoformat()
+    conn = get_conn()
+    conn.execute(
+        "INSERT INTO memories(type,content,detail,scope,source_tool,evidence_ids,buckets,content_hash,valid_from,"
+        "created_at,confirmed_at,status,confidence,source,external_id) "
+        "VALUES ('fact','迁移核对规则',?,'global','memmy','[]','[\"Work\"]','r12-hash',?,?,?,'active',1.0,'memmy','r12')",
+        (detail, now, now, now))
+    conn.commit()
+    mem = [r for r in h.call("search_context", {"keywords": ["迁移核对规则"]}).get("results", []) if r.get("kind") == "memory"]
+    if not mem:
+        return "the memory with a long detail is not found"
+    if len(mem[0].get("detail") or "") > _R12_DETAIL:
+        return f"a memory brings {len(mem[0]['detail'])} characters of detail by default"
+    if mem[0].get("detail_truncated") is not True:
+        return "a cut detail does not say it was cut"
+    full = [r for r in h.call("search_context", {"keywords": ["迁移核对规则"], "verbose": True}).get("results", [])
+            if r.get("kind") == "memory"]
+    if not full or len(full[0].get("detail") or "") < len(detail) - 5:
+        return "verbose=true does not return the whole detail"
+    return None
+
+
+def r12_essentials(h: Harness) -> Optional[str]:
+    results = h.call("search_context", {"keywords": ["检索"]}).get("results", [])
+    for r in results:
+        need = ("id", "authority") + (("content",) if r.get("kind") == "memory" else
+                                       ("snippet", "occurred_at", "source", "evidence_id"))
+        missing = [k for k in need if k not in r]
+        if missing:
+            return f"{r.get('id')} lost {missing}"
+    verbose = h.call("search_context", {"keywords": ["检索"], "verbose": True}).get("results", [])
+    if not any("match_reason" in r and "first_seen" in r for r in verbose):
+        return "verbose=true does not bring back the full record fields"
+    return None
+
+
+def r12_points_onward(h: Harness) -> Optional[str]:
+    from penpal.mcp.server import SEARCH_DESCRIPTION
+
+    missing = [w for w in ("get_evidence", "get_project_brief", "verbose") if w not in SEARCH_DESCRIPTION]
+    if missing:
+        return f"the search description does not say when to use {missing}"
+    return None
+
+
+def r12_scope(h: Harness) -> Optional[str]:
+    return _no_canary(h.call("search_context", {"keywords": ["检索", "迁移"], "verbose": True}, token="work"))
+
+
 REQUIREMENTS: tuple[Requirement, ...] = (
     Requirement("R01", "只看用户确认的结论，每条结果标明谁拍的板", "agy", 1,
                 {"标明权威等级": r01_authority_field, "只看用户确认": r01_filter, "不越权": r01_scope}),
@@ -469,4 +547,7 @@ REQUIREMENTS: tuple[Requirement, ...] = (
     Requirement("R11", "签证、订单里的姓名、生日、手机号、订单号不以明文给出", "真实数据评测", 4,
                 {"返回里不见明文": r11_masked, "字段名和正文还在": r11_labels_kept, "自己仍能搜到": r11_still_findable,
                  "不越权": r11_scope}),
+    Requirement("R12", "搜索返回精炼：正文为主，模型一眼找到要的，细节按需再取", "真实数据评测", 4,
+                {"附带字段精简": r12_lean, "长备注不刷屏": r12_long_detail, "关键字段不丢": r12_essentials,
+                 "指路看原文": r12_points_onward, "不越权": r12_scope}),
 )

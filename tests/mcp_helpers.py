@@ -20,6 +20,8 @@ def client_of(token):
 
 
 def search(token, *args, **kwargs):
+    # Full record shape: these tests check individual fields. The compact default (R12) has its own tests.
+    kwargs.setdefault("verbose", True)
     return tools.search_context(token, *args, client=client_of(token), **kwargs)
 
 

@@ -108,7 +108,9 @@ def test_superseded_memory_not_returned_and_detail_truncated(databases):
     conn.execute("UPDATE memories SET detail = ? WHERE external_id = '1'", ("apple " + "x" * 3000,))
     conn.commit()
     token = auth.create_grant("reader", buckets=("Work",), operations=("read",))
-    assert len(tools.search_context(token, ["apple"], client="reader")["results"][0]["detail"]) == 2000
+    assert len(tools.search_context(token, ["apple"], verbose=True, client="reader")["results"][0]["detail"]) == 2000
+    compact = tools.search_context(token, ["apple"], client="reader")["results"][0]
+    assert len(compact["detail"]) == tools.COMPACT_DETAIL_CHARS and compact["detail_truncated"] is True
     conn.execute("UPDATE memories SET superseded_by = (SELECT id FROM memories WHERE external_id = '2') WHERE external_id = '1'")
     conn.commit()
     assert tools.search_context(token, ["apple"], client="reader")["status"] == "no_results"
