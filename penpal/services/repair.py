@@ -158,6 +158,7 @@ _CANONICAL_REPAIR_DISPATCH: dict[str, Callable[[str, Any, Any, Any], RepairResul
     "daemon.hung": _repair_daemon_restart,
     "daemon.outdated": _repair_daemon_restart,
     "daemon.paused": _repair_paused,
+    "memory.high": _repair_daemon_restart,
     "hud.dead": _repair_hud_restart,
     "hud.hung": _repair_hud_restart,
     "hud.icon_hidden": _repair_hud_icon_hidden,

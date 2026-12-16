@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from penpal.capture.base import BaseWatcher
+from penpal.capture.objc_pool import autorelease_pool, plain_str
 from penpal.capture.normalizer import (
     WINDOW_FOCUS_EVENT,
     WINDOW_FOCUS_SESSION_EVENT,
@@ -38,15 +39,16 @@ def _get_frontmost_app() -> tuple[Optional[str], Optional[str], Optional[str]]:
             return _frontmost_cache["value"]
     try:
         from AppKit import NSWorkspace
-        app = NSWorkspace.sharedWorkspace().frontmostApplication()
-        if not app:
-            value = (None, None, None)
-        else:
-            app_name = app.localizedName()
-            process_name = app.bundleIdentifier() or app_name
-            pid = app.processIdentifier()
-            window_title = _get_window_title(pid)
-            value = (app_name, window_title, process_name)
+        with autorelease_pool():
+            app = NSWorkspace.sharedWorkspace().frontmostApplication()
+            if not app:
+                value = (None, None, None)
+            else:
+                app_name = plain_str(app.localizedName())
+                process_name = plain_str(app.bundleIdentifier()) or app_name
+                pid = int(app.processIdentifier())
+                window_title = _get_window_title(pid)
+                value = (app_name, window_title, process_name)
     except Exception as e:
         logger.debug(f"get_frontmost_app error: {e}")
         value = (None, None, None)
@@ -60,12 +62,13 @@ def _get_window_title(pid: int) -> Optional[str]:
     """Get focused window title via Accessibility API."""
     try:
         import ApplicationServices as AS
-        app_elem = AS.AXUIElementCreateApplication(pid)
-        err, window = AS.AXUIElementCopyAttributeValue(app_elem, "AXFocusedWindow", None)
-        if err != 0 or not window:
-            return None
-        err, title = AS.AXUIElementCopyAttributeValue(window, "AXTitle", None)
-        return title if err == 0 else None
+        with autorelease_pool():
+            app_elem = AS.AXUIElementCreateApplication(pid)
+            err, window = AS.AXUIElementCopyAttributeValue(app_elem, "AXFocusedWindow", None)
+            if err != 0 or not window:
+                return None
+            err, title = AS.AXUIElementCopyAttributeValue(window, "AXTitle", None)
+            return plain_str(title) if err == 0 else None
     except Exception:
         return None
 
