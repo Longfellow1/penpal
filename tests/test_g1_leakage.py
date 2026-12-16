@@ -94,6 +94,8 @@ G1_COVERED_RESPONSE_FIELDS = {
     "red_lines[].id", "red_lines[].text", "red_lines[].type", "red_lines[].authority", "red_lines[].created_at",
     "mainline[].id", "mainline[].text", "mainline[].type", "mainline[].authority", "mainline[].created_at",
     "mainline[].evidence_id", "mainline[].source", "mainline[].occurred_at",
+    # active_handoff memories: when the 24-hour note stops being shown (computed, never caller text)
+    "results[].expires_at", "mainline[].expires_at",
     "open_items[].evidence_id", "open_items[].text", "open_items[].source", "open_items[].occurred_at",
     "open_items[].authority", "doc_links[].kind", "doc_links[].value",
 }

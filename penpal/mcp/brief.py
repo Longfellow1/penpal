@@ -14,7 +14,7 @@ from typing import Any, Optional
 from penpal.foundation.project import normalize_project
 from penpal.mcp import audit
 from penpal.mcp.auth import Grant
-from penpal.memory.writer import visible
+from penpal.memory.writer import HANDOFF, expired, expires_at, visible
 from penpal.search.deliverables import extract_deliverables
 from penpal.search.engine import project_events
 from penpal.store.db import get_conn
@@ -39,7 +39,7 @@ def _memories(project: str, grant: Grant) -> list[dict[str, Any]]:
     rows = get_conn().execute(
         "SELECT * FROM memories WHERE project = ? AND status = 'active' AND superseded_by IS NULL "
         "ORDER BY created_at DESC, id DESC", (project,)).fetchall()
-    return [dict(r) for r in rows if visible(r, grant)]
+    return [dict(r) for r in rows if not expired(r) and visible(r, grant)]
 
 
 def build_brief(grant: Grant, project: Any, *, sources: Optional[list[str]], event_types) -> dict[str, Any]:
@@ -57,7 +57,8 @@ def build_brief(grant: Grant, project: Any, *, sources: Optional[list[str]], eve
     def mem(row: dict[str, Any]) -> dict[str, Any]:
         confirmed = row["confirmed_at"] is not None
         return {"id": f"mem_{row['id']}", "text": _cut(row["content"]), "type": row["type"],
-                "authority": "user_confirmed" if confirmed else "model_inferred", "created_at": row["created_at"]}
+                "authority": "user_confirmed" if confirmed else "model_inferred", "created_at": row["created_at"],
+                **({"expires_at": handoff_end.isoformat()} if (handoff_end := expires_at(row)) else {})}
 
     def evt(row: dict[str, Any]) -> dict[str, Any]:
         return {"evidence_id": f"evd_{row['evidence_id']}" if row["evidence_id"] is not None else None,
@@ -70,7 +71,9 @@ def build_brief(grant: Grant, project: Any, *, sources: Optional[list[str]], eve
         # What the user signed off on: never to be undone without asking them.
         "red_lines": [mem(m) for m in red],
         # Where the project stands: the other memories, newest first, then the newest activity.
-        "mainline": [mem(m) for m in memories if m["id"] not in red_ids] + [evt(e) for e in events[:3]],
+        # A live hand-off note from the last session leads: it says what was in progress.
+        "mainline": [mem(m) for m in memories if m["type"] == HANDOFF]
+        + [mem(m) for m in memories if m["id"] not in red_ids and m["type"] != HANDOFF] + [evt(e) for e in events[:3]],
         "open_items": [evt(e) for e in events if _OPEN_MARKERS.search(e["text"] or "")],
         "doc_links": [],
     }

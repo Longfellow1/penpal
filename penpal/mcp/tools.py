@@ -361,7 +361,7 @@ def _search(grant: Grant, keywords: Any, time_range: Any, sources: Any, limit: A
     try:
         hits = search_events(keywords, limit=limit, session_id=session_id, **scope)
         in_scope = {term: keyword_in_scope(term, **scope) for term in terms}
-        from penpal.memory.writer import visible
+        from penpal.memory.writer import expired, expires_at, visible
 
         memory_hits = []
         # Memories belong to no single conversation: a session filter returns events only.
@@ -391,7 +391,7 @@ def _search(grant: Grant, keywords: Any, time_range: Any, sources: Any, limit: A
             for row in rows:
                 text = (row["content"] + "\n" + (row["detail"] or "")).casefold()
                 matched = [term for term in terms if term.casefold() in text]
-                if not matched or not visible(row, search_grant):
+                if not matched or expired(row) or not visible(row, search_grant):
                     continue
                 memory_hits.append({"id": f"mem_{row['id']}", "kind": "memory", "content": _cut(row["content"], MEMORY_CONTENT_CHARS),
                                     "detail": (row["detail"] or "")[:2000], "type": row["type"],
@@ -400,7 +400,8 @@ def _search(grant: Grant, keywords: Any, time_range: Any, sources: Any, limit: A
                                     "confirmed": row["confirmed_at"] is not None,
                                     "authority": AUTHORITY_USER_CONFIRMED if row["confirmed_at"] is not None
                                     else AUTHORITY_MODEL_INFERRED,
-                                    "evidence_ids": json.loads(row["evidence_ids"]), "_matched": matched})
+                                    "evidence_ids": json.loads(row["evidence_ids"]), "_matched": matched,
+                                    **({"expires_at": handoff_end.isoformat()} if (handoff_end := expires_at(row)) else {})})
         # Confirmed memories lead, then most matched terms; memories take at most half the page, so the raw
         # events that carry verifiable evidence are not crowded out by many short summaries.
         memory_hits.sort(key=lambda hit: (hit["confirmed"], len(hit["_matched"])), reverse=True)

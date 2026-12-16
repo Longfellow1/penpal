@@ -101,7 +101,7 @@ def _result(payload: dict) -> CallToolResult:
     )
 
 
-COMMIT_DESCRIPTION = """Save settled facts, preferences, decisions or reusable procedures, one line of at most 500 characters each and at most 20 per call; skip guesses, credentials, logs and code. New memories remain unconfirmed until the user runs `penpal memory confirm`; unconfirmed procedures are visible only to their authoring tool, and search results carry confirmed. A tool may supersede only memories it wrote. Before saving, each item is checked against active memories in the same project (or global): when some share most of its wording, that item is not saved and comes back with status "needs_confirmation" and candidates (id, content, type, confirmed, similarity). Then supersede your own outdated memory, drop the item if it repeats one, or ask the user and resend with acknowledge_conflicts true. Requires write access; on permission_denied tell the user and do not retry."""
+COMMIT_DESCRIPTION = """Save settled facts, preferences, decisions or reusable procedures, one line of at most 500 characters each and at most 20 per call; skip guesses, credentials, logs and code. Use type "active_handoff" for a note to the next session (what is in progress, which file, what is next): it is shown for 24 hours, then no longer returned, and is never held for confirmation. New memories remain unconfirmed until the user runs `penpal memory confirm`; unconfirmed procedures are visible only to their authoring tool, and search results carry confirmed. A tool may supersede only memories it wrote. Before saving, each item is checked against active memories in the same project (or global): when some share most of its wording, that item is not saved and comes back with status "needs_confirmation" and candidates (id, content, type, confirmed, similarity). Then supersede your own outdated memory, drop the item if it repeats one, or ask the user and resend with acknowledge_conflicts true. Requires write access; on permission_denied tell the user and do not retry."""
 
 UPDATE_DESCRIPTION = """Change only a memory your tool wrote. action "correct" replaces it with a complete commit_memory item; "revoke" withdraws it; "invalidate" marks it as no longer true. New memories remain unconfirmed until the user runs `penpal memory confirm`; unconfirmed procedures are visible only to their authoring tool, and search results carry confirmed. Requires write access."""
 
@@ -123,7 +123,7 @@ Rules: Penpal must verify the tool is installed (an .app in /Applications, a non
 _MEMORY_ITEM_SCHEMA = {
     "type": "object",
     "properties": {
-        "type": {"enum": ["fact", "preference", "decision", "procedure"]},
+        "type": {"enum": ["fact", "preference", "decision", "procedure", "active_handoff"]},
         "scope": {"enum": ["global", "project"]},
         "content": {"type": "string", "maxLength": 500, "description": "One line of at most 500 characters; no credentials."},
         "project": {"type": "string", "description": "Required when scope is project: the current repository or project name."},

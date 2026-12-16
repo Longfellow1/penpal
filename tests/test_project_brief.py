@@ -82,3 +82,16 @@ def test_bad_project_argument(db, bad):
 
 def test_denied_without_grant(db):
     assert brief.get_project_brief("kp_nope", "atlas", client="host")["status"] == "permission_denied"
+
+
+def test_live_handoff_leads_mainline_and_expired_one_is_gone(db):
+    writer = auth.create_grant("w", buckets=["Work"], operations=("read", "write"))
+    _memory(writer, "w", "parser rewrite is half done", mtype="fact")
+    _memory(writer, "w", "handoff: next do the HUD wiring", mtype="active_handoff")
+    token = auth.create_grant("host", buckets=["Work"])
+    lead = brief.get_project_brief(token, "atlas", client="host")["mainline"][0]
+    assert lead["type"] == "active_handoff" and "expires_at" in lead
+    get_conn().execute("UPDATE memories SET valid_from = '2026-01-01T00:00:00+00:00' WHERE type = 'active_handoff'")
+    get_conn().commit()
+    texts = [m["text"] for m in brief.get_project_brief(token, "atlas", client="host")["mainline"]]
+    assert "handoff: next do the HUD wiring" not in texts
