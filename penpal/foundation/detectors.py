@@ -151,6 +151,64 @@ PATTERNS: dict[str, re.Pattern] = {
     "vendor_token": re.compile(_VENDOR_TOKEN),
 }
 
+# Personal details in forms, tickets and bookings: name, birth date, order / booking number, phone.
+# Query-time only (see desensitizer.redact_personal): capture keeps them so the user's own search still
+# finds "the order with the hotel", but no Host receives them in clear. Only the "num" group is replaced,
+# so the label stays readable: "姓名：[NAME]", "Order No. [ORDER_NO]".
+_FIELD_LINK = r"(?:[ \t]*[:：=＝][ \t]*)"
+_LOOSE_LINK = r"(?:[\s:：#＃=＝]|是|为|為|(?i:is)\b){0,4}"
+_NAME_KEYWORD = (
+    r"(?:(?:申请人|旅客|乘客|入住人|住客|持卡人)?姓名|收件人|收货人|联系人|持卡人"
+    r"|(?i:full\s+name|surname|family\s+name|given\s+names?|first\s+name|last\s+name"
+    r"|passenger(?:'s)?\s+name|guest\s+name|applicant(?:'s)?\s+name|name\s+of\s+applicant|cardholder(?:\s+name)?))"
+)
+# A CJK name stops at the next CJK-free character; a Latin name is one to four capitalised words.
+_NAME_VALUE = (
+    r"(?P<num>[\u4e00-\u9fff]{2,4}(?:[·•][\u4e00-\u9fff]{1,8})?(?![\u4e00-\u9fff])"
+    r"|(?:[A-Z][A-Za-z'\-]+|[A-Z]{2,})"
+    # A next capitalised word that starts the following label ("Given names:") is not part of the name.
+    r"(?:[ ,/]+(?![A-Z][A-Za-z'\-]*(?:\s+[A-Za-z]+)?\s*[:：])[A-Z][A-Za-z'\-]+){0,3}(?![A-Za-z]))"
+)
+_BIRTH_KEYWORD = (
+    r"(?:出生日期|出生年月日?|生日|(?i:date\s+of\s+birth|birth\s*date|birthday)|(?<![A-Za-z])(?:DOB|D\.O\.B\.?))"
+)
+_MONTHS = r"(?i:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
+_BIRTH_VALUE = (
+    r"(?P<num>(?:19|20)\d{2}\s*[-/.年]\s*\d{1,2}\s*[-/.月]\s*\d{1,2}\s*日?"
+    r"|\d{1,2}[-/.]\d{1,2}[-/.](?:19|20)\d{2}"
+    r"|\d{1,2}\s+" + _MONTHS + r"\s+(?:19|20)\d{2}"
+    r"|" + _MONTHS + r"\s+\d{1,2},?\s+(?:19|20)\d{2})"
+)
+_ORDER_KEYWORD = (
+    r"(?:订单(?:号码|编号|号)|预[订定](?:号|编号|码)|确认(?:号|码)|取票(?:号|码)|运单号|快递单号|票号"
+    r"|(?i:order\s*(?:no\.?|number|id|#)|booking\s*(?:no\.?|number|ref(?:erence)?|code|id)"
+    r"|confirmation\s*(?:no\.?|number|code)|reservation\s*(?:no\.?|number|code)|tracking\s*(?:no\.?|number)"
+    r"|e-?ticket\s*(?:no\.?|number))|(?<![A-Za-z])PNR(?![A-Za-z]))"
+)
+_ORDER_VALUE = r"(?P<num>[A-Za-z0-9][A-Za-z0-9-]{4,39})(?![A-Za-z0-9_-])"
+
+
+def order_value(value: str) -> bool:
+    """A booking code (ABC123, 6 capitals) or an order number; plain words ("pending") stay."""
+    bare = value.replace("-", "")
+    return any(c.isdigit() for c in bare) or (bare.isalpha() and bare.isupper() and 5 <= len(bare) <= 8)
+
+
+PERSONAL_PATTERNS: dict[str, re.Pattern] = {
+    "person_name": re.compile(_NAME_KEYWORD + _FIELD_LINK + _NAME_VALUE),
+    "birth_date": re.compile(_BIRTH_KEYWORD + _LOOSE_LINK + _BIRTH_VALUE),
+    "order_number": re.compile(_ORDER_KEYWORD + _LOOSE_LINK + _ORDER_VALUE),
+    # Mainland mobile numbers as a whole token: no letter or digit on either side (shas, ids stay).
+    "phone_cn": re.compile(r"(?<![A-Za-z0-9])(?:(?:\+|00)86[ -]?)?1[3-9]\d(?:[ -]?\d{4}){2}(?![A-Za-z0-9])"),
+}
+PERSONAL_VALIDATORS = {"order_number": order_value}
+PERSONAL_REPLACEMENTS = {
+    "person_name": "[NAME]",
+    "birth_date": "[BIRTH_DATE]",
+    "order_number": "[ORDER_NO]",
+    "phone_cn": "[PHONE]",
+}
+
 # Named groups that hold the part to redact; the rest of the match (a key name, a command) stays.
 _VALUE_GROUPS = ("num", "val", "val2", "val3", "val4")
 
@@ -164,17 +222,27 @@ def _redaction_span(m: re.Match) -> tuple[int, int]:
 
 def detect(text: str, enabled: dict[str, bool] | None = None) -> list[Detection]:
     """Return list of detections in text."""
+    return _detect(text, PATTERNS, VALIDATORS, REPLACEMENTS, enabled)
+
+
+def detect_personal(text: str, phones: bool = True) -> list[Detection]:
+    """Names, birth dates and order numbers next to their label, plus mainland mobile numbers."""
+    return _detect(text, PERSONAL_PATTERNS, PERSONAL_VALIDATORS, PERSONAL_REPLACEMENTS, {"phone_cn": phones})
+
+
+def _detect(text: str, patterns: dict[str, re.Pattern], validators: dict, replacements: dict[str, str],
+            enabled: dict[str, bool] | None) -> list[Detection]:
     results = []
-    for name, pattern in PATTERNS.items():
+    for name, pattern in patterns.items():
         if enabled and not enabled.get(name, True):
             continue
-        check = VALIDATORS.get(name)
+        check = validators.get(name)
         for m in pattern.finditer(text):
             start, end = _redaction_span(m)
             if check is not None and not check(text[start:end]):
                 continue
             results.append(
-                Detection(pattern_name=name, start=start, end=end, replacement=REPLACEMENTS.get(name, "***"))
+                Detection(pattern_name=name, start=start, end=end, replacement=replacements.get(name, "***"))
             )
     # Sort by start position, remove overlaps
     results.sort(key=lambda d: d.start)

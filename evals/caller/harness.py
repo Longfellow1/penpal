@@ -151,12 +151,14 @@ class Harness:
             raise ToolError(f"non-JSON response: {text[:120]}") from exc
 
     def turn_event_id(self, turn_id: str) -> str:
-        """evt_ id of a fixture turn, found by its exact text and time."""
+        """evt_ id of a fixture turn, found by the start of its text and its time (ingest may mask a
+        value further on, e.g. a phone number, so the stored text need not match exactly)."""
         from penpal.store.db import get_conn
 
         turn = next(t for t in (*fx.TURNS, *fx.OPENCODE_TURNS) if t.id == turn_id)
         ts = datetime.fromisoformat(turn.ts).replace(tzinfo=timezone.utc)
-        for row in get_conn().execute("SELECT id, ts_start FROM raw_events WHERE content_text = ?", (turn.text,)):
+        prefix = turn.text[:16].replace("%", "").replace("_", "")
+        for row in get_conn().execute("SELECT id, ts_start FROM raw_events WHERE content_text LIKE ?", (prefix + "%",)):
             if datetime.fromisoformat(row["ts_start"]).astimezone(timezone.utc) == ts:
                 return f"evt_{row['id']}"
         raise LookupError(f"fixture turn {turn_id} was not ingested")
