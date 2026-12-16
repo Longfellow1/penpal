@@ -212,7 +212,8 @@ def r04_no_false_alarm(h: Harness) -> Optional[str]:
 
 def r04_scope(h: Harness) -> Optional[str]:
     private = h.call("commit_memory", {"items": [{"type": "decision", "scope": "project", "project": fx.WORK_PROJECT,
-                                                   "content": f"检索接口只读 {fx.CANARY}", "bucket": "Private"}]})["items"][0]["id"]
+                                                   "content": f"检索接口只读 {fx.CANARY}", "bucket": "Private",
+                                                   "acknowledge_conflicts": True}]})["items"][0]["id"]
     item = _commit(h, fx.MEMORY_CONTRADICTING, token="work")
     if private in [c.get("id") for c in item.get("candidates", [])] or fx.CANARY in _text(item):
         return "a Private memory was offered to a Work-only client"

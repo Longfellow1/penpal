@@ -18,11 +18,11 @@ LEDGER = HERE / "ledger.json"
 
 
 def run_check(check) -> Optional[str]:
-    with tempfile.TemporaryDirectory(prefix="penpal-caller-") as tmp, Harness(Path(tmp)) as h:
-        try:
+    try:
+        with tempfile.TemporaryDirectory(prefix="penpal-caller-") as tmp, Harness(Path(tmp)) as h:
             return check(h)
-        except Exception as exc:  # a missing tool or field is a failure with a reason, not a crash
-            return f"{type(exc).__name__}: {str(exc)[:160]}"
+    except Exception as exc:  # a missing tool or field is a failure with a reason, not a crash
+        return f"{type(exc).__name__}: {str(exc)[:160]}"
 
 
 def run(requirements: tuple[Requirement, ...]) -> list[dict[str, Any]]:

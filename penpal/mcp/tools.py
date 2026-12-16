@@ -58,6 +58,51 @@ def _cut(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
+# Who stands behind a result: the user confirmed it, a model wrote it down, or it is a raw capture.
+AUTHORITY_USER_CONFIRMED = "user_confirmed"
+AUTHORITY_MODEL_INFERRED = "model_inferred"
+AUTHORITY_RAW_RECORD = "raw_record"
+AUTHORITY_LEVELS = (AUTHORITY_USER_CONFIRMED, AUTHORITY_MODEL_INFERRED, AUTHORITY_RAW_RECORD)
+AUTHORITY_MESSAGE = "authority must be a non-empty list of user_confirmed, model_inferred, raw_record"
+MAX_CHARS_MIN, MAX_CHARS_MAX = 100, 100_000
+MAX_CHARS_MESSAGE = f"max_chars must be an integer between {MAX_CHARS_MIN} and {MAX_CHARS_MAX}"
+SESSION_ID_MAX = 200
+SESSION_ID_MESSAGE = f"session_id must be a non-empty string of at most {SESSION_ID_MAX} characters"
+_BUDGET_MIN_PIECE = 40  # a result cut shorter than this says nothing useful; stop instead
+
+
+def _valid_authority(value: Any) -> bool:
+    return value is None or (isinstance(value, list) and bool(value)
+                             and all(isinstance(x, str) and x in AUTHORITY_LEVELS for x in value))
+
+
+def _valid_max_chars(value: Any) -> bool:
+    return value is None or (isinstance(value, int) and not isinstance(value, bool)
+                             and MAX_CHARS_MIN <= value <= MAX_CHARS_MAX)
+
+
+def _fit_budget(results: list[dict[str, Any]], max_chars: int) -> tuple[list[dict[str, Any]], bool]:
+    """Keep results in page order (user-confirmed memories first) until their text reaches max_chars.
+
+    Text is a memory's content + detail or an event's snippet. A memory's detail goes first, then the
+    result that does not fit is cut, and nothing after it is returned."""
+    remaining, out, truncated = max_chars, [], False
+    for result in results:
+        r = dict(result)
+        key = "content" if r.get("kind") == "memory" else "snippet"
+        text = r.get(key) or ""
+        if r.get("detail") and len(text) + len(r["detail"]) > remaining:
+            r["detail"], truncated = "", True
+        if len(text) > remaining:
+            truncated = True
+            if remaining < _BUDGET_MIN_PIECE:
+                break
+            r[key] = text[:remaining - 1] + "…"
+        remaining -= len(r.get(key) or "") + len(r.get("detail") or "")
+        out.append(r)
+    return out, truncated or len(out) < len(results)
+
+
 _MATCH_REASON = "keyword match"
 SENTENCE_KEYWORD_MESSAGE = (
     "Each keyword must be a short word or phrase, not a sentence or question. "
@@ -230,6 +275,9 @@ def search_context(
     sources: Any = None,
     limit: Any = 10,
     include_penpal_echoes: Any = False,
+    authority: Any = None,
+    max_chars: Any = None,
+    session_id: Any = None,
     *,
     client: Optional[str] = None,
 ) -> dict[str, Any]:
@@ -239,7 +287,11 @@ def search_context(
                      reason_code=decision.reason, scope=decision.scope)
         return permission_denied()
     payload = _redact_payload(_notice_captured_content(
-        _search(decision.grant, keywords, time_range, sources, limit, include_penpal_echoes)))
+        _search(decision.grant, keywords, time_range, sources, limit, include_penpal_echoes, authority, max_chars,
+                session_id)))
+    # The budget runs after redaction, so a replacement marker can never push the text past it.
+    if max_chars is not None and payload.get("status") == "ok":
+        payload["results"], payload["truncated"] = _fit_budget(payload["results"], max_chars)
     count = len(payload.get("results") or [])
     if payload.get("status") == "ok":
         _record_returned(decision.grant, payload, ", ".join(k.strip() for k in keywords))
@@ -255,7 +307,8 @@ def _merge_memory_hits(memory_hits: list, results: list, page: int) -> list:
 
 
 def _search(grant: Grant, keywords: Any, time_range: Any, sources: Any, limit: Any,
-            include_echoes: Any = False) -> dict[str, Any]:
+            include_echoes: Any = False, authority: Any = None, max_chars: Any = None,
+            session_id: Any = None) -> dict[str, Any]:
 
     # Fixed-text validation: caller-supplied values are never echoed back.
     if sources is not None and not (isinstance(sources, list) and all(isinstance(x, str) for x in sources)):
@@ -264,6 +317,13 @@ def _search(grant: Grant, keywords: Any, time_range: Any, sources: Any, limit: A
         return {"status": "invalid_argument", "message": "limit must be an integer between 1 and 100"}
     if not isinstance(include_echoes, bool):
         return {"status": "invalid_argument", "message": "include_penpal_echoes must be a boolean"}
+    if not _valid_authority(authority):
+        return {"status": "invalid_argument", "message": AUTHORITY_MESSAGE}
+    if not _valid_max_chars(max_chars):
+        return {"status": "invalid_argument", "message": MAX_CHARS_MESSAGE}
+    if session_id is not None and not (isinstance(session_id, str) and session_id.strip()
+                                       and len(session_id) <= SESSION_ID_MAX):
+        return {"status": "invalid_argument", "message": SESSION_ID_MESSAGE}
 
     try:
         start, end = _parse_time_range(time_range)
@@ -297,12 +357,13 @@ def _search(grant: Grant, keywords: Any, time_range: Any, sources: Any, limit: A
         for norm in normalize_keywords([raw]):
             first_index.setdefault(norm.lower(), index)
     try:
-        hits = search_events(keywords, limit=limit, **scope)
+        hits = search_events(keywords, limit=limit, session_id=session_id, **scope)
         in_scope = {term: keyword_in_scope(term, **scope) for term in terms}
         from penpal.memory.writer import visible
 
         memory_hits = []
-        if effective_sources is None or effective_sources:
+        # Memories belong to no single conversation: a session filter returns events only.
+        if session_id is None and (effective_sources is None or effective_sources):
             conn = get_conn()
             conditions = ["status = 'active'", "superseded_by IS NULL"]
             params = []
@@ -335,10 +396,16 @@ def _search(grant: Grant, keywords: Any, time_range: Any, sources: Any, limit: A
                                     "scope": row["scope"], "project": row["project"],
                                     "source_tool": row["source_tool"], "created_at": row["created_at"],
                                     "confirmed": row["confirmed_at"] is not None,
+                                    "authority": AUTHORITY_USER_CONFIRMED if row["confirmed_at"] is not None
+                                    else AUTHORITY_MODEL_INFERRED,
                                     "evidence_ids": json.loads(row["evidence_ids"]), "_matched": matched})
         # Confirmed memories lead, then most matched terms; memories take at most half the page, so the raw
         # events that carry verifiable evidence are not crowded out by many short summaries.
         memory_hits.sort(key=lambda hit: (hit["confirmed"], len(hit["_matched"])), reverse=True)
+        if authority is not None:
+            memory_hits = [hit for hit in memory_hits if hit["authority"] in authority]
+            if AUTHORITY_RAW_RECORD not in authority:
+                hits = []
         memory_hits = memory_hits[:max(1, min(limit, 100))]
     except sqlite3.Error:
         # Never surface SQLite / FTS error text: it can echo query fragments or index internals.
@@ -385,6 +452,10 @@ def _search(grant: Grant, keywords: Any, time_range: Any, sources: Any, limit: A
             "match": "strong" if h["matched"] >= 2 or h["keyword_count"] == 1 else "weak",
             # Fixed format, no caller text echoed.
             "match_reason": f"{_MATCH_REASON}: {h['matched']} of {h['keyword_count']} keywords",
+            "authority": AUTHORITY_RAW_RECORD,
+            # Which AI tool and conversation recorded it; present only on AI conversation rows.
+            **({"tool": h["tool"]} if h.get("tool") else {}),
+            **({"session_id": h["session_id"]} if h.get("session_id") else {}),
         }
         for h in hits
     ]

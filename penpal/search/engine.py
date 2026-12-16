@@ -156,6 +156,16 @@ _NOT_SUPERSEDED_SQL = (
 )
 
 _SCOPED_CANDIDATES = 500
+
+# Which AI tool and which conversation a row came from, read from its stored metadata. ai_tools rows
+# carry the recipe id (opencode, workbuddy, ...); the dedicated plugins are their own tool. Sources
+# store the conversation as session_id (Claude Code, Codex) or conversation_id (recipes).
+_META_SQL = "(CASE WHEN json_valid(e.metadata_json) THEN e.metadata_json END)"
+SESSION_SQL = (f"coalesce(json_extract({_META_SQL}, '$.session_id'), "
+               f"json_extract({_META_SQL}, '$.conversation_id'))")
+_OWN_TOOL_SOURCES = ("claude_code", "codex_cli")
+TOOL_SQL = (f"CASE WHEN e.source = 'ai_tools' THEN json_extract({_META_SQL}, '$.tool') "
+            f"WHEN e.source IN ({', '.join(repr(x) for x in _OWN_TOOL_SOURCES)}) THEN e.source END")
 _TF_SATURATION = 0.9   # bm25-style term-frequency saturation: repeats add less and less
 _LEN_NORM = 0.9        # strong length normalisation: a long transcript message is not "more relevant"
 _REF_LEN = 200         # fixed reference length in chars (a constant, not a corpus average)
@@ -325,6 +335,7 @@ def search_events(
     event_type: "str | Iterable[str] | None" = "semantic_event",
     limit: int = 20,
     include_penpal_echoes: bool = False,
+    session_id: Optional[str] = None,
 ) -> list[dict]:
     """Keyword search over raw_events: OR across keywords, ranked by how many distinct keywords a
     document matches (coverage), then a per-document score, then the source's semantic_weight,
@@ -356,12 +367,16 @@ def search_events(
     scope_where, scope_params = scope
     where = [match_sql, *scope_where]
     params = [*params, *scope_params]
+    if session_id is not None:  # narrows the in-scope candidates; the scope clauses above still apply
+        where.append(f"{SESSION_SQL} = ?")
+        params.append(session_id)
     limit = max(1, min(int(limit), 100))
     params.append(_SCOPED_CANDIDATES)
 
     sql = f"""
         SELECT e.id, e.source, e.ts_start AS occurred_at, e.bucket, e.kind, e.content_text, e.window_title,
                e.app_name, e.event_type, e.ts_end, e.semantic_weight,
+               {TOOL_SQL} AS tool, {SESSION_SQL} AS session_id,
                (SELECT MIN(ev.id) FROM evidence ev WHERE ev.event_id = e.id) AS evidence_id,
                (SELECT ev.locator FROM evidence ev WHERE ev.event_id = e.id ORDER BY ev.id LIMIT 1) AS evidence_locator,
                (SELECT ev.offset_or_line FROM evidence ev WHERE ev.event_id = e.id ORDER BY ev.id LIMIT 1) AS evidence_line,

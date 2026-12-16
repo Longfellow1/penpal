@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from datetime import datetime, timezone
 
 from penpal.foundation.desensitizer import desensitize, redact_secrets
@@ -86,6 +87,47 @@ def writable_target(conn, raw, grant):
     return row
 
 
+# Conflict precheck: before a new memory is saved, active memories in the same place (same project, or
+# global) that share most of its wording are offered back for confirmation. There is no model here, so
+# "similar or opposite" is lexical: CJK character pairs plus ASCII words. A contradiction ("keep it
+# read-only" vs "make it writable") still shares its subject, which is what this catches.
+CONFLICT_OVERLAP = 0.4      # share of the shorter memory's features found in the other
+CONFLICT_MIN_SHARED = 3     # and at least this many shared features, so short lines do not collide
+CONFLICT_MAX_CANDIDATES = 5
+
+
+def _features(text: str) -> set[str]:
+    text = text.casefold()
+    words = {w for w in re.findall(r"[a-z0-9_]{2,}", text)}
+    cjk = re.findall(r"[\u3400-\u9fff]+", text)
+    return words | {run[i:i + 2] for run in cjk for i in range(len(run) - 1)}
+
+
+def conflict_candidates(conn, content: str, scope: str, project, digest: str, grant) -> list[dict]:
+    """Active memories visible to this client, in the same project (or global), worded like content."""
+    mine = _features(content)
+    if len(mine) < CONFLICT_MIN_SHARED:
+        return []
+    where = "project = ?" if scope == "project" else "scope = 'global'"
+    params = (project,) if scope == "project" else ()
+    rows = conn.execute(
+        f"SELECT * FROM memories WHERE {where} AND status = 'active' AND superseded_by IS NULL AND content_hash != ?",
+        (*params, digest))
+    found = []
+    for row in rows:
+        if not visible(row, grant):
+            continue
+        theirs = _features(row["content"])
+        shared = len(mine & theirs)
+        overlap = shared / max(1, min(len(mine), len(theirs)))
+        if shared >= CONFLICT_MIN_SHARED and overlap >= CONFLICT_OVERLAP:
+            found.append((row["confirmed_at"] is not None, round(overlap, 2), row))
+    found.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return [{"id": f"mem_{row['id']}", "content": row["content"], "type": row["type"],
+             "confirmed": confirmed, "similarity": overlap}
+            for confirmed, overlap, row in found[:CONFLICT_MAX_CANDIDATES]]
+
+
 # A memory is one short line shown to every connected AI that can see it; evidence carries the rest.
 MAX_CONTENT_CHARS = 500
 MAX_ITEMS_PER_CALL = 20
@@ -132,8 +174,18 @@ def commit_one(conn, item, grant):
             raise Denied()
         buckets = {bucket}
     old = writable_target(conn, item["supersedes"], grant) if item.get("supersedes") is not None else None
+    acknowledged = item.get("acknowledge_conflicts", False)
+    if not isinstance(acknowledged, bool):
+        raise ValueError("acknowledge_conflicts must be a boolean")
     normalized = " ".join(content.casefold().split())
     digest = hashlib.sha256(json.dumps([kind, scope, project, normalized], ensure_ascii=False).encode()).hexdigest()
+    if old is None and not acknowledged:
+        candidates = conflict_candidates(conn, content, scope, project, digest, grant)
+        if candidates:
+            # Nothing is written: the caller decides whether this replaces, repeats or contradicts them.
+            return {"status": "needs_confirmation", "candidates": candidates,
+                    "message": "Similar or conflicting memories exist here. Supersede your own, or resend with "
+                               "acknowledge_conflicts true after checking with the user."}
     candidates = conn.execute("SELECT * FROM memories WHERE content_hash = ? AND status = 'active' AND superseded_by IS NULL", (digest,)).fetchall()
     matching = [r for r in candidates if visible(r, grant) and (r["confirmed_at"] is not None or _owned(r, grant))]
     duplicate = matching[0] if matching else None

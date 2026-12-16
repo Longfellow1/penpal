@@ -111,7 +111,9 @@ class Harness:
 
         res = self.call("commit_memory", {"items": [
             {"type": "decision", "scope": "project", "project": fx.WORK_PROJECT, "content": fx.MEMORY_CONFIRMED, "bucket": "Work"},
-            {"type": "fact", "scope": "project", "project": fx.WORK_PROJECT, "content": fx.MEMORY_INFERRED, "bucket": "Work", "confidence": 0.6},
+            {"type": "fact", "scope": "project", "project": fx.WORK_PROJECT, "content": fx.MEMORY_INFERRED, "bucket": "Work", "confidence": 0.6,
+             # the inferred guess deliberately shares its subject with the confirmed decision (R04)
+             "acknowledge_conflicts": True},
         ]}, token="work")
         confirmed, inferred = (item["id"] for item in res["items"])
         confirm_memories([int(confirmed.removeprefix("mem_"))])
