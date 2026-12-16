@@ -40,7 +40,7 @@ AI 自己能读本机文件，只给已有文件建个索引，没必要单独�
 | | CLI（必装的最小集） | 桌面 App（可选） |
 |---|---|---|
 | 给谁 | 只用终端的开发者 | 想直观看采集状态、做管理的人 |
-| 包含 | 后台采集 + MCP 服务 + 全部控制命令 | 菜单栏 HUD：状态、来源开关、AI 授权、设置 |
+| 包含 | 后台采集 + MCP 服务 + 全部控制命令 | 菜单栏 HUD：状态、来源开关、AI 授权、隐私与删除 |
 | 安装 | 见下方快速开始 | 先装好 CLI，再 `penpal app install`（加 `--login` 开机自启） |
 | 核心能力 | 装好就能在 AI 里用全部核心能力 | 不多不少，同一套核心换一种用法 |
 
@@ -56,10 +56,8 @@ curl -fsSL https://raw.githubusercontent.com/Longfellow1/penpal/main/install.sh 
 # 2. 检查系统权限：缺哪个、该给哪个程序授权、去哪个设置面板，doctor 都会列出来
 penpal doctor
 
-# 3. 看看哪些 AI 已接入。install init 会自动接入本机检测到的 AI，默认只读（能查，不能写记忆）
-penpal connect --list
-# 想让它们也能记东西（commit_memory 等），再明确加写权限
-penpal connect --auto --allow-write
+# 3. 授权一个 AI，并按提示把配置加进去（命令会直接打印 Claude Code / Codex / Cursor 的配置）
+penpal mcp grant claude --buckets Work,Personal
 ```
 
 然后在 Claude Code 里正常提问，比如"我昨天下午在研究什么"。
@@ -75,11 +73,9 @@ penpal app uninstall        # 移除 App 和启动项，不影响后台服务与
 
 ### 从 KeyPulse 升级
 
-用过 Penpal 0.4 的：直接升级即可。0.5.0 第一次启动时把 `~/.penpal` 里的 `keypulse.db`、`keypulse.log` 改名为 `penpal.db`、`penpal.log`，数据不动；旧库正被别的进程占用时这次先照旧使用，下次启动再改名。
+升级后运行 `penpal doctor`。`遗留文件` 部分会以 WARN 列出旧版 KeyPulse.app、旧 PID/日志、旧 launchd plist 和迁移后留下的 `~/.keypulse` 目录，并给出建议命令。doctor 只报告，不会移动或删除 App；确认旧 App 后，可手动运行它列出的 `mv … ~/.Trash/` 命令，或在 Finder 中移到废纸篓。
 
-从没升级过的 KeyPulse 老用户：0.5.0 起不再自动搬迁 `~/.keypulse`，启动时会停下并给出步骤：先退出旧版 KeyPulse（`launchctl bootout gui/$(id -u)/com.keypulse.daemon`），再 `mv ~/.keypulse ~/.penpal`，并把 `~/.penpal/config.toml` 里的 `.keypulse` 改成 `.penpal`。不要旧数据的，把 `~/.keypulse` 改名或删除即可。`keypulse` 命令和 `KEYPULSE_*` 环境变量已移除，请改用 `penpal` 和 `PENPAL_*`。
-
-升级后运行 `penpal doctor`。`遗留文件` 部分会以 WARN 列出旧版 KeyPulse.app、旧 PID/日志、旧 launchd plist 和 `~/.keypulse` 目录，并给出建议命令。doctor 只报告，不会移动或删除；`penpal maintenance clean-legacy` 只删除 `~/.penpal` 内的旧 `keypulse*.pid` 和 `keypulse*.log` 普通文件。
+运行 `penpal maintenance clean-legacy` 只会删除 `~/.penpal` 内的旧 `keypulse*.pid` 和 `keypulse*.log` 普通文件，不会处理 App、launchd plist 或 `~/.keypulse`。清理后再次运行 `penpal doctor`；仍需处理的项目会继续列出。旧 `keypulse.log` 仅在 `penpal.log` 不存在时迁移一次；两者都存在时保留旧文件并由 doctor 报告。
 
 daemon 单独写入轮转的 `penpal.log`（5 MiB，最多 3 个备份）。launchd 的 daemon/healthcheck stdout 与 stderr 文件限制为 1 MiB，并在运行期间按原文件截断超限内容。
 
@@ -99,11 +95,8 @@ daemon 单独写入轮转的 `penpal.log`（5 MiB，最多 3 个备份）。laun
 | `get_timeline` | 按时间浏览某段时间做了什么 |
 | `get_evidence` | 打开某条结果的原始出处 |
 | `rate_result` | 对结果打分，用来改进排序 |
-| `commit_memory` | 记下一条已确认的事实、偏好、决策或做法，之后接入的所有 AI 都能查到 |
-| `update_memory` | 修正、撤回或作废一条记忆 |
-| `propose_source_recipe` | 为 Penpal 还没在读的 AI 工具提交读取配方，校验通过后开始采集 |
 
-读写分开授权：只读授权只能查，后三个工具需要写权限。`penpal connect --auto` 接入时默认只读，加 `--allow-write` 才给写；接管你手动配过的 AI 时保留原来的权限和分类；`penpal mcp grant` 默认只读，加 `--operations read,write` 才能写。记忆只存在本机。查到的内容会进入该 AI 的对话，可能发送到它的云端服务。授权时按分类（Work / Personal / Private / Financial）限定，`penpal mcp audit` 能看到谁在什么时候调用过哪个工具、结果有几条，不记录查询内容。
+只读：AI 不能写入或修改记忆（`rate_result` 只在本机记一条评分）。查到的内容会进入该 AI 的对话，可能发送到它的云端服务。授权时按分类（Work / Personal / Private / Financial）限定，`penpal mcp audit` 能看到谁在什么时候查过、结果有几条，不记录查询内容。
 
 注意：Work 包含 Claude Code / Codex 里的全部对话，也可能包含私人项目。查看已导入的项目和当前分桶用 `penpal rules projects`；要把项目归到 Personal，按项目目录名执行 `penpal rules add --scope project --value <项目目录名> --bucket Personal`，再运行 `penpal rules rebucket` 更新已有记录。
 

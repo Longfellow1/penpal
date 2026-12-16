@@ -42,7 +42,7 @@ An AI can already read local files, so indexing files that already exist is not 
 | | CLI (required minimum) | Desktop app (optional) |
 |---|---|---|
 | For | Developers who live in the terminal | People who want to see capture status and manage it visually |
-| Includes | Background capture + MCP server + all control commands | Menu-bar HUD: status, source toggles, AI grants, settings |
+| Includes | Background capture + MCP server + all control commands | Menu-bar HUD: status, source toggles, AI grants, privacy and deletion |
 | Install | See Quick start below | Install the CLI first, then `penpal app install` (add `--login` to start at login) |
 | Core capability | Everything works in your AI once installed | Same core, different interface |
 
@@ -58,10 +58,8 @@ curl -fsSL https://raw.githubusercontent.com/Longfellow1/penpal/main/install.sh 
 # 2. Check system permissions: doctor lists what's missing, which program to grant, and which Settings pane
 penpal doctor
 
-# 3. See which AIs are connected. install init connects the AIs it finds, read-only by default (they can search, not write memories)
-penpal connect --list
-# To let them save memories too (commit_memory and friends), add write explicitly
-penpal connect --auto --allow-write
+# 3. Grant an AI access and add the printed config (it prints Claude Code / Codex / Cursor config)
+penpal mcp grant claude --buckets Work,Personal
 ```
 
 Then ask Claude Code as usual, for example "What was I researching yesterday afternoon?"
@@ -77,11 +75,9 @@ Open Penpal.app from Finder after installation. On macOS 26, enable Penpal under
 
 ### Upgrading from KeyPulse
 
-Coming from Penpal 0.4: just upgrade. On its first start 0.5.0 renames `keypulse.db` and `keypulse.log` in `~/.penpal` to `penpal.db` and `penpal.log`; the data is untouched. If another process still holds the old database, that start keeps using it and the rename happens on the next start.
+After upgrading, run `penpal doctor`. Its **Legacy files** section reports old KeyPulse.app bundles, old PID/log files, old launchd plists, and a `~/.keypulse` directory left after migration. These are warnings with suggested commands. Doctor never moves or deletes an app; after confirming the old app, run the shown `mv … ~/.Trash/` command yourself or move it to Trash in Finder.
 
-Coming straight from KeyPulse: 0.5.0 no longer moves `~/.keypulse` for you. It stops at startup with the steps: stop old KeyPulse (`launchctl bootout gui/$(id -u)/com.keypulse.daemon`), run `mv ~/.keypulse ~/.penpal`, then change `.keypulse` to `.penpal` in `~/.penpal/config.toml`. If you don't need the old data, rename or delete `~/.keypulse`. The `keypulse` command and `KEYPULSE_*` environment variables are gone; use `penpal` and `PENPAL_*`.
-
-After upgrading, run `penpal doctor`. Its **Legacy files** section warns about old KeyPulse.app bundles, PID/log files, launchd plists and a `~/.keypulse` directory, with suggested commands. Doctor only reports and never moves or deletes anything; `penpal maintenance clean-legacy` removes only regular `keypulse*.pid` and `keypulse*.log` files inside `~/.penpal`.
+Run `penpal maintenance clean-legacy` to remove only regular `keypulse*.pid` and `keypulse*.log` files inside `~/.penpal`. It does not touch apps, launchd plists, or `~/.keypulse`. Run `penpal doctor` again afterward; items that need manual review remain listed. An old `keypulse.log` is renamed once only when `penpal.log` does not exist. If both files exist, the old file is preserved and reported by doctor.
 
 The daemon alone writes the rotating `penpal.log` (5 MiB with up to 3 backups). Launchd daemon/healthcheck stdout and stderr files are capped at 1 MiB and truncated in place when they exceed the cap.
 
@@ -101,11 +97,8 @@ The daemon alone writes the rotating `penpal.log` (5 MiB with up to 3 backups). 
 | `get_timeline` | Browse what you did over a period of time |
 | `get_evidence` | Open the original source of a result |
 | `rate_result` | Rate a result to improve ranking |
-| `commit_memory` | Save a settled fact, preference, decision or procedure that every connected AI can recall later |
-| `update_memory` | Correct, withdraw or invalidate a memory |
-| `propose_source_recipe` | Submit a reading recipe for an AI tool Penpal does not read yet; it starts syncing once the recipe passes validation |
 
-Read and write are granted separately: a read-only grant can only search, and the last three tools need write access. `penpal connect --auto` grants read-only unless you add `--allow-write`; when it takes over an AI you set up by hand it keeps that grant's permission and categories; `penpal mcp grant` is read-only unless you add `--operations read,write`. Memories stay on your machine. Whatever is returned enters that AI's conversation and may be sent to its cloud service. Grants are scoped by category (Work / Personal / Private / Financial). `penpal mcp audit` shows which client called which tool when, and how many results came back; query text is not logged.
+Read-only: the AI can't write or change memory (`rate_result` only stores a rating locally). Whatever is returned enters that AI's conversation and may be sent to its cloud service. Grants are scoped by category (Work / Personal / Private / Financial). `penpal mcp audit` shows who queried when and how many results came back; query text is not logged.
 
 Note: Work includes every conversation in Claude Code and Codex, including private projects. Run `penpal rules projects` to see imported projects and their current buckets. To move a project to Personal, use its project folder name with `penpal rules add --scope project --value <project-folder> --bucket Personal`, then run `penpal rules rebucket` to update stored events.
 
