@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from penpal.foundation.detectors import EMAIL_LOCAL_CHARS, PATTERNS, PRIVATE_KEY_HEADER, detect
+from penpal.foundation.detectors import EMAIL_LOCAL_CHARS, PATTERNS, PRIVATE_KEY_HEADER, detect, detect_personal
 
 # Email masking keeps the domain (useful for "which company / service") and drops the local part:
 # alice.w@gmail.com -> ***@gmail.com. Already-masked "***@x.com" does not match the pattern (the
@@ -206,6 +206,24 @@ def redact_documents(text: str) -> str:
     if not text:
         return text
     detections = detect(text, _ENABLED_DOCUMENTS)
+    if not detections:
+        return text
+    parts: list[str] = []
+    prev = 0
+    for d in detections:
+        parts.append(text[prev:d.start])
+        parts.append(d.replacement)
+        prev = d.end
+    parts.append(text[prev:])
+    return "".join(parts)
+
+
+def redact_personal(text: str, phones: bool = True) -> str:
+    """Query-time mask for personal details: a name, birth date or order number next to its label,
+    and mainland mobile numbers. Stored text keeps them so the user's own search still works."""
+    if not text:
+        return text
+    detections = detect_personal(text, phones)
     if not detections:
         return text
     parts: list[str] = []

@@ -8,7 +8,7 @@ from typing import Any, Optional
 
 from penpal.mcp import audit
 from penpal.mcp.auth import Grant, check_access
-from penpal.foundation.desensitizer import mask_emails, redact_documents, redact_secrets
+from penpal.foundation.desensitizer import mask_emails, redact_documents, redact_personal, redact_secrets
 from penpal.search.engine import (
     MAX_CONTEXT_TURNS, TIMELINE_DEFAULT_LIMIT, TIMELINE_MAX_LIMIT, keyword_in_scope, normalize_keywords,
     parse_time_bound, scoped_evidence, search_events, session_neighbours, source_coverage, timeline_events,
@@ -139,15 +139,19 @@ CONTENT_NOTICE = (
 # privacy.redact_emails, applied at query time too (default on = fail safe). `penpal mcp serve` sets it
 # once from the loaded config; there is no per-call or Host-side way to turn it off.
 _mask_emails_at_query = True
+# privacy.redact_phones, the same way. Names, birth dates and order numbers next to their label are
+# always masked in responses (stored text keeps them, so the user's own search still finds them).
+_mask_phones_at_query = True
 
 
-def configure(*, mask_emails: bool) -> None:
-    global _mask_emails_at_query
+def configure(*, mask_emails: bool, mask_phones: bool = True) -> None:
+    global _mask_emails_at_query, _mask_phones_at_query
     _mask_emails_at_query = bool(mask_emails)
+    _mask_phones_at_query = bool(mask_phones)
 
 
 def _redact_text(text: str) -> str:
-    text = redact_documents(redact_secrets(text))
+    text = redact_personal(redact_documents(redact_secrets(text)), phones=_mask_phones_at_query)
     return mask_emails(text) if _mask_emails_at_query else text
 
 

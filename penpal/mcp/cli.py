@@ -150,7 +150,7 @@ def serve_command() -> None:
     from penpal.mcp.server import serve_stdio
 
     cfg = Config.load()
-    tools.configure(mask_emails=cfg.privacy.redact_emails)
+    tools.configure(mask_emails=cfg.privacy.redact_emails, mask_phones=cfg.privacy.redact_phones)
     older = _older_daemon_holds_database(cfg.db_path_expanded)
     if older is not None:
         click.echo(
