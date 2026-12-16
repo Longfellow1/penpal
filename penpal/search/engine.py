@@ -6,6 +6,7 @@ from typing import Iterable, Optional
 
 from penpal.capture.watchers.browser import DEFAULT_SUPPORTED_BROWSERS
 from penpal.search.backends import resolve_search_backend
+from penpal.search.deliverables import extract_deliverables
 from penpal.store.capture_events import CAPTURE_SEARCHABLE_EVENT_TYPES
 from penpal.store.context_label import CONTEXT_LABEL_SOURCES
 from penpal.store.db import get_conn
@@ -400,6 +401,7 @@ def search_events(
         d = dict(r)
         d.pop("semantic_weight", None)
         d["snippet"] = _snippet(display_text(d), found)
+        d["deliverables"] = extract_deliverables(d.get("content_text"))
         for k in ("content_text", "window_title", "app_name", "event_type", "ts_end"):
             d.pop(k, None)
         d["matched"] = len(found)
@@ -582,6 +584,31 @@ def scoped_evidence(
     out = dict(row)
     out["excerpt_text"] = display_text(out)
     return out
+
+
+PROJECT_SQL = f"json_extract({_META_SQL}, '$.project')"
+
+
+def project_events(
+    project: str,
+    *,
+    limit: int,
+    sources: Optional[list[str]],
+    buckets: list[str],
+    event_type: "str | Iterable[str]" = "semantic_event",
+) -> list[dict]:
+    """Newest in-scope rows whose stored metadata names this project (echoes and snapshots left out)."""
+    scope = _scope_clauses(since_ts=None, until_ts=None, sources=sources, buckets=buckets,
+                           event_type=event_type, include_penpal_echoes=False)
+    if scope is None:
+        return []
+    where, params = scope
+    rows = get_conn().execute(
+        f"SELECT e.id, e.source, e.ts_start AS occurred_at, e.content_text, e.window_title, e.app_name, "
+        f"e.event_type, e.ts_end, (SELECT MIN(ev.id) FROM evidence ev WHERE ev.event_id = e.id) AS evidence_id "
+        f"FROM raw_events e WHERE {' AND '.join(where)} AND {PROJECT_SQL} = ? "
+        "ORDER BY e.ts_start DESC, e.id DESC LIMIT ?", [*params, project, limit]).fetchall()
+    return [{**dict(r), "text": display_text(dict(r))} for r in rows]
 
 
 MAX_CONTEXT_TURNS = 10

@@ -458,6 +458,8 @@ def _search(grant: Grant, keywords: Any, time_range: Any, sources: Any, limit: A
             # Which AI tool and conversation recorded it; present only on AI conversation rows.
             **({"tool": h["tool"]} if h.get("tool") else {}),
             **({"session_id": h["session_id"]} if h.get("session_id") else {}),
+            # Links and file paths written in the record itself (the whole stored text, not the snippet).
+            **({"deliverables": h["deliverables"]} if h.get("deliverables") else {}),
         }
         for h in hits
     ]

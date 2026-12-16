@@ -10,7 +10,7 @@ from pydantic import Field
 
 from penpal import __version__
 from penpal.health.capture_health import HEALTH_UNKNOWN, current_capture_health
-from penpal.mcp import memory_tools, recipe_tools, tools
+from penpal.mcp import brief, memory_tools, recipe_tools, tools
 from penpal.mcp.auth import CLIENT_ENV, TOKEN_ENV
 from penpal.utils.env import get_env
 
@@ -35,7 +35,11 @@ Examples:
 - "which docker command did I run to start the db" -> keywords ["docker", "database"], sources ["zsh_history"]
 - "what was I doing last week on the Redis queue" (today 2026-10-10) -> keywords ["Redis", "队列", "queue"], time_range {"start": "2026-09-28", "end": "2026-10-04"}
 
-Status: "ok" (results: id, snippet, occurred_at, source, bucket, evidence_id, evidence_available, match, match_reason, occurrences, first_seen, last_seen, authority, and on AI conversation rows tool (claude_code, codex_cli, or the ai_tools recipe such as opencode) and session_id; plus coverage, and truncated when max_chars was given), "no_results", "invalid_argument" (fixed message: fix the call), "permission_denied" (client token invalid or not allowed). On no_results retry once with alternative keywords or synonyms before telling the user nothing was found; never guess content. Cite results by source and occurred_at. Every response also carries coverage.by_source: for each source inside the user's grant, its earliest / latest event time and has_events_in_range (any event inside the requested time_range, or overall when none was given). Use it to explain an empty or weak answer: a source with has_events_in_range=false has no data for that period (say "nothing recorded for <source> in that period, its data spans earliest..latest"), a source missing from by_source has no recorded data within the granted scope; never claim an event did not happen, only that nothing was recorded within the granted scope."""
+Status: "ok" (results: id, snippet, occurred_at, source, bucket, evidence_id, evidence_available, match, match_reason, occurrences, first_seen, last_seen, authority, and on AI conversation rows tool (claude_code, codex_cli, or the ai_tools recipe such as opencode) and session_id; deliverables lists the links and file paths written in the record ({kind: url|path, value}); plus coverage, and truncated when max_chars was given), "no_results", "invalid_argument" (fixed message: fix the call), "permission_denied" (client token invalid or not allowed). On no_results retry once with alternative keywords or synonyms before telling the user nothing was found; never guess content. Cite results by source and occurred_at. Every response also carries coverage.by_source: for each source inside the user's grant, its earliest / latest event time and has_events_in_range (any event inside the requested time_range, or overall when none was given). Use it to explain an empty or weak answer: a source with has_events_in_range=false has no data for that period (say "nothing recorded for <source> in that period, its data spans earliest..latest"), a source missing from by_source has no recorded data within the granted scope; never claim an event did not happen, only that nothing was recorded within the granted scope."""
+
+BRIEF_DESCRIPTION = """Cold-start pack for one project, at most 2000 characters, within the scope the user granted this client. Call it when you start work on a project or resume after a break, before searching.
+Pass project as the repository or project name. Returns red_lines (decisions and preferences the user confirmed: do not undo them without asking), mainline (other memories, newest first, then the newest activity), open_items (recent records that mention a to-do or next step) and doc_links ({kind: url|path, value} written in the project's records). Items carry id (mem_/evt_), text and authority or source; truncated=true means the 2000-character cap cut something. Use search_context or get_evidence for more.
+Status: "ok", "not_found" (no such project, or nothing in it is available to this client: same answer for both), "invalid_argument", "permission_denied"."""
 
 EVIDENCE_DESCRIPTION = """Resolve a search_context / get_timeline evidence_id (evd_...) to where the result came from, within the scope the user granted this client.
 
@@ -192,6 +196,13 @@ def build_server(
     ) -> CallToolResult:
         payload = tools.get_evidence(token_provider(), evidence_id, full, context_turns, client=client_provider())
         return _result(payload)
+
+    @server.tool(description=BRIEF_DESCRIPTION)
+    def get_project_brief(
+        project: Annotated[Any, Field(json_schema_extra={
+            "type": "string", "maxLength": 200, "description": "The repository or project name."})],
+    ) -> CallToolResult:
+        return _result(brief.get_project_brief(token_provider(), project, client=client_provider()))
 
     @server.tool(description=TIMELINE_DESCRIPTION)
     def get_timeline(
