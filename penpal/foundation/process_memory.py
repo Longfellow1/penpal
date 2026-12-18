@@ -19,6 +19,7 @@ import sys
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
+from time import monotonic
 
 # A healthy daemon stays well under 300 MB. These leave room for a large first import.
 MEMORY_WARN_MB = 800
@@ -102,12 +103,19 @@ class MemoryGuard:
         *,
         interval_sec: float = MEMORY_SAMPLE_INTERVAL_SEC,
         limit_mb: int = MEMORY_RESTART_MB,
-        restarted_recently: bool = False,
+        restarted_at: str | None = None,
+        wall_now: datetime | None = None,
+        monotonic_now: float | None = None,
     ) -> None:
         self._sampler = sampler
         self._interval = interval_sec
         self._limit = limit_mb
-        self._hold = restarted_recently
+        age = seconds_since(restarted_at, wall_now)
+        self._hold_until = None
+        if age is not None and 0 <= age < MEMORY_RESTART_COOLDOWN_SEC:
+            # Read wall time only once. A clock change after startup must not move this deadline.
+            start = monotonic() if monotonic_now is None else monotonic_now
+            self._hold_until = start + MEMORY_RESTART_COOLDOWN_SEC - age
         self._next_at: float | None = None
         self._over = 0
         self.last_mb: int | None = None
@@ -118,11 +126,14 @@ class MemoryGuard:
         self._next_at = now_mono + self._interval
         mb = self._sampler()
         self.last_mb = mb
+        if self._hold_until is not None and now_mono < self._hold_until:
+            self._over = 0
+            return None
         if not over_restart_limit(mb, self._limit):
             self._over = 0
             return None
         self._over += 1
-        if self._hold or self._over < MEMORY_RESTART_SAMPLES:
+        if self._over < MEMORY_RESTART_SAMPLES:
             return None
         return mb
 

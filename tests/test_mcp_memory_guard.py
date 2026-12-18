@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import datetime, timezone
 
 import anyio
 import pytest
@@ -58,7 +59,7 @@ def exec_calls(monkeypatch):
 def _stdin(read_fd, samples, *, restarted_recently=False):
     values = iter(samples)
     guard = pm.MemoryGuard(sampler=lambda: next(values, samples[-1]), interval_sec=0,
-                           restarted_recently=restarted_recently)
+                           restarted_at=datetime.now(timezone.utc).isoformat() if restarted_recently else None)
     tracker = transport._RequestTracker()
     stdin = transport._IdentityAwareStdin(_Watcher(), tracker, {"generation": 3}, memory_guard=guard)
     stdin.fd = read_fd

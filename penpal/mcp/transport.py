@@ -18,7 +18,7 @@ from mcp.shared.message import SessionMessage
 from mcp.types import JSONRPCError, JSONRPCMessage, JSONRPCRequest, JSONRPCResponse
 
 from penpal.config import Config
-from penpal.foundation.process_memory import MemoryGuard, restarted_recently
+from penpal.foundation.process_memory import MemoryGuard
 from penpal.foundation.runtime_identity import IdentityWatcher, RuntimeIdentity
 from penpal.runtime.evaluate import current_identity, loaded_identity
 from penpal.runtime.process import current_exec_command, exec_self
@@ -249,7 +249,7 @@ async def _serve_async(
     handoff["tool_signature"] = current_signature
     stdin = _IdentityAwareStdin(
         IdentityWatcher(start_identity, lambda: current_identity(config)), tracker, handoff,
-        memory_guard=MemoryGuard(restarted_recently=restarted_recently(handoff.get("memory_restarted_at"))),
+        memory_guard=MemoryGuard(restarted_at=handoff.get("memory_restarted_at")),
     )
     stdout = _FlushAwareStdout(tracker)
     async with stdio_server(stdin=stdin, stdout=stdout) as (read_stream, write_stream):
