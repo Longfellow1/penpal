@@ -3,11 +3,17 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from penpal.foundation.runtime_values import (
+    CURRENT_RECORD_FORMAT_VERSION as CURRENT_RECORD_FORMAT_VERSION,
+    Component as Component,
+    Progress as Progress,
+    RuntimeRecord as RuntimeRecord,
+    utc_now as utc_now,
+)
 from penpal.utils.paths import get_daemon_record_path
 
 
@@ -19,54 +25,6 @@ def _interval_from_env() -> float:
 
 
 RECORD_WRITE_INTERVAL_SEC = _interval_from_env()
-
-COMPONENT_STATES = frozenset({
-    "running", "idle", "gave_up", "missing_permission", "storage_error", "disabled",
-})
-CURRENT_RECORD_FORMAT_VERSION = 2
-
-
-@dataclass(frozen=True)
-class Progress:
-    seq: int
-    last_done_at: str
-
-
-@dataclass(frozen=True)
-class Component:
-    state: str
-    detail: str = ""
-
-    def __post_init__(self) -> None:
-        if self.state not in COMPONENT_STATES:
-            raise ValueError(f"invalid runtime component state: {self.state}")
-
-
-@dataclass(frozen=True)
-class RuntimeRecord:
-    generation: str
-    pid: int
-    process_start_time: str
-    version: str
-    code_fingerprint: str
-    started_at: str
-    written_at: str
-    progress: dict[str, Progress] = field(default_factory=dict)
-    components: dict[str, Component] = field(default_factory=dict)
-    config_fingerprint: str = "unknown"
-    database_schema_version: int = 0
-    record_format_version: int = CURRENT_RECORD_FORMAT_VERSION
-    # Optional, written by the daemon about itself; records without them read as 0 / "".
-    resident_mb: int = 0
-    memory_restarted_at: str = ""
-    memory_restarted_mb: int = 0
-    mcp_processes: int = 0
-    mcp_resident_mb: int = 0
-
-
-def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
 
 def _non_negative_int(value: Any) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
