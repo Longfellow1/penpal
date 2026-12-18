@@ -29,7 +29,7 @@ from penpal.foundation.app_bundle import (
     find_installed_app,
     is_our_bundle as _is_ours,
 )
-from penpal.foundation.runtime_launchd import LAUNCHCTL_TIMEOUT_SEC
+from penpal.foundation.runtime_values import LAUNCHCTL_TIMEOUT_SEC
 from penpal.runtime.control import load_job, unload_job
 
 from penpal.utils.paths import get_apps_dir, get_launchd_agents_dir, get_launcher_stamp_path

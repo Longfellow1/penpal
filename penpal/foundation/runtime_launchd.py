@@ -8,13 +8,11 @@ import sys
 import ctypes
 from typing import Callable
 
+from penpal.foundation.runtime_values import LAUNCHCTL_TIMEOUT_SEC as LAUNCHCTL_TIMEOUT_SEC
 from penpal.utils.paths import get_launchd_daemon_plist_path
 
 _PID_RE = re.compile(r"\bpid\s*=\s*(\d+)", re.IGNORECASE)
 _LAST_EXIT_RE = re.compile(r"\blast exit code\s*=\s*(-?\d+)", re.IGNORECASE)
-# Every launchctl call is bounded: launchctl can block indefinitely on a job whose program vanished
-# (observed: kickstart of a healthcheck still pointing at a deleted Homebrew keg).
-LAUNCHCTL_TIMEOUT_SEC = 15.0
 
 
 def run_launchctl(command: list[str], **kwargs):
