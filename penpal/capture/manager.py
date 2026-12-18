@@ -17,7 +17,7 @@ from penpal.capture.fusion import CaptureFusionEngine
 from penpal.capture.manager_events import _derive_speaker as _derive_speaker
 from penpal.capture.policy import PolicyEngine
 from penpal.config import Config
-from penpal.foundation.runtime_record import Component, Progress, RuntimeRecord
+from penpal.foundation.runtime_values import Component, Progress, RuntimeRecord
 from penpal.store.models import RawEvent
 
 
