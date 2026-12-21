@@ -92,3 +92,6 @@ def test_schema_requires_keywords_and_describes_the_contract(token) -> None:
     for must in ("keywords", "Chinese and English", "time_range", "zsh_history", "retry", "签证"):
         assert must in tool.description
     assert "keywords" in server.instructions and "retry" in server.instructions
+    for description in (tool.description, server.instructions):
+        assert "by keyword coverage" in description
+        assert "best matching user-confirmed memory" in description
