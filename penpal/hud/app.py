@@ -11,7 +11,6 @@ import os
 import signal
 import sys
 import threading
-import time
 import uuid
 
 import AppKit
@@ -29,7 +28,7 @@ from WebKit import (
 from penpal.capabilities.store import load_states as load_capability_states
 from penpal.config import Config
 from penpal.i18n import T
-from penpal.hud.approval_window import ApprovalWindowController, safe_pending_candidate_count
+from penpal.hud.approval_window import ApprovalWindowController
 from penpal.hud.controller import BackgroundScan, HudController, HudModelWorker
 from penpal.hud.render import HUD_HEIGHT, HUD_WIDTH, build_html
 from penpal.hud.reload import HUDReloader, hud_exec_command
@@ -45,8 +44,6 @@ logger = logging.getLogger(__name__)
 
 REFRESH_SEC = 15.0
 SIGNAL_WAKE_SEC = 0.5
-# Counting pending candidates walks the home directory (~18 s); the count rarely changes.
-PENDING_COUNT_SEC = 600.0
 MESSAGE_HANDLER_NAME = "penpal"
 BADGE_COLORS = {"red": (0.77, 0.28, 0.23), "amber": (0.78, 0.54, 0.16)}
 
@@ -124,10 +121,7 @@ class PenpalHUDApp(NSObject):
             quit_hud=self._quit_hud,
             on_language_changed=lambda: AppHelper.callAfter(self._on_language_changed),
         )
-        self.pending_count = 0
-        self.pending_count_error = None
         self.approval_window = None
-        self._pending_count_last_sync = 0.0
         self._message_handler = MessageHandler.alloc().initWithShell_(self)
 
         self.status_item = AppKit.NSStatusBar.systemStatusBar().statusItemWithLength_(AppKit.NSVariableStatusItemLength)
@@ -163,8 +157,6 @@ class PenpalHUDApp(NSObject):
         self._record_main_thread_tick()
         self._worker.refresh(fresh=True)
         self._worker.submit(self._read_browser_automation_guide, self._show_browser_automation_guide)
-        self._pending_count_last_sync = time.monotonic()
-        self._scan.run("pending_count", self._read_pending_count, self._apply_pending_count)
         return self
 
     # ── WebView ─────────────────────────────────────────────────────────────
@@ -331,7 +323,6 @@ class PenpalHUDApp(NSObject):
     @objc.python_method
     def _on_language_changed(self) -> None:
         self._setup_status_menu()
-        self._refresh_approval_menu_item()
         if self.approval_window is not None:
             self.approval_window.refresh_language()
 
@@ -349,7 +340,6 @@ class PenpalHUDApp(NSObject):
     @objc.IBAction
     def togglePopover_(self, sender):
         if self._is_secondary_click():
-            self._refresh_approval_menu_item()
             if getattr(self, "status_menu", None) is not None and hasattr(self.status_item, "popUpStatusItemMenu_"):
                 self.status_item.popUpStatusItemMenu_(self.status_menu)
             return
@@ -367,7 +357,6 @@ class PenpalHUDApp(NSObject):
 
     def pollSignals_(self, _timer):
         self._record_main_thread_tick()
-        self._sync_pending_count()
         self._worker.refresh(fresh=True)
 
     def reloadAfterTimer_(self, _sender):
@@ -387,8 +376,9 @@ class PenpalHUDApp(NSObject):
     @objc.python_method
     def _setup_status_menu(self) -> None:
         self.status_menu = AppKit.NSMenu.alloc().init()
-        self.approval_menu_item = self._menu_item(T("候选审批", "Candidate Approval"), self.openApprovalWindow_)
-        self.status_menu.addItem_(self.approval_menu_item)
+        # Discovery walks the home directory. This command is always available;
+        # do not scan in the background just to display a menu count.
+        self.status_menu.addItem_(self._menu_item(T("候选审批", "Candidate Approval"), self.openApprovalWindow_))
         self.status_menu.addItem_(AppKit.NSMenuItem.separatorItem())
         self.status_menu.addItem_(self._menu_item(T("重新检测", "Recheck"), self.recheckHealth_))
         self.status_menu.addItem_(self._menu_item(T("重启后台服务", "Restart Background Service"), self.restartDaemon_))
@@ -401,40 +391,6 @@ class PenpalHUDApp(NSObject):
         return item
 
     @objc.python_method
-    def _sync_pending_count(self) -> None:
-        now = time.monotonic()
-        if now - self._pending_count_last_sync < PENDING_COUNT_SEC:
-            return
-        self._pending_count_last_sync = now
-        self._scan.run("pending_count", self._read_pending_count, self._apply_pending_count)
-
-    @objc.python_method
-    def _read_pending_count(self):
-        return safe_pending_candidate_count()
-
-    @objc.python_method
-    def _apply_pending_count(self, result) -> None:
-        count, error = result
-        self.pending_count_error = error
-        if count is not None:
-            self.pending_count = int(count)
-        self._refresh_approval_menu_item()
-
-    @objc.python_method
-    def _refresh_approval_menu_item(self) -> None:
-        item = getattr(self, "approval_menu_item", None)
-        if item is None:
-            return
-        base_title = T("候选审批", "Candidate Approval")
-        if self.pending_count_error:
-            item.setTitle_(f"{base_title} (?)")
-            item.setEnabled_(True)
-            return
-        count = max(int(self.pending_count), 0)
-        item.setTitle_(f"{base_title} ({count})" if count else base_title)
-        item.setEnabled_(count > 0)
-
-    @objc.python_method
     def _is_secondary_click(self) -> bool:
         if not hasattr(AppKit.NSApp, "currentEvent"):
             return False
@@ -445,26 +401,6 @@ class PenpalHUDApp(NSObject):
 
     @objc.IBAction
     def openApprovalWindow_(self, _sender):
-        if self.pending_count_error:
-            self._queue_pending_count_for_approval()
-            return
-        self._show_approval_window()
-
-    @objc.python_method
-    def _queue_pending_count_for_approval(self) -> None:
-        self._pending_count_last_sync = time.monotonic()
-        self._scan.run("pending_count", self._read_pending_count, self._after_pending_count_for_approval)
-
-    @objc.python_method
-    def _after_pending_count_for_approval(self, result) -> None:
-        self._apply_pending_count(result)
-        if self.pending_count_error:
-            alert = AppKit.NSAlert.alloc().init()
-            alert.setMessageText_(T("候选审批读取失败", "Failed to Read Candidate Approvals"))
-            alert.setInformativeText_(self.pending_count_error)
-            alert.addButtonWithTitle_("OK")
-            alert.runModal()
-            return
         self._show_approval_window()
 
     @objc.python_method
@@ -473,7 +409,6 @@ class PenpalHUDApp(NSObject):
             self.approval_window = ApprovalWindowController.alloc().initWithStore_(None)
             self.approval_window.run_scan = self._scan.run
         self.approval_window.showWindow_(None)
-        self._pending_count_last_sync = 0.0
 
     @objc.IBAction
     def recheckHealth_(self, _sender):
