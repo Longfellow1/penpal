@@ -44,6 +44,24 @@ A portable identity is not a SQLite rowid, transient local `evd_...` identifier,
 | Which decision is current? | Explicitly evidenced replacement and late import of an older statement. | Preserve both, respect evidenced validity rather than ingestion order. |
 | Find a document decision | Same file basename in two repos, another inaccessible source. | Keep distinct canonical identities, require clarification where necessary; do not reveal inaccessible matches or counts. |
 
+### Refinement: layered context reconstruction (source frame → logical context → task episode)
+
+A single verified request/reply edge and a complete task episode are different units. In actual archived-agent traces, one request may be followed by many intermediate planner/tool/system steps before the answer, and the source's step number need not be a strictly increasing identity. The bounded strict-adjacency diagnostic on the frozen missed cases yielded no qualifying recovery signal. This invalidates the narrow direct-adjacency hypothesis, not the idea of event evidence. Do not loosen its gap to force a positive result.
+
+| Reconstruction level | Inputs and identity | Boundary and result |
+| --- | --- | --- |
+| L0 — atomic record | Stable source instance, native record/revision, observed time, authorized evidence locator | Preserve atomic facts, role and provenance; raw remains canonical. |
+| L1a — source-native interaction frame / trace | Structured user request or native trace/parent ID, ordered source records, adapter-verified roles/stages | Reconstruct a multi-step request/action/observation/reply frame; pending or incomplete if a boundary or result is unverified. Capture structural stage/boundary metadata without turning discarded system/tool content into searchable text. |
+| L1b — logical context | Linked frames with source-native session identity and deterministic order | Separate parallel requests and identity/scope boundaries; a context is not necessarily a task. |
+| L2 — task episode / event evidence | Explicit task/hand-off/artifact/decision correlation across contexts, with supporting records | Typed members in one meaningful, potentially incomplete event; unresolved cross-context association remains a proposal or separate record. Nested/ongoing/parallel events are allowed, not forced into a global cluster. |
+| L3 — versioned assertion | Episode/atomic evidence references and scoped user/host attribution | User or host judgment with review state, evidence, validity and conflicts; do not infer confirmation or completion. |
+
+Hard boundaries (source/actor identity and authorization, explicit independent task/session identifiers, evidence revisions) dominate heuristic candidates (time, linguistic continuation, similar titles). A native file's physical order, stable source record identifier and adapter-defined parent/trace boundary are distinct from wall-clock or cumulative batch numbers. Do not assign durable identity using cumulative session position. If ambiguous, preserve the separate records and mark reconstruction unknown.
+
+**P0b — source-native frame diagnosis, not permission to implement.** After the strict-adjacency no-go, audit source adapter contracts for explicit turn/trace IDs, structural type transitions, physical sequence, and retention of boundaries when non-text steps are excluded from indexing. For each supported adapter determine whether a frame can be deterministically reconstructed without inspecting hidden input to establish a visible relationship. Store only approved structural identity/boundary metadata and authorized evidence references; do not retrospectively guess intent from keywords or make a hidden marker change visible ranks/aggregates. Separate known observed ordering from inferred task membership. No full database or public-tool change in this diagnostic.
+
+Add a reconstruction audit by adapter: records with reliable identity/order/role; eligible frames; ambiguous, unsupported, missing-stage or cut-off frames; stable member order under tie/late/repeated events; explicit cross-context links and false joins. Then separately measure event admission, supporting evidence sufficiency, and agent outcome. These denominators must not silently exclude ineligible inputs or combine session-boundary accuracy with answer accuracy. Before a P0b shadow proposal, freeze a new independent holdout of long/interleaved turns and negative cross-task cases, require zero hard-boundary/privacy failures, and show concrete answer-bearing retrieval signals under fixed budgets. No architecture prototype can bypass #221 stability or #225 review.
+
 ## 4. P0 — bounded evidence diagnostic (read-only)
 
 Before designing persistent event membership, test whether a missing answer has a verified structural source link that provides a genuine retrieval signal.
