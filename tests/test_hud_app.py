@@ -132,6 +132,7 @@ def test_reload_after_timer_relaunch_removes_status_item_and_terminates(shell, m
 
     fake_item = object()
     shell.status_item = fake_item
+    shell._candidate_discovery = types.SimpleNamespace(stop=lambda: True)
     shell._hud_reloader = types.SimpleNamespace(reload=lambda: "relaunch")
 
     monkeypatch.setattr(hud_app, "_remove_status_item", lambda item: removed.append(item))
@@ -150,6 +151,7 @@ def test_reload_after_timer_exec_does_not_remove_status_item_or_terminate(shell,
 
     fake_item = object()
     shell.status_item = fake_item
+    shell._candidate_discovery = types.SimpleNamespace(stop=lambda: True)
     shell._hud_reloader = types.SimpleNamespace(reload=lambda: "exec")
 
     monkeypatch.setattr(hud_app, "_remove_status_item", lambda item: removed.append(item))
@@ -302,21 +304,28 @@ class _Scan:
         return True
 
 
-def test_pending_count_runs_on_the_scan_lane_every_ten_minutes(shell, monkeypatch):
-    # The count walks the home directory; on the model worker it froze the panel once a minute.
+def test_candidate_discovery_runs_on_the_scan_lane_every_ten_minutes(shell):
+    from penpal.hud.candidate_discovery import CandidateDiscovery, ScanResult
+
     shell._scan = _Scan()
-    shell._pending_count_last_sync = 0.0
-    now = [10_000.0]
-    monkeypatch.setattr(hud_app.time, "monotonic", lambda: now[0])
-
-    shell._sync_pending_count()
-    assert [key for key, _, _ in shell._scan.runs] == ["pending_count"]
+    now = [1000.0]
+    shell._candidate_discovery = CandidateDiscovery(
+        shell._scan.run, lambda *_: ScanResult(), lambda: None,
+        clock=lambda: now[0], interval=hud_app.PENDING_COUNT_SEC,
+    )
+    shell._candidate_discovery.poll()
+    assert shell._scan.runs == []
+    now[0] += 30
+    shell._candidate_discovery.poll()
+    assert [key for key, _, _ in shell._scan.runs] == ["candidate_discovery"]
+    assert not shell._candidate_discovery.request()
+    _, task, done = shell._scan.runs[0]
+    done(task())
     assert shell._worker.tasks == []
-
     now[0] += hud_app.PENDING_COUNT_SEC - 1
-    shell._sync_pending_count()
+    shell._candidate_discovery.poll()
     assert len(shell._scan.runs) == 1
     now[0] += 1
-    shell._sync_pending_count()
+    shell._candidate_discovery.poll()
     assert len(shell._scan.runs) == 2
     assert hud_app.PENDING_COUNT_SEC >= 600

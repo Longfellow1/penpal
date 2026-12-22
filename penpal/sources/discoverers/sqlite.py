@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import os
 import sqlite3
 import time
 from pathlib import Path
 from typing import Iterator
 
+from penpal.sources.discovery_budget import entries, partial, walk
 from penpal.sources.discoverers import CandidateSource
 from penpal.foundation.sqlite_rules import is_blocked_sqlite
 from penpal.sources.cleaning.path_filter import is_excluded_path
@@ -45,8 +45,9 @@ def discover_sqlite_candidates(*, exclude_paths: set[str]) -> list[CandidateSour
 
     containers_root = home / "Library" / "Containers"
     if containers_root.exists():
-        for container_dir in containers_root.iterdir():
+        for container_dir in entries(containers_root):
             if time.monotonic() >= deadline:
+                partial()
                 break
             data_root = container_dir / "Data"
             for path in _iter_sqlite_paths(data_root, max_depth=8, deadline=deadline):
@@ -61,8 +62,9 @@ def _iter_sqlite_paths(root: Path, *, max_depth: int, deadline: float) -> Iterat
     if not root.exists():
         return
 
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in walk(root):
         if time.monotonic() >= deadline:
+            partial()
             return
         current_dir = Path(dirpath)
         try:
@@ -74,6 +76,7 @@ def _iter_sqlite_paths(root: Path, *, max_depth: int, deadline: float) -> Iterat
 
         for filename in filenames:
             if time.monotonic() >= deadline:
+                partial()
                 return
             if not filename.lower().endswith(_SQLITE_SUFFIXES):
                 continue

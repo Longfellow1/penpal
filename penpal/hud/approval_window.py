@@ -26,7 +26,7 @@ except Exception:  # pragma: no cover - optional runtime dependency
 
     objc = _ObjCShim()
 
-from penpal.foundation.approval_store import ApprovalStore
+from penpal.foundation.approval_store import ApprovalConflict, ApprovalStore
 from penpal.i18n import T
 from penpal.sources.discoverers import CandidateSource, discover_all_candidates
 from penpal.sources.registry import discover_all
@@ -93,9 +93,11 @@ def list_pending_candidates(
     *,
     approval_store: ApprovalStore | None = None,
     discover_all_fn: Callable[[], dict[str, list[Any]]] = discover_all,
+    strict_approvals: bool = False,
     discover_candidates_fn: Callable[[set[str]], dict[str, list[CandidateSource]]] = discover_all_candidates,
 ) -> list[PendingCandidateRow]:
     store = approval_store or ApprovalStore()
+    decided = store.decided_ids(strict=strict_approvals)
     discovered = discover_all_fn()
     excluded = {
         str(getattr(instance, "locator", "") or "").strip()
@@ -108,7 +110,7 @@ def list_pending_candidates(
     rows: list[PendingCandidateRow] = []
     for candidate in candidates:
         candidate_id = store.candidate_id(candidate)
-        if store.status(candidate_id) != "unknown":
+        if candidate_id in decided:
             continue
         rows.append(PendingCandidateRow(candidate_id=candidate_id, candidate=candidate))
     return rows
@@ -170,7 +172,7 @@ class ApprovalDataController:
         row = self.row_at(index)
         if row is None:
             return False
-        self._store.approve(row.candidate, note=note)
+        self._store.approve(row.candidate, note=note, only_pending=True)
         self.rows = [item for pos, item in enumerate(self.rows) if pos != index]
         return True
 
@@ -178,7 +180,7 @@ class ApprovalDataController:
         row = self.row_at(index)
         if row is None:
             return False
-        self._store.reject(row.candidate, reason=reason)
+        self._store.reject(row.candidate, reason=reason, only_pending=True)
         self.rows = [item for pos, item in enumerate(self.rows) if pos != index]
         return True
 
@@ -196,7 +198,8 @@ if AppKit is not None:
             self.detail_view = None
             self.details_expanded = False
             self.request_discovery = None
-            self.invalidate_discovery = None
+            self.reconcile_discovery = None
+            self.can_decide = None
             self.discovery_state = "unknown"
             return self
 
@@ -353,29 +356,34 @@ if AppKit is not None:
             self._update_summary()
             self._refresh_detail()
 
+        @objc.python_method
+        def _decide(self, action) -> None:
+            if self.can_decide is not None and not self.can_decide():
+                self._update_summary()
+                return
+            index = self._selected_row_index()
+            try:
+                changed = action(index)
+            except ApprovalConflict:
+                if self.reconcile_discovery is not None:
+                    self.reconcile_discovery()
+                self.summary_label.setStringValue_(T("候选已被处理，列表已更新", "Candidate already decided; list updated"))
+                return
+            except (OSError, ValueError):
+                self.summary_label.setStringValue_(T("无法保存审批，请重试", "Could not save approval; retry"))
+                return
+            if changed:
+                if self.reconcile_discovery is not None:
+                    self.reconcile_discovery()
+                self._after_action(index)
+
         @objc.IBAction
         def approveSelected_(self, _sender):
-            index = self._selected_row_index()
-            row = self.data.row_at(index)
-            if self.invalidate_discovery is not None and self.discovery_state != "fresh":
-                return
-            if not self.data.approve_at(index):
-                return
-            if self.invalidate_discovery is not None and row is not None:
-                self.invalidate_discovery(remove_id=row.candidate_id)
-            self._after_action(index)
+            self._decide(self.data.approve_at)
 
         @objc.IBAction
         def rejectSelected_(self, _sender):
-            index = self._selected_row_index()
-            row = self.data.row_at(index)
-            if self.invalidate_discovery is not None and self.discovery_state != "fresh":
-                return
-            if not self.data.reject_at(index):
-                return
-            if self.invalidate_discovery is not None and row is not None:
-                self.invalidate_discovery(remove_id=row.candidate_id)
-            self._after_action(index)
+            self._decide(self.data.reject_at)
 
         @objc.IBAction
         def skipSelected_(self, _sender):

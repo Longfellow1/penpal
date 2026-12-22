@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import hashlib
+import os
 import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -30,6 +33,10 @@ class ApprovalRecord:
     note: str = ""
 
 
+class ApprovalConflict(RuntimeError):
+    """The candidate no longer has an undecided approval state."""
+
+
 class ApprovalStore:
     def __init__(self, path: Path | None = None):
         if path is not None:
@@ -54,9 +61,16 @@ class ApprovalStore:
             return "rejected"
         return "unknown"
 
-    def approve(self, candidate: _CandidateSource, *, note: str = "") -> ApprovalRecord:
-        payload = self._load_payload()
+    def approve(self, candidate: _CandidateSource, *, note: str = "",
+                only_pending: bool = False) -> ApprovalRecord:
+        with self._write_lock():
+            return self._approve(candidate, note=note, only_pending=only_pending)
+
+    def _approve(self, candidate: _CandidateSource, *, note: str, only_pending: bool) -> ApprovalRecord:
+        payload = self._load_payload(strict=True)
         candidate_key = self.candidate_id(candidate)
+        if only_pending and (candidate_key in payload["approved"] or candidate_key in payload["rejected"]):
+            raise ApprovalConflict("Candidate already decided")
         now = datetime.now(timezone.utc)
 
         payload["approved"][candidate_key] = {
@@ -81,9 +95,16 @@ class ApprovalStore:
             note=note,
         )
 
-    def reject(self, candidate: _CandidateSource, *, reason: str = "user_choice") -> ApprovalRecord:
-        payload = self._load_payload()
+    def reject(self, candidate: _CandidateSource, *, reason: str = "user_choice",
+                only_pending: bool = False) -> ApprovalRecord:
+        with self._write_lock():
+            return self._reject(candidate, reason=reason, only_pending=only_pending)
+
+    def _reject(self, candidate: _CandidateSource, *, reason: str, only_pending: bool) -> ApprovalRecord:
+        payload = self._load_payload(strict=True)
         candidate_key = self.candidate_id(candidate)
+        if only_pending and (candidate_key in payload["approved"] or candidate_key in payload["rejected"]):
+            raise ApprovalConflict("Candidate already decided")
         now = datetime.now(timezone.utc)
 
         payload["rejected"][candidate_key] = {
@@ -109,7 +130,11 @@ class ApprovalStore:
         )
 
     def unset(self, candidate_id: str) -> None:
-        payload = self._load_payload()
+        with self._write_lock():
+            self._unset(candidate_id)
+
+    def _unset(self, candidate_id: str) -> None:
+        payload = self._load_payload(strict=True)
         candidate_key = candidate_id.strip().lower()
         removed = payload["approved"].pop(candidate_key, None)
         removed = payload["rejected"].pop(candidate_key, None) or removed
@@ -150,21 +175,41 @@ class ApprovalStore:
             )
         return records
 
-    def _load_payload(self) -> dict[str, dict[str, Any] | int]:
-        if not self.path.exists():
-            return _empty_payload()
+    def decided_ids(self, *, strict: bool = False) -> set[str]:
+        payload = self._load_payload(strict=strict)
+        return set(payload["approved"]) | set(payload["rejected"])
 
+    @contextmanager
+    def _write_lock(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock = self.path.with_name(self.path.name + ".lock")
+        fd = os.open(lock, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+        finally:
+            os.close(fd)
+
+    def _load_payload(self, *, strict: bool = False) -> dict[str, dict[str, Any] | int]:
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except FileNotFoundError:
+            return _empty_payload()
+        except (OSError, ValueError):
+            if strict:
+                raise
             return _empty_payload()
 
         if not isinstance(raw, dict):
+            if strict:
+                raise ValueError("Invalid approval store")
             return _empty_payload()
-
         approved = raw.get("approved")
         rejected = raw.get("rejected")
         version = raw.get("version", 1)
+        if strict and (not isinstance(approved, dict) or not isinstance(rejected, dict)
+                       or any(not isinstance(v, dict) for v in (*approved.values(), *rejected.values()))):
+            raise ValueError("Invalid approval store")
 
         return {
             "version": 1 if not isinstance(version, int) else version,

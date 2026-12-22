@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
+from penpal.sources.discovery_budget import walk
 from penpal.sources.discoverers import CandidateSource
 from penpal.sources.cleaning.path_filter import is_excluded_path
 from penpal.sources.types import classify_fields, confidence_from_categories
@@ -22,7 +22,7 @@ def discover_json_files_candidates(*, exclude_paths: set[str]) -> list[Candidate
         return []
 
     candidates: list[CandidateSource] = []
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in walk(root):
         current = Path(dirpath)
         try:
             depth = len(current.relative_to(root).parts)

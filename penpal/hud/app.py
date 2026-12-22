@@ -29,6 +29,7 @@ from WebKit import (
 from penpal.capabilities.store import load_states as load_capability_states
 from penpal.config import Config
 from penpal.i18n import T
+from penpal.foundation.approval_store import ApprovalStore
 from penpal.hud.approval_window import ApprovalWindowController
 from penpal.hud.candidate_discovery import CandidateDiscovery
 from penpal.hud.discovery_worker import discover_bounded, discovery_fingerprint
@@ -376,6 +377,11 @@ class PenpalHUDApp(NSObject):
         """Reload on the next run-loop turn, after the timer callback has returned: relaunch (quit here) or exec in place."""
         if self._hud_reloader is None:
             return
+        if not self._candidate_discovery.stop():
+            self.performSelector_withObject_afterDelay_(
+                objc.selector(self.reloadAfterTimer_, signature=b"v@:@"), None, 0.25
+            )
+            return
         action = self._hud_reloader.reload()
         if action == "relaunch":
             item = getattr(self, "status_item", None)
@@ -434,12 +440,20 @@ class PenpalHUDApp(NSObject):
             return False
         return int(event.type()) in {int(getattr(AppKit, "NSEventTypeRightMouseUp", -1)), int(getattr(AppKit, "NSEventTypeRightMouseDown", -2))}
 
+    @objc.python_method
+    def _reconcile_candidate_decisions(self) -> None:
+        try:
+            self._candidate_discovery.reconcile_decisions(lambda: ApprovalStore().decided_ids(strict=True))
+        except (OSError, ValueError):
+            self._candidate_discovery.invalidate()
+
     @objc.IBAction
     def openApprovalWindow_(self, _sender):
         if self.approval_window is None:
             self.approval_window = ApprovalWindowController.alloc().initWithStore_(None)
             self.approval_window.request_discovery = self._candidate_discovery.request
-            self.approval_window.invalidate_discovery = self._candidate_discovery.invalidate
+            self.approval_window.reconcile_discovery = self._reconcile_candidate_decisions
+            self.approval_window.can_decide = self._candidate_discovery.can_decide
         self.approval_window.apply_discovery(self._candidate_discovery)
         self.approval_window.showWindow_(None)
 

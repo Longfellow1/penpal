@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
+from penpal.sources.discovery_budget import active, walk
 from penpal.sources.types import MAX_INTENT_CHARS, DataSource, DataSourceInstance, SemanticEvent
 from penpal.utils.logging import get_logger
 
@@ -225,6 +226,16 @@ class GitLogSource(DataSource):
         return roots
 
     def _find_repos(self, root: Path) -> list[Path]:
+        if active():
+            repos = []
+            for dirpath, dirs, _ in walk(root):
+                parent = Path(dirpath)
+                depth = len(parent.relative_to(root).parts)
+                if depth < 4 and ".git" in dirs:
+                    repos.append(parent.resolve())
+                if depth >= 4:
+                    dirs.clear()
+            return repos
         cmd = [
             "find",
             str(root),
