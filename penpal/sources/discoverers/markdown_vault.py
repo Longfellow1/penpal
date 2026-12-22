@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from penpal.sources.cleaning.path_filter import is_excluded_path
-from penpal.sources.discovery_budget import active, entries, walk
 from penpal.sources.discoverers import CandidateSource
 from penpal.sources.types import ContentShape
 
@@ -76,7 +76,7 @@ def _discover_dense_markdown_dirs() -> list[Path]:
         return []
 
     dirs: list[Path] = []
-    for child in entries(home):
+    for child in home.iterdir():
         if not child.is_dir():
             continue
         if child.name.startswith("."):
@@ -89,7 +89,7 @@ def _discover_dense_markdown_dirs() -> list[Path]:
 
 def _scan_for_dense_dirs(base: Path, *, root: Path) -> list[Path]:
     hits: list[Path] = []
-    for dirpath, dirnames, filenames in walk(base):
+    for dirpath, dirnames, filenames in os.walk(base):
         current = Path(dirpath)
         try:
             depth = len(current.relative_to(root).parts)
@@ -130,21 +130,15 @@ def _candidate_for(
     if _is_excluded(resolved, exclude_paths):
         return None
 
-    if active():
-        md_count = 0
-        for _, dirs, files in walk(resolved):
-            dirs[:] = [name for name in dirs if name != ".obsidian"]
-            md_count += sum(name.endswith(".md") for name in files)
-    else:
-        md_count = sum(".obsidian" not in item.parts for item in resolved.rglob("*.md"))
-    if not md_count:
+    md_files = [item for item in resolved.rglob("*.md") if ".obsidian" not in item.parts]
+    if not md_files:
         return None
 
     return CandidateSource(
         discoverer="markdown_vault",
         path=str(resolved),
         app_hint=app_hint,
-        schema_signature=f"markdown:{md_count}",
+        schema_signature=f"markdown:{len(md_files)}",
         shape=ContentShape.DOCUMENT_FILE.value,
         hint_tables=[],
         hint_fields=[],

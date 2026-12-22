@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
-from penpal.sources.discovery_budget import walk
 from penpal.sources.discoverers import CandidateSource
 from penpal.sources.cleaning.path_filter import is_excluded_path
 
@@ -16,7 +16,7 @@ def discover_leveldb_candidates(*, exclude_paths: set[str]) -> list[CandidateSou
         return []
 
     instances: dict[str, CandidateSource] = {}
-    for dirpath, dirnames, filenames in walk(root):
+    for dirpath, dirnames, filenames in os.walk(root):
         current = Path(dirpath)
         try:
             depth = len(current.relative_to(root).parts)

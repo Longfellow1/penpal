@@ -11,7 +11,6 @@ import os
 import signal
 import sys
 import threading
-import time
 import uuid
 
 import AppKit
@@ -29,10 +28,7 @@ from WebKit import (
 from penpal.capabilities.store import load_states as load_capability_states
 from penpal.config import Config
 from penpal.i18n import T
-from penpal.foundation.approval_store import ApprovalStore
 from penpal.hud.approval_window import ApprovalWindowController
-from penpal.hud.candidate_discovery import CandidateDiscovery
-from penpal.hud.discovery_worker import discover_bounded, discovery_fingerprint
 from penpal.hud.controller import BackgroundScan, HudController, HudModelWorker
 from penpal.hud.render import HUD_HEIGHT, HUD_WIDTH, build_html
 from penpal.hud.reload import HUDReloader, hud_exec_command
@@ -48,7 +44,6 @@ logger = logging.getLogger(__name__)
 
 REFRESH_SEC = 15.0
 SIGNAL_WAKE_SEC = 0.5
-PENDING_COUNT_SEC = 600.0
 MESSAGE_HANDLER_NAME = "penpal"
 BADGE_COLORS = {"red": (0.77, 0.28, 0.23), "amber": (0.78, 0.54, 0.16)}
 
@@ -126,7 +121,6 @@ class PenpalHUDApp(NSObject):
             quit_hud=self._quit_hud,
             on_language_changed=lambda: AppHelper.callAfter(self._on_language_changed),
         )
-        self._candidate_discovery = None
         self.approval_window = None
         self._message_handler = MessageHandler.alloc().initWithShell_(self)
 
@@ -163,11 +157,6 @@ class PenpalHUDApp(NSObject):
         self._record_main_thread_tick()
         self._worker.refresh(fresh=True)
         self._worker.submit(self._read_browser_automation_guide, self._show_browser_automation_guide)
-        self._candidate_discovery = CandidateDiscovery(
-            self._scan.run, discover_bounded, self._refresh_approval_menu_item,
-            interval=PENDING_COUNT_SEC, fingerprint=discovery_fingerprint,
-        )
-        self._refresh_approval_menu_item()
         return self
 
     # ── WebView ─────────────────────────────────────────────────────────────
@@ -334,7 +323,6 @@ class PenpalHUDApp(NSObject):
     @objc.python_method
     def _on_language_changed(self) -> None:
         self._setup_status_menu()
-        self._refresh_approval_menu_item()
         if self.approval_window is not None:
             self.approval_window.refresh_language()
 
@@ -352,7 +340,6 @@ class PenpalHUDApp(NSObject):
     @objc.IBAction
     def togglePopover_(self, sender):
         if self._is_secondary_click():
-            self._refresh_approval_menu_item()
             if getattr(self, "status_menu", None) is not None and hasattr(self.status_item, "popUpStatusItemMenu_"):
                 self.status_item.popUpStatusItemMenu_(self.status_menu)
             return
@@ -370,17 +357,11 @@ class PenpalHUDApp(NSObject):
 
     def pollSignals_(self, _timer):
         self._record_main_thread_tick()
-        self._candidate_discovery.poll()
         self._worker.refresh(fresh=True)
 
     def reloadAfterTimer_(self, _sender):
         """Reload on the next run-loop turn, after the timer callback has returned: relaunch (quit here) or exec in place."""
         if self._hud_reloader is None:
-            return
-        if not self._candidate_discovery.stop():
-            self.performSelector_withObject_afterDelay_(
-                objc.selector(self.reloadAfterTimer_, signature=b"v@:@"), None, 0.25
-            )
             return
         action = self._hud_reloader.reload()
         if action == "relaunch":
@@ -395,8 +376,9 @@ class PenpalHUDApp(NSObject):
     @objc.python_method
     def _setup_status_menu(self) -> None:
         self.status_menu = AppKit.NSMenu.alloc().init()
-        self.approval_menu_item = self._menu_item(T("候选审批", "Candidate Approval"), self.openApprovalWindow_)
-        self.status_menu.addItem_(self.approval_menu_item)
+        # Discovery walks the home directory. This command is always available;
+        # do not scan in the background just to display a menu count.
+        self.status_menu.addItem_(self._menu_item(T("候选审批", "Candidate Approval"), self.openApprovalWindow_))
         self.status_menu.addItem_(AppKit.NSMenuItem.separatorItem())
         self.status_menu.addItem_(self._menu_item(T("重新检测", "Recheck"), self.recheckHealth_))
         self.status_menu.addItem_(self._menu_item(T("重启后台服务", "Restart Background Service"), self.restartDaemon_))
@@ -409,29 +391,6 @@ class PenpalHUDApp(NSObject):
         return item
 
     @objc.python_method
-    def _refresh_approval_menu_item(self) -> None:
-        item = getattr(self, "approval_menu_item", None)
-        if item is None:
-            return
-        title = T("候选审批", "Candidate Approval")
-        discovery = self._candidate_discovery
-        if discovery is None:
-            item.setTitle_(f"{title} (?)")
-        else:
-            if discovery.state == "fresh":
-                suffix = str(len(discovery.rows))
-            elif discovery.state == "pending":
-                suffix = T("扫描中", "Scanning")
-            elif discovery.state == "unknown":
-                suffix = "?"
-            else:
-                suffix = T("待刷新", "Needs refresh")
-            item.setTitle_(f"{title} ({suffix})")
-            if self.approval_window is not None:
-                self.approval_window.apply_discovery(discovery)
-        item.setEnabled_(True)
-
-    @objc.python_method
     def _is_secondary_click(self) -> bool:
         if not hasattr(AppKit.NSApp, "currentEvent"):
             return False
@@ -440,21 +399,15 @@ class PenpalHUDApp(NSObject):
             return False
         return int(event.type()) in {int(getattr(AppKit, "NSEventTypeRightMouseUp", -1)), int(getattr(AppKit, "NSEventTypeRightMouseDown", -2))}
 
-    @objc.python_method
-    def _reconcile_candidate_decisions(self) -> None:
-        try:
-            self._candidate_discovery.reconcile_decisions(lambda: ApprovalStore().decided_ids(strict=True))
-        except (OSError, ValueError):
-            self._candidate_discovery.invalidate()
-
     @objc.IBAction
     def openApprovalWindow_(self, _sender):
+        self._show_approval_window()
+
+    @objc.python_method
+    def _show_approval_window(self) -> None:
         if self.approval_window is None:
             self.approval_window = ApprovalWindowController.alloc().initWithStore_(None)
-            self.approval_window.request_discovery = self._candidate_discovery.request
-            self.approval_window.reconcile_discovery = self._reconcile_candidate_decisions
-            self.approval_window.can_decide = self._candidate_discovery.can_decide
-        self.approval_window.apply_discovery(self._candidate_discovery)
+            self.approval_window.run_scan = self._scan.run
         self.approval_window.showWindow_(None)
 
     @objc.IBAction

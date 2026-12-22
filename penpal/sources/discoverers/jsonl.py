@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Iterator
 
-from penpal.sources.discovery_budget import entries, walk
 from penpal.sources.discoverers import CandidateSource
 from penpal.sources.cleaning.path_filter import is_excluded_path
 from penpal.sources.types import classify_fields, confidence_from_categories
@@ -23,7 +23,7 @@ def discover_jsonl_candidates(*, exclude_paths: set[str]) -> list[CandidateSourc
         (home / ".local", 4),
     ]
 
-    for child in entries(home) if home.exists() else []:
+    for child in home.iterdir() if home.exists() else []:
         if not child.is_dir() or not child.name.startswith("."):
             continue
         if child.name in _EXCLUDED_DIRS:
@@ -50,7 +50,7 @@ def _iter_jsonl_paths(root: Path, *, max_depth: int) -> Iterator[Path]:
     if not root.exists():
         return
 
-    for dirpath, dirnames, filenames in walk(root):
+    for dirpath, dirnames, filenames in os.walk(root):
         current_dir = Path(dirpath)
         try:
             depth = len(current_dir.relative_to(root).parts)

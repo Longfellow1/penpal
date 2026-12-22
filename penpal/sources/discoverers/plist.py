@@ -3,7 +3,6 @@ from __future__ import annotations
 import plistlib
 from pathlib import Path
 
-from penpal.sources.discovery_budget import active, entries
 from penpal.sources.discoverers import CandidateSource
 from penpal.sources.cleaning.path_filter import is_excluded_path
 
@@ -17,8 +16,7 @@ def discover_plist_candidates(*, exclude_paths: set[str]) -> list[CandidateSourc
         return []
 
     candidates: list[CandidateSource] = []
-    matches = (path for path in entries(pref_dir) if path.name.endswith(".plist")) if active() else pref_dir.glob("*.plist")
-    for path in sorted(matches):
+    for path in sorted(pref_dir.glob("*.plist")):
         resolved = path.expanduser().resolve(strict=False)
         excluded, _ = is_excluded_path(resolved)
         if excluded:
