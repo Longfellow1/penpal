@@ -117,13 +117,15 @@ def get_source(name: str) -> DataSource | None:
     return _PLUGINS.get(name)
 
 
-def discover_all(source: str | None = None) -> dict[str, list[DataSourceInstance]]:
+def discover_all(source: str | None = None, *, strict: bool = False) -> dict[str, list[DataSourceInstance]]:
     selected = _select_sources(source)
     discovered: dict[str, list[DataSourceInstance]] = {}
     for plugin in selected:
         try:
             discovered[plugin.name] = plugin.discover()
-        except Exception as exc:  # pragma: no cover - defensive
+        except Exception as exc:
+            if strict:
+                raise  # pragma: no cover - defensive
             LOGGER.warning("discover failed for %s: %s", plugin.name, exc)
             discovered[plugin.name] = []
     return discovered

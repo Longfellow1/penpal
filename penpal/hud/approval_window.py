@@ -195,7 +195,9 @@ if AppKit is not None:
             self.summary_label = None
             self.detail_view = None
             self.details_expanded = False
-            self.run_scan = None  # set by the HUD: runs discovery off the main thread
+            self.request_discovery = None
+            self.invalidate_discovery = None
+            self.discovery_state = "unknown"
             return self
 
         def ensure_window(self) -> None:
@@ -302,6 +304,16 @@ if AppKit is not None:
         def _update_summary(self) -> None:
             if self.summary_label is None:
                 return
+            if self.request_discovery is not None and self.discovery_state != "fresh":
+                messages = {
+                    "unknown": T("尚未扫描候选", "Candidates not scanned yet"),
+                    "pending": T("正在扫描候选…", "Scanning candidates…"),
+                    "stale": T("候选列表待刷新", "Candidate list needs refresh"),
+                    "deferred": T("扫描已推迟，请稍后刷新", "Scan deferred; refresh later"),
+                    "error": T("扫描失败，请重试", "Scan failed; retry"),
+                }
+                self.summary_label.setStringValue_(messages[self.discovery_state])
+                return
             if self.data.last_error:
                 self.summary_label.setStringValue_(
                     T("候选读取失败: {err}", "Failed to read candidates: {err}").format(err=self.data.last_error)
@@ -313,13 +325,21 @@ if AppKit is not None:
 
         @objc.IBAction
         def reloadRows_(self, _sender):
-            if self.run_scan is None:
+            if self.request_discovery is None:
                 self.data.reload()
                 self._show_rows()
-                return
-            if self.summary_label is not None:
-                self.summary_label.setStringValue_(T("正在读取候选…", "Loading candidates…"))
-            self.run_scan("approval_rows", self.data.load, lambda loaded: (self.data.apply(loaded), self._show_rows()))
+            else:
+                self.request_discovery()
+
+        @objc.python_method
+        def apply_discovery(self, discovery) -> None:
+            self.discovery_state = discovery.state
+            new_rows = list(discovery.rows)
+            if self.data.rows != new_rows:
+                self.data.apply((new_rows, None))
+                self._show_rows()
+            else:
+                self._update_summary()
 
         @objc.python_method
         def _show_rows(self) -> None:
@@ -336,15 +356,25 @@ if AppKit is not None:
         @objc.IBAction
         def approveSelected_(self, _sender):
             index = self._selected_row_index()
+            row = self.data.row_at(index)
+            if self.invalidate_discovery is not None and self.discovery_state != "fresh":
+                return
             if not self.data.approve_at(index):
                 return
+            if self.invalidate_discovery is not None and row is not None:
+                self.invalidate_discovery(remove_id=row.candidate_id)
             self._after_action(index)
 
         @objc.IBAction
         def rejectSelected_(self, _sender):
             index = self._selected_row_index()
+            row = self.data.row_at(index)
+            if self.invalidate_discovery is not None and self.discovery_state != "fresh":
+                return
             if not self.data.reject_at(index):
                 return
+            if self.invalidate_discovery is not None and row is not None:
+                self.invalidate_discovery(remove_id=row.candidate_id)
             self._after_action(index)
 
         @objc.IBAction
