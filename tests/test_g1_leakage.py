@@ -69,6 +69,7 @@ G1_COVERED_RESPONSE_FIELDS = {
     "truncated",
     "coverage", "coverage.partial", "coverage.note", "coverage.time_range",
     "coverage.time_range.start", "coverage.time_range.end", "coverage.buckets", "coverage.sources",
+    "coverage.capture_completeness", "coverage.by_source_basis", "coverage.source_health_scope",
     # M2-2: per-source span inside the grant (names / times of in-scope sources only; NO excluded counts)
     "recorded",  # rate_result: {"status": "ok", "recorded": true}
     # issue #22: in-grant sources that could not be read (fixed reason enum; names inside the grant only)

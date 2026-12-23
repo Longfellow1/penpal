@@ -83,7 +83,7 @@ def test_out_of_scope_source_never_named_and_nothing_counted(db) -> None:
         assert "excluded" not in text
         assert set(resp["coverage"]) == {
             "partial", "note", "time_range", "buckets", "sources", "by_source", "unavailable_sources",
-            "capture_completeness", "by_source_basis",
+            "capture_completeness", "by_source_basis", "source_health_scope",
         }
 
 
@@ -122,3 +122,34 @@ def test_failed_coverage_cannot_imply_complete_capture(db, monkeypatch):
     assert coverage["partial"] is True
     assert coverage["capture_completeness"] == "unknown"
     assert "private error" not in json.dumps(coverage)
+
+
+def test_registered_hidden_source_health_does_not_change_coverage(db, monkeypatch):
+    from penpal.sources import registry
+    from penpal.sources.availability import AVAILABLE, FILE_MISSING, unavailable
+
+    class Probe:
+        name = OUT_SRC
+        cheap_probe = True
+        state = AVAILABLE
+        calls = 0
+
+        def availability(self):
+            self.calls += 1
+            return self.state
+
+    plugin = Probe()
+    monkeypatch.setitem(registry._PLUGINS, OUT_SRC, plugin)
+    token = auth.create_grant("host", buckets=["Work"])
+    before = search(token, ["pelican"])["coverage"]
+    plugin.state = unavailable(FILE_MISSING)
+    assert search(token, ["pelican"])["coverage"] == before
+    assert plugin.calls == 0
+    token = auth.create_grant("host", buckets=["Work"], sources=[OUT_SRC])
+    assert search(token, ["pelican"])["coverage"]["source_health_scope"] == "not_probed"
+    assert plugin.calls == 0
+    token = auth.create_grant("host", buckets=["Personal"], sources=[OUT_SRC])
+    coverage = search(token, ["pelican"])["coverage"]
+    assert coverage["source_health_scope"] == "observed_sources_only"
+    assert coverage["unavailable_sources"] == [{"source": OUT_SRC, "reason": "file_missing"}]
+    assert plugin.calls == 1

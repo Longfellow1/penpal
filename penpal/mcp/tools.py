@@ -15,7 +15,7 @@ from penpal.search.engine import (
 )
 from penpal.foundation.sqlite_rules import is_blocked_sqlite
 from penpal.sources.cleaning.path_filter import is_excluded_path
-from penpal.sources.registry import unavailable_sources
+from penpal.sources.registry import get_source, unavailable_sources
 from penpal.store import feedback
 from penpal.store.db import get_conn
 from penpal.store.capture_events import CAPTURE_SEARCHABLE_EVENT_TYPES, is_penpal_locator
@@ -228,6 +228,7 @@ def _coverage(grant: Grant, start: Optional[str], end: Optional[str]) -> dict[st
         "partial": False,
         "capture_completeness": "unknown",
         "by_source_basis": "grant_observed_index",
+        "source_health_scope": "unknown",
         "note": "Searched indexed history within the granted scope and query filters. Per-source spans describe the grant-wide observed index, not complete capture or live access.",
         "time_range": {"start": start, "end": end},
         "buckets": list(grant.buckets),
@@ -243,16 +244,19 @@ def _coverage(grant: Grant, start: Optional[str], end: Optional[str]) -> dict[st
         coverage["by_source"] = None  # unknown; never an error text
         coverage["partial"] = True
         return coverage
+    observed = {s["source"] for s in spans}
     if grant.sources is not None:
-        seen = {s["source"] for s in spans}
+        seen = observed
         spans += [{"source": n, "earliest": None, "latest": None, "has_events_in_range": False}
                   for n in grant.sources if n not in seen]
         spans.sort(key=lambda s: s["source"])
     coverage["by_source"] = spans
-    # Sources inside the grant that could not be read right now (issue #22): they were NOT searched.
-    # Only names + fixed reason codes; sources outside the grant are never probed into the response.
+    # Probe only registered cheap sources with at least one row visible to the grant.
+    # An explicitly named source with no visible rows still does not authorize live inspection.
+    probe_names = sorted(n for n in observed if (plugin := get_source(n)) is not None and plugin.cheap_probe)
     try:
-        unavailable_now = unavailable_sources(list(grant.sources) if grant.sources is not None else None)
+        unavailable_now = unavailable_sources(probe_names) if probe_names else []
+        coverage["source_health_scope"] = "observed_sources_only" if probe_names else "not_probed"
     except Exception:  # pragma: no cover - defensive: availability must never break a search
         unavailable_now = None
     coverage["unavailable_sources"] = unavailable_now
@@ -349,7 +353,8 @@ def _compact(payload: dict[str, Any]) -> dict[str, Any]:
     out["results"] = [_compact_result(r) for r in payload.get("results") or []]
     cov = payload.get("coverage")
     if isinstance(cov, dict):
-        lean = {"partial": cov.get("partial", False), "capture_completeness": cov.get("capture_completeness", "unknown")}
+        lean = {"partial": cov.get("partial", False), "capture_completeness": cov.get("capture_completeness", "unknown"),
+                "source_health_scope": cov.get("source_health_scope", "unknown")}
         if cov.get("unavailable_sources"):
             lean["unavailable_sources"] = cov["unavailable_sources"]
         out["coverage"] = lean
@@ -634,7 +639,7 @@ def _get_evidence(grant: Grant, evidence_id: Any, full: Any = False, context_tur
         # The stored excerpt and any original both pass the response redaction backstop.
         "excerpt": " ".join((row["excerpt_text"] or "").split())[:EXCERPT_CHARS],
         "available": available,
-        "captured_state": "present" if row["excerpt_text"] else "empty",
+        "captured_state": "present" if (row["excerpt_text"] or "").strip() else "empty",
         "original_state": "unknown",
         "locator": None,
     }
