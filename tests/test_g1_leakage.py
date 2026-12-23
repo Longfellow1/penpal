@@ -83,7 +83,7 @@ G1_COVERED_RESPONSE_FIELDS = {
     "has_more", "next_cursor",
     # get_evidence
     "evidence", "evidence.id", "evidence.event_id", "evidence.source", "evidence.bucket", "evidence.occurred_at",
-    "evidence.excerpt", "evidence.available", "evidence.locator", "evidence.locator.type", "evidence.locator.path",
+    "evidence.excerpt", "evidence.available", "evidence.captured_state", "evidence.original_state", "evidence.locator", "evidence.locator.type", "evidence.locator.path",
     "evidence.locator.line", "evidence.locator.repo", "evidence.locator.commit",
     # capture events (D26): locator {"type": "penpal", "event_id": ...}
     "evidence.locator.event_id",
@@ -684,6 +684,12 @@ def _observed_response_fields(monkeypatch=None) -> set[str]:
     ]
     fields: set[str] = set()
     for r in responses:
+        if "evidence" in r:
+            evidence = r["evidence"]
+            assert evidence["captured_state"] in {"present", "empty"}
+            assert evidence["original_state"] in {
+                "captured_only", "source_unavailable", "locator_unverified", "live_read_unverified", "unknown",
+            }
         fields |= _field_paths(r)
     return fields
 
