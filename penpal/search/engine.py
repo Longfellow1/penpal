@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+import sqlite3
+from time import monotonic
 from datetime import datetime, timedelta, timezone
 from typing import Iterable, Optional
 
@@ -10,7 +12,8 @@ from penpal.search.deliverables import extract_deliverables
 from penpal.search.synonyms import expand
 from penpal.store.capture_events import CAPTURE_SEARCHABLE_EVENT_TYPES
 from penpal.store.context_label import CONTEXT_LABEL_SOURCES
-from penpal.store.db import get_conn
+from penpal.store.db import get_conn, initialized_db_path
+from penpal.utils.paths import follow_renamed_db
 
 
 def search(
@@ -545,6 +548,20 @@ TIMELINE_DEFAULT_LIMIT = 50
 TIMELINE_MAX_LIMIT = 200
 
 
+class EventStatsTimeLimit(Exception):
+    """Statistics query exceeded its isolated execution budget."""
+
+
+def _event_stats_utc(ts: str) -> str | None:
+    try:
+        value = datetime.fromisoformat(ts.strip().replace("Z", "+00:00"))
+        if value.tzinfo is None or value.utcoffset() is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc).isoformat(timespec="microseconds")
+    except (AttributeError, ValueError, OverflowError):
+        return None
+
+
 def scoped_event_texts(
     *,
     since: str,
@@ -553,18 +570,47 @@ def scoped_event_texts(
     buckets: list[str],
     event_type: "str | Iterable[str]",
     row_cap: int,
+    max_row_bytes: int,
+    deadline: float,
 ) -> Iterable:
-    """Yield bounded read-only aggregate inputs through the exact search scope."""
-    scope = _scope_clauses(since_ts=since, until_ts=until, sources=sources, buckets=buckets,
+    """Yield bounded read-only inputs using search visibility with UTC-normalized bounds."""
+    scope = _scope_clauses(since_ts=None, until_ts=None, sources=sources, buckets=buckets,
                            event_type=event_type, include_penpal_echoes=False)
     if scope is None:
         return
     where, params = scope
-    yield from get_conn().execute(
-        f"SELECT e.source, e.event_type, e.ts_start, e.content_text FROM raw_events e "
-        f"WHERE {' AND '.join(where)} LIMIT ?",
-        [*params, row_cap + 1],
-    )
+    path = initialized_db_path()
+    if path is None:
+        raise sqlite3.OperationalError("statistics database is not initialized")
+    # Dedicated read-only handle: the VM interrupt and busy timeout must never
+    # alter the connection used for search, persistence or MCP audit.
+    path = follow_renamed_db(path)
+    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.1)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.set_progress_handler(lambda: int(monotonic() >= deadline), 1_000)
+        conn.create_function("event_stats_utc", 1, _event_stats_utc, deterministic=True)
+        where.append("event_stats_utc(e.ts_start) BETWEEN ? AND ?")
+        params.extend((_event_stats_utc(since), _event_stats_utc(until)))
+        cursor = conn.execute(
+            "SELECT e.source, e.event_type, event_stats_utc(e.ts_start) AS ts_start, "
+            "CASE WHEN length(CAST(e.content_text AS BLOB)) > ? THEN 1 ELSE 0 END AS oversized, "
+            "CASE WHEN length(CAST(e.content_text AS BLOB)) <= ? THEN e.content_text END AS content_text "
+            f"FROM raw_events e WHERE {' AND '.join(where)} LIMIT ?",
+            [max_row_bytes, max_row_bytes, *params, row_cap + 1],
+        )
+        for row in cursor:
+            if monotonic() >= deadline:
+                raise EventStatsTimeLimit()
+            yield row
+        if monotonic() >= deadline:
+            raise EventStatsTimeLimit()
+    except sqlite3.Error:
+        if monotonic() >= deadline:
+            raise EventStatsTimeLimit() from None
+        raise
+    finally:
+        conn.close()
 
 
 def timeline_events(

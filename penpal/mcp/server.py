@@ -232,8 +232,10 @@ def build_server(
     @server.tool(description=(
         "Count searchable stored events in an inclusive time range, within the client's granted scope. "
         "Optionally group by source, event_type, day or length (character buckets). "
-        "One row counts once; character_count counts redacted stored text, not raw bytes. "
-        "This is not a claim of source completeness. No partial totals are returned on range_too_broad."
+        "Use YYYY-MM-DD or ISO datetimes; dates span the full UTC day, and naive datetimes are UTC. "
+        "Day groups use UTC. Only searchable stored rows with a parseable start time count; length and character_count count "
+        "Unicode code points in redacted stored text, not raw bytes or original-source length. "
+        "This is not a claim of source completeness. Input/processing limits never return partial totals."
     ))
     def get_event_stats(
         start: Annotated[Any, Field(json_schema_extra={"type": "string", "description": "ISO date/datetime."})],

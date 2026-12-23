@@ -3,14 +3,17 @@ from __future__ import annotations
 
 import sqlite3
 import json
+import re
+from contextlib import closing
 from dataclasses import replace
+from time import monotonic
 from typing import Any, Optional
 
 from penpal.mcp import audit
 from penpal.mcp.auth import Grant, check_access
 from penpal.foundation.desensitizer import mask_emails, redact_documents, redact_personal, redact_secrets
 from penpal.search.engine import (
-    MAX_CONTEXT_TURNS, TIMELINE_DEFAULT_LIMIT, TIMELINE_MAX_LIMIT, keyword_in_scope, normalize_keywords,
+    EventStatsTimeLimit, MAX_CONTEXT_TURNS, TIMELINE_DEFAULT_LIMIT, TIMELINE_MAX_LIMIT, keyword_in_scope, normalize_keywords,
     parse_time_bound, scoped_event_texts, scoped_evidence, search_events, session_neighbours, source_coverage, timeline_events,
 )
 from penpal.foundation.sqlite_rules import is_blocked_sqlite
@@ -705,6 +708,8 @@ def _parse_cursor(raw: Any) -> tuple[str, int]:
 TOOL_GET_EVENT_STATS = "get_event_stats"
 EVENT_STATS_ROW_CAP = 20_000
 EVENT_STATS_CHAR_CAP = 4_000_000
+EVENT_STATS_ROW_BYTE_CAP = 256_000
+EVENT_STATS_TIMEOUT_SECONDS = 2.0
 EVENT_STATS_GROUPS = ("source", "event_type", "day", "length")
 _EVENT_STATS_SCOPE = "searchable_stored_events_only"
 _EVENT_STATS_RANGE = {"status": "invalid_argument", "message": "start and end must be valid inclusive ISO bounds"}
@@ -727,8 +732,20 @@ def get_event_stats(token: Optional[str], start: Any, end: Any, group_by: Any = 
     if denied is not None:
         return denied
     payload = _get_event_stats(decision.grant, start, end, group_by, sources)
-    audit.record(client=decision.client, tool=TOOL_GET_EVENT_STATS, allowed=True,
-                 reason_code=payload["status"], scope=decision.scope, result_count=len(payload.get("groups", [])))
+    # The final authorization read is the publication boundary for this tool:
+    # no result from an older grant may cross it, even if the scan succeeded.
+    # Revocations committed after this check cannot recall a published reply.
+    try:
+        current = check_access(token, client, "read")
+    except sqlite3.Error:
+        return permission_denied()
+    same_grant = current.grant == decision.grant
+    audit.record(client=current.client, tool=TOOL_GET_EVENT_STATS, allowed=same_grant,
+                 reason_code=payload["status"] if same_grant else
+                 ("scope_changed" if current.grant is not None else current.reason), scope=current.scope,
+                 result_count=len(payload.get("groups", [])) if same_grant else None)
+    if not same_grant:
+        return permission_denied()
     return payload
 
 
@@ -738,7 +755,8 @@ def _get_event_stats(grant: Grant, start: Any, end: Any, group_by: Any, sources:
     if sources is not None and not (isinstance(sources, list) and len(sources) <= 100
                                     and all(isinstance(x, str) and 0 < len(x) <= 200 for x in sources)):
         return {"status": "invalid_argument", "message": "sources must be a list of at most 100 source names"}
-    if not isinstance(start, str) or not isinstance(end, str):
+    if not all(isinstance(bound, str) and len(bound) <= 64 and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[Tt ]\S+)?", bound.strip())
+               for bound in (start, end)):
         return _EVENT_STATS_RANGE
     try:
         since, until = _parse_time_range({"start": start, "end": end})
@@ -749,19 +767,30 @@ def _get_event_stats(grant: Grant, start: Any, end: Any, group_by: Any, sources:
     groups: dict[str, int] = {}
     count = char_count = scanned_chars = 0
     try:
-        for row in scoped_event_texts(since=since, until=until, sources=_scope_sources(grant, sources),
-                                      buckets=list(grant.buckets), event_type=SEARCHABLE_EVENT_TYPES,
-                                      row_cap=EVENT_STATS_ROW_CAP):
-            text = row["content_text"] or ""
-            scanned_chars += len(text)
-            if count >= EVENT_STATS_ROW_CAP or scanned_chars > EVENT_STATS_CHAR_CAP:
-                return _EVENT_STATS_TOO_BROAD
-            chars = len(_redact_text(text)) if text else 0
-            char_count += chars
-            count += 1
-            if group_by is not None:
-                key = _stats_group(row, group_by, chars)
-                groups[key] = groups.get(key, 0) + 1
+        with closing(scoped_event_texts(
+            since=since, until=until, sources=_scope_sources(grant, sources),
+            buckets=list(grant.buckets), event_type=SEARCHABLE_EVENT_TYPES, row_cap=EVENT_STATS_ROW_CAP,
+            max_row_bytes=EVENT_STATS_ROW_BYTE_CAP, deadline=monotonic() + EVENT_STATS_TIMEOUT_SECONDS,
+        )) as rows:
+            for row in rows:
+                if row["oversized"]:
+                    return _EVENT_STATS_TOO_BROAD
+                text = row["content_text"] or ""
+                scanned_chars += len(text)
+                if count >= EVENT_STATS_ROW_CAP or scanned_chars > EVENT_STATS_CHAR_CAP:
+                    return _EVENT_STATS_TOO_BROAD
+                try:
+                    chars = len(_redact_text(text)) if text else 0
+                    key = _stats_group(row, group_by, chars) if group_by is not None else None
+                except Exception:
+                    return redaction_failed()
+                char_count += chars
+                count += 1
+                if key is not None:
+                    groups[key] = groups.get(key, 0) + 1
+    except EventStatsTimeLimit:
+        return {"status": "error", "reason_code": "STATS_BUDGET_EXCEEDED",
+                "message": "Penpal could not complete this request within the processing budget."}
     except sqlite3.Error:
         return {"status": "error", "message": "event stats failed"}
     return {

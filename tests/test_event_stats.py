@@ -129,3 +129,84 @@ def test_real_stdio_uses_grant_and_scoped_counts(token):
 
     result = asyncio.run(asyncio.wait_for(call(), 10))
     assert result["count"] == 1 and result["groups"] == [{"key": "claude_code", "count": 1}]
+
+
+@pytest.mark.parametrize("change", ["revoke", "narrow"])
+def test_inflight_grant_change_discards_result(token, monkeypatch, change):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from penpal.store.db import get_conn
+
+    add(1)
+    through_scan, publish = Barrier(2, timeout=5), Barrier(2, timeout=5)
+    original = tools._get_event_stats
+
+    def blocked(*args):
+        result = original(*args)
+        assert result["count"] == 1
+        through_scan.wait()
+        publish.wait()
+        return result
+
+    monkeypatch.setattr(tools, "_get_event_stats", blocked)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(stats, token)
+        through_scan.wait()
+        if change == "revoke":
+            assert auth.revoke_token(token) == 1
+        else:
+            conn = get_conn()
+            conn.execute("UPDATE access_grants SET buckets = ?", ('["Private"]',))
+            conn.commit()
+        publish.wait()
+        assert result.result(timeout=5) == tools.permission_denied()
+
+
+@pytest.mark.parametrize("group_by,failing_input", [(None, "late failure"), ("source", "claude_code")])
+def test_redactor_failure_returns_stable_shape_without_partials(token, monkeypatch, group_by, failing_input):
+    add(1)
+    add(2, text="late failure")
+    real_redactor = tools._redact_text
+
+    def fail(text):
+        if text == failing_input:
+            raise RuntimeError("synthetic non-public exception text")
+        return real_redactor(text)
+
+    monkeypatch.setattr(tools, "_redact_text", fail)
+    assert stats(token, group_by=group_by) == tools.redaction_failed()
+
+
+def test_utc_day_microseconds_and_extended_date_only(token):
+    for i, ts in enumerate(("2026-12-16T23:30:00-05:00", "2026-12-17T00:00:00Z",
+                            "2026-12-17T00:00:00.000001", "2026-12-17T23:00:00-05:00")):
+        insert_raw_event(RawEvent(source="claude_code", event_type="semantic_event", bucket="Work",
+                                  ts_start=ts, content_text="x", content_hash=f"utc-{i}"))
+    result = tools.get_event_stats(token, "2026-12-17", "2026-12-17", "day", client="host")
+    assert result["groups"] == [{"key": "2026-12-17", "count": 3}]
+    exact = tools.get_event_stats(token, "2026-12-17T00:00Z", "2026-12-17T00:00Z", client="host")
+    assert exact["count"] == 1
+    invalid = tools.get_event_stats(token, "2026-12-17", "20261217", client="host")
+    assert invalid["status"] == "invalid_argument"
+
+
+def test_oversized_inputs_fail_only_if_scoped(token, monkeypatch):
+    monkeypatch.setattr(tools, "EVENT_STATS_ROW_BYTE_CAP", 8)
+    add(1, text="你好")
+    add(2, text="极" * 10, bucket="Private")
+    add(3, text="极" * 10, source="codex_cli")
+    assert stats(token)["character_count"] == 2
+    add(4, text="极" * 10)
+    assert stats(token) == tools._EVENT_STATS_TOO_BROAD
+
+
+def test_budget_trip_does_not_interrupt_shared_connection(token, monkeypatch):
+    from penpal.store.db import get_conn
+
+    add(1)
+    monkeypatch.setattr(tools, "EVENT_STATS_TIMEOUT_SECONDS", -1)
+    result = stats(token)
+    assert result["reason_code"] == "STATS_BUDGET_EXCEEDED"
+    assert "count" not in result and "groups" not in result
+    assert get_conn().execute("SELECT 1").fetchone()[0] == 1
