@@ -1,0 +1,131 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+
+import pytest
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from mcp.shared.memory import create_connected_server_and_client_session
+
+from mcp_helpers import server_for
+from penpal.mcp import auth, tools
+from penpal.store.db import close, init_db
+from penpal.store.models import RawEvent
+from penpal.store.repository import insert_raw_event
+
+
+@pytest.fixture
+def token(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    close()
+    (home / ".penpal").mkdir()
+    init_db(home / ".penpal" / "penpal.db")
+    yield auth.create_grant("host", buckets=["Work"], sources=["claude_code"])
+    close()
+
+
+def add(index, text="repeated", source="claude_code", bucket="Work", day=16, metadata=None):
+    insert_raw_event(RawEvent(source=source, event_type="semantic_event",
+                              bucket=bucket, ts_start=f"2026-12-{day}T09:00:{index:02d}+00:00",
+                              content_text=text, content_hash=f"synthetic-{index}", metadata_json=metadata))
+
+
+def stats(token, **kwargs):
+    return tools.get_event_stats(token, "2026-12-16", "2026-12-17", client="host", **kwargs)
+
+
+def test_hidden_insertions_cannot_change_any_aggregate(token):
+    add(1)
+    add(2)
+    add(3, text="明" * 100, day=17)
+    dimensions = (None, "source", "day", "event_type", "length")
+    before = {dim: stats(token, group_by=dim) for dim in dimensions}
+    add(4, text="a" * 1000, bucket="Private")
+    add(5, text="b" * 1000, source="codex_cli")
+    assert {dim: stats(token, group_by=dim) for dim in dimensions} == before
+    assert before[None]["count"] == 3
+    assert before[None]["character_count"] == 116
+    assert before["source"]["groups"] == [{"key": "claude_code", "count": 3}]
+    assert before["event_type"]["groups"] == [{"key": "semantic_event", "count": 3}]
+    assert before["day"]["groups"] == [{"key": "2026-12-16", "count": 2}, {"key": "2026-12-17", "count": 1}]
+    assert {x["key"]: x["count"] for x in before["length"]["groups"]} == {"1–99": 2, "100–999": 1}
+
+
+def test_empty_unauthorized_and_unknown_sources_are_identical(token):
+    add(1, source="codex_cli")
+    denied = stats(token, sources=["codex_cli"], group_by="source")
+    assert denied == stats(token, sources=["not-a-source"], group_by="source")
+    assert denied == stats(token, sources=[], group_by="source")
+    assert denied["count"] == denied["character_count"] == 0
+    assert denied["groups"] == []
+
+
+def test_revocation_applies_to_next_call(token):
+    add(1)
+    assert stats(token)["count"] == 1
+    assert auth.revoke_token(token) == 1
+    assert stats(token)["status"] == "permission_denied"
+
+
+def test_invalid_dimension_and_bound_return_no_partial_totals(token, monkeypatch):
+    add(1)
+    add(2)
+    monkeypatch.setattr(tools, "EVENT_STATS_ROW_CAP", 1)
+    assert stats(token, group_by="source; SELECT 1")["status"] == "invalid_argument"
+    too_broad = stats(token)
+    assert too_broad["status"] == "range_too_broad"
+    assert "count" not in too_broad and "groups" not in too_broad
+
+
+def test_mcp_registration_and_payload(token):
+    add(1)
+    server = server_for(token)
+
+    async def call():
+        async with create_connected_server_and_client_session(server._mcp_server) as client:
+            listed = await client.list_tools()
+            stats_tool = next(t for t in listed.tools if t.name == "get_event_stats")
+            assert stats_tool.inputSchema["required"] == ["start", "end"]
+            result = await client.call_tool("get_event_stats", {
+                "start": "2026-12-16", "end": "2026-12-17", "group_by": "day",
+            })
+            return json.loads(result.content[0].text)
+
+    result = asyncio.run(call())
+    assert result["count"] == 1 and result["groups"] == [{"key": "2026-12-16", "count": 1}]
+
+
+def test_input_budget_echo_and_superseded_rows(token, monkeypatch):
+    add(1)
+    add(2, text="x" * 100, metadata='{"via_penpal":1}')
+    add(3, text="x" * 100, metadata='{"superseded_by":1}')
+    monkeypatch.setattr(tools, "EVENT_STATS_CHAR_CAP", 8)
+    assert stats(token)["count"] == 1
+    add(4, text="xx")
+    assert stats(token)["status"] == "range_too_broad"
+
+
+def test_real_stdio_uses_grant_and_scoped_counts(token):
+    add(1)
+    add(2, bucket="Private")
+    add(3, source="codex_cli")
+
+    async def call():
+        params = StdioServerParameters(command=sys.executable, args=[
+            "-c", "from penpal.cli import main; main(args=['mcp', 'serve'])",
+        ], env={**os.environ, "PENPAL_TOKEN": token, "PENPAL_CLIENT": "host"})
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as client:
+                await client.initialize()
+                res = await client.call_tool("get_event_stats", {
+                    "start": "2026-12-16", "end": "2026-12-17", "group_by": "source",
+                })
+                return json.loads(res.content[0].text)
+
+    result = asyncio.run(asyncio.wait_for(call(), 10))
+    assert result["count"] == 1 and result["groups"] == [{"key": "claude_code", "count": 1}]

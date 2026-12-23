@@ -545,6 +545,28 @@ TIMELINE_DEFAULT_LIMIT = 50
 TIMELINE_MAX_LIMIT = 200
 
 
+def scoped_event_texts(
+    *,
+    since: str,
+    until: str,
+    sources: Optional[list[str]],
+    buckets: list[str],
+    event_type: "str | Iterable[str]",
+    row_cap: int,
+) -> Iterable:
+    """Yield bounded read-only aggregate inputs through the exact search scope."""
+    scope = _scope_clauses(since_ts=since, until_ts=until, sources=sources, buckets=buckets,
+                           event_type=event_type, include_penpal_echoes=False)
+    if scope is None:
+        return
+    where, params = scope
+    yield from get_conn().execute(
+        f"SELECT e.source, e.event_type, e.ts_start, e.content_text FROM raw_events e "
+        f"WHERE {' AND '.join(where)} LIMIT ?",
+        [*params, row_cap + 1],
+    )
+
+
 def timeline_events(
     *,
     since: Optional[str],

@@ -51,6 +51,7 @@ G1_COVERED_TOOLS = {
     "update_memory": {"memory_id", "action", "item"},
     "propose_source_recipe": {"recipe_toml"},
     "get_project_brief": {"project"},
+    "get_event_stats": {"start", "end", "group_by", "sources"},
 }
 G1_COVERED_RESPONSE_FIELDS = {
     "status", "reason_code", "message", "next_action", "content_notice",
@@ -80,6 +81,7 @@ G1_COVERED_RESPONSE_FIELDS = {
     "keywords", "keywords[].index", "keywords[].in_scope", "keywords[].in_results", "hint",
     # get_timeline (results[].* above are shared)
     "has_more", "next_cursor",
+    "count", "character_count", "group_by", "groups", "groups[].key", "groups[].count",
     # get_evidence
     "evidence", "evidence.id", "evidence.event_id", "evidence.source", "evidence.bucket", "evidence.occurred_at",
     "evidence.excerpt", "evidence.available", "evidence.locator", "evidence.locator.type", "evidence.locator.path",
@@ -367,6 +369,12 @@ def _run_timeline(token, q: dict, client: str = "host") -> dict:
     return tools.get_timeline(token, q.pop("start"), q.pop("end"), client=client, **q)
 
 
+def _stats_battery(token):
+    for by in (None, *tools.EVENT_STATS_GROUPS, "bad"):
+        for sources in (None, [], ["claude_code"], OUT_SOURCES, [CANARIES[0]]):
+            yield tools.get_event_stats(token, "2026-03-01", "2026-03-31", by, sources, client="host")
+
+
 def _brief_projects() -> list:
     return [PROJECT, PROJECT.upper(), f" {PROJECT} ", "no-such-project", "", *CANARIES[:3], "x" * 201, 7]
 
@@ -389,6 +397,8 @@ def test_g1_canary_scan_get_evidence_and_get_timeline(canary_db) -> None:
             resp = brief.get_project_brief(token, name, client="host")
             _assert_no_canary(json.dumps(resp, ensure_ascii=False), f"get_project_brief {name!r}", scope_name)
             assert resp["status"] in {"ok", "not_found", "invalid_argument"}, resp
+        for stats in _stats_battery(token):
+            _assert_no_canary(json.dumps(stats, ensure_ascii=False), "get_event_stats", scope_name)
         for q in _timeline_battery():
             resp = _run_timeline(token, q)
             _assert_no_canary(json.dumps(resp, ensure_ascii=False), f"get_timeline {str(q)[:80]}", scope_name)
@@ -547,6 +557,7 @@ def _responses_for(db: Path, with_out_of_scope: bool, scope_name: str) -> list[b
     out += [dump(tools.get_evidence(token, f"evd_{i}", client="host")) for i in range(0, in_scope_rows + 80)]
     out += [dump(tools.get_evidence(token, f"evd_{i}", True, 10, client="host")) for i in range(0, in_scope_rows + 80)]
     out += [dump(tools.get_evidence(token, e, client="host")) for e in _evidence_junk()]
+    out += [dump(resp) for resp in _stats_battery(token)]
     out += [dump(_run_timeline(token, q)) for q in _timeline_battery(with_id_cursors=False)]
     out += [dump(brief.get_project_brief(token, p, client="host")) for p in _brief_projects()]
     out.append(dump(brief.get_project_brief("kp_nope", PROJECT, client="host")))

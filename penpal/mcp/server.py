@@ -229,6 +229,22 @@ def build_server(
             include_penpal_echoes, client=client_provider())
         return _result(payload)
 
+    @server.tool(description=(
+        "Count searchable stored events in an inclusive time range, within the client's granted scope. "
+        "Optionally group by source, event_type, day or length (character buckets). "
+        "One row counts once; character_count counts redacted stored text, not raw bytes. "
+        "This is not a claim of source completeness. No partial totals are returned on range_too_broad."
+    ))
+    def get_event_stats(
+        start: Annotated[Any, Field(json_schema_extra={"type": "string", "description": "ISO date/datetime."})],
+        end: Annotated[Any, Field(json_schema_extra={"type": "string", "description": "ISO date/datetime."})],
+        group_by: Annotated[Any, Field(json_schema_extra={
+            "anyOf": [{"type": "string", "enum": ["source", "event_type", "day", "length"]}, {"type": "null"}]})] = None,
+        sources: Annotated[Any, Field(json_schema_extra={
+            "anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}]})] = None,
+    ) -> CallToolResult:
+        return _result(tools.get_event_stats(token_provider(), start, end, group_by, sources, client=client_provider()))
+
     @server.tool(description=RATE_DESCRIPTION)
     def rate_result(
         verdict: Annotated[Any, Field(json_schema_extra={

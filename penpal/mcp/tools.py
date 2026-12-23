@@ -11,7 +11,7 @@ from penpal.mcp.auth import Grant, check_access
 from penpal.foundation.desensitizer import mask_emails, redact_documents, redact_personal, redact_secrets
 from penpal.search.engine import (
     MAX_CONTEXT_TURNS, TIMELINE_DEFAULT_LIMIT, TIMELINE_MAX_LIMIT, keyword_in_scope, normalize_keywords,
-    parse_time_bound, scoped_evidence, search_events, session_neighbours, source_coverage, timeline_events,
+    parse_time_bound, scoped_event_texts, scoped_evidence, search_events, session_neighbours, source_coverage, timeline_events,
 )
 from penpal.foundation.sqlite_rules import is_blocked_sqlite
 from penpal.sources.cleaning.path_filter import is_excluded_path
@@ -700,6 +700,75 @@ def _parse_cursor(raw: Any) -> tuple[str, int]:
     if parsed is None:
         raise ValueError("cursor")
     return ts, int(ident)  # raw: it was issued by us from a stored occurred_at
+
+
+TOOL_GET_EVENT_STATS = "get_event_stats"
+EVENT_STATS_ROW_CAP = 20_000
+EVENT_STATS_CHAR_CAP = 4_000_000
+EVENT_STATS_GROUPS = ("source", "event_type", "day", "length")
+_EVENT_STATS_SCOPE = "searchable_stored_events_only"
+_EVENT_STATS_RANGE = {"status": "invalid_argument", "message": "start and end must be valid inclusive ISO bounds"}
+_EVENT_STATS_TOO_BROAD = {
+    "status": "range_too_broad", "message": "Narrow the time range or sources; no partial totals returned.",
+}
+
+
+def _stats_group(row, group_by: str, chars: int) -> str:
+    if group_by == "length":
+        return "0" if chars == 0 else "1–99" if chars < 100 else "100–999" if chars < 1000 else "1000+"
+    if group_by == "day":
+        return row["ts_start"][:10]
+    return _redact_text(row[group_by])
+
+
+def get_event_stats(token: Optional[str], start: Any, end: Any, group_by: Any = None,
+                    sources: Any = None, *, client: Optional[str] = None) -> dict[str, Any]:
+    decision, denied = _gate(token, client, TOOL_GET_EVENT_STATS)
+    if denied is not None:
+        return denied
+    payload = _get_event_stats(decision.grant, start, end, group_by, sources)
+    audit.record(client=decision.client, tool=TOOL_GET_EVENT_STATS, allowed=True,
+                 reason_code=payload["status"], scope=decision.scope, result_count=len(payload.get("groups", [])))
+    return payload
+
+
+def _get_event_stats(grant: Grant, start: Any, end: Any, group_by: Any, sources: Any) -> dict[str, Any]:
+    if group_by is not None and (not isinstance(group_by, str) or group_by not in EVENT_STATS_GROUPS):
+        return {"status": "invalid_argument", "message": "group_by must be source, event_type, day or length"}
+    if sources is not None and not (isinstance(sources, list) and len(sources) <= 100
+                                    and all(isinstance(x, str) and 0 < len(x) <= 200 for x in sources)):
+        return {"status": "invalid_argument", "message": "sources must be a list of at most 100 source names"}
+    if not isinstance(start, str) or not isinstance(end, str):
+        return _EVENT_STATS_RANGE
+    try:
+        since, until = _parse_time_range({"start": start, "end": end})
+    except (ValueError, TypeError, OverflowError):
+        return _EVENT_STATS_RANGE
+    if since is None or until is None or since > until:
+        return _EVENT_STATS_RANGE
+    groups: dict[str, int] = {}
+    count = char_count = scanned_chars = 0
+    try:
+        for row in scoped_event_texts(since=since, until=until, sources=_scope_sources(grant, sources),
+                                      buckets=list(grant.buckets), event_type=SEARCHABLE_EVENT_TYPES,
+                                      row_cap=EVENT_STATS_ROW_CAP):
+            text = row["content_text"] or ""
+            scanned_chars += len(text)
+            if count >= EVENT_STATS_ROW_CAP or scanned_chars > EVENT_STATS_CHAR_CAP:
+                return _EVENT_STATS_TOO_BROAD
+            chars = len(_redact_text(text)) if text else 0
+            char_count += chars
+            count += 1
+            if group_by is not None:
+                key = _stats_group(row, group_by, chars)
+                groups[key] = groups.get(key, 0) + 1
+    except sqlite3.Error:
+        return {"status": "error", "message": "event stats failed"}
+    return {
+        "status": "ok", "count": count, "character_count": char_count,
+        "group_by": group_by, "groups": [{"key": key, "count": value} for key, value in sorted(groups.items())],
+        "coverage": _EVENT_STATS_SCOPE,
+    }
 
 
 def get_timeline(
