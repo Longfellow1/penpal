@@ -239,30 +239,33 @@ def _expired(expires_at: Optional[str]) -> bool:
     return when <= _now()
 
 
-def _resolve(token: Optional[str]) -> tuple[Optional[Grant], str]:
-    """Token-only lookup -> (grant, "ok") or (None-or-grant, reason). Reasons are for the audit
-    log only; callers never see them. A rotated-away token is simply unknown (its hash is gone)."""
+def _resolve(token: Optional[str]) -> tuple[Optional[Grant], str, bool]:
+    """Read grant and approval from one SQLite statement/snapshot.
+
+    Reasons are for audit only. A rotated-away token is simply unknown (its hash is gone).
+    """
     if not token:
-        return None, "token_missing"
+        return None, "token_missing", False
     digest = hash_token(token)
     row = get_conn().execute(
-        "SELECT id, client_id, token_hash, revoked_at, buckets, sources, operations, purpose, expires_at"
-        " FROM access_grants WHERE token_hash = ?",
+        "SELECT id, client_id, token_hash, revoked_at, buckets, sources, operations, purpose, expires_at,"
+        " EXISTS (SELECT 1 FROM client_whitelist w WHERE w.client_id = g.client_id) AS approved"
+        " FROM access_grants g WHERE g.token_hash = ?",
         (digest,),
     ).fetchone()
     if row is None or not hmac.compare_digest(row["token_hash"], digest):
-        return None, "token_unknown"
+        return None, "token_unknown", False
     if row["revoked_at"] is not None:
-        return None, "token_revoked"
+        return None, "token_revoked", False
     if _expired(row["expires_at"]):
-        return None, "token_expired"
+        return None, "token_expired", False
     try:
         buckets = _json_tuple(row["buckets"]) or ()
         sources = _json_tuple(row["sources"])
         operations = _json_tuple(row["operations"]) or ()
         buckets = tuple(normalize_bucket(b) for b in buckets)
     except (ValueError, TypeError):
-        return None, "scope_invalid"
+        return None, "scope_invalid", False
     return Grant(
         id=row["id"],
         client_id=row["client_id"],
@@ -271,12 +274,12 @@ def _resolve(token: Optional[str]) -> tuple[Optional[Grant], str]:
         operations=operations,
         purpose=row["purpose"],
         expires_at=row["expires_at"],
-    ), "ok"
+    ), "ok", bool(row["approved"])
 
 
 def authenticate(token: Optional[str]) -> Optional[Grant]:
     """Token-only check (no client / whitelist). Serving code must use `check_access`."""
-    grant, reason = _resolve(token)
+    grant, reason, _ = _resolve(token)
     return grant if reason == "ok" else None
 
 
@@ -291,7 +294,7 @@ class AccessDecision:
 def check_access(token: Optional[str], client: Optional[str], operation: str = "read") -> AccessDecision:
     presented = client.strip() if isinstance(client, str) else ""
     label = presented if valid_client_id(presented) else UNKNOWN_CLIENT
-    grant, reason = _resolve(token)
+    grant, reason, approved = _resolve(token)
     scope = grant.scope_summary if grant is not None else None
     if grant is None:
         return AccessDecision(None, reason, label, scope)
@@ -301,7 +304,7 @@ def check_access(token: Optional[str], client: Optional[str], operation: str = "
         return AccessDecision(None, "client_invalid", label, scope)
     if presented != grant.client_id:
         return AccessDecision(None, "client_mismatch", label, scope)
-    if not is_whitelisted(presented):
+    if not approved:
         return AccessDecision(None, "client_not_whitelisted", label, scope)
     if not grant.allows(operation):
         return AccessDecision(None, "operation_denied", label, scope)

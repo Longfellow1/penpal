@@ -210,3 +210,43 @@ def test_budget_trip_does_not_interrupt_shared_connection(token, monkeypatch):
     assert result["reason_code"] == "STATS_BUDGET_EXCEEDED"
     assert "count" not in result and "groups" not in result
     assert get_conn().execute("SELECT 1").fetchone()[0] == 1
+
+
+def test_publication_uses_one_grant_and_whitelist_snapshot(token, monkeypatch):
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from penpal.store.db import get_conn
+
+    add(1)
+    preparing_whitelist, replaced = Barrier(2, timeout=5), Barrier(2, timeout=5)
+    original = tools._get_event_stats
+
+    def arm_before_final_check(*args):
+        result = original(*args)
+        assert result["count"] == 1
+        fired = False
+
+        def authorizer(action, table, *_):
+            nonlocal fired
+            # SQLite authorizes referenced columns during statement preparation.
+            # Pause exactly when the final gate prepares its whitelist read.
+            if action == sqlite3.SQLITE_READ and table == "client_whitelist" and not fired:
+                fired = True
+                preparing_whitelist.wait()
+                replaced.wait()
+            return sqlite3.SQLITE_OK
+
+        get_conn().set_authorizer(authorizer)
+        return result
+
+    monkeypatch.setattr(tools, "_get_event_stats", arm_before_final_check)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(stats, token)
+        preparing_whitelist.wait()
+        assert auth.revoke_grants("host") == 1
+        replacement = auth.create_grant("host", buckets=["Private"])
+        assert replacement != token
+        replaced.wait()
+        assert result.result(timeout=5) == tools.permission_denied()
