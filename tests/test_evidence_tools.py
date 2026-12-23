@@ -112,6 +112,7 @@ def test_at21_source_deleted_event_still_found_but_evidence_marked_unavailable(e
         assert resp["status"] == "source_unavailable"
         assert UNAVAILABLE_ZH in resp["message"] and "no longer accessible" in resp["message"]
         ev = resp["evidence"]
+        assert ev["original_state"] == "source_unavailable" and ev["captured_state"] == "present"
         assert ev["available"] is False and "narwhalquux" in ev["excerpt"]      # stored excerpt kept
         assert ev["locator"] is None                                            # nothing openable
         assert str(env.tmp) not in json.dumps(resp)                             # no path leaks either

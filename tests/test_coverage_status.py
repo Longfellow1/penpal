@@ -83,6 +83,7 @@ def test_out_of_scope_source_never_named_and_nothing_counted(db) -> None:
         assert "excluded" not in text
         assert set(resp["coverage"]) == {
             "partial", "note", "time_range", "buckets", "sources", "by_source", "unavailable_sources",
+            "capture_completeness", "by_source_basis",
         }
 
 
@@ -106,3 +107,18 @@ def test_tool_descriptions_tell_hosts_to_use_coverage() -> None:
     from penpal.mcp.server import SEARCH_DESCRIPTION, TIMELINE_DESCRIPTION
     for text in (SEARCH_DESCRIPTION, TIMELINE_DESCRIPTION):
         assert "coverage.by_source" in text and "has_events_in_range" in text
+
+
+def test_failed_coverage_cannot_imply_complete_capture(db, monkeypatch):
+    import sqlite3
+
+    def fail(**kwargs):
+        raise sqlite3.OperationalError("private error")
+
+    monkeypatch.setattr(tools, "source_coverage", fail)
+    token = auth.create_grant("host", buckets=["Work"])
+    coverage = search(token, ["pelican"])["coverage"]
+    assert coverage["by_source"] is None
+    assert coverage["partial"] is True
+    assert coverage["capture_completeness"] == "unknown"
+    assert "private error" not in json.dumps(coverage)

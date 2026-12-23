@@ -226,7 +226,9 @@ def _coverage(grant: Grant, start: Optional[str], end: Optional[str]) -> dict[st
     events excluded by the grant: it would reveal that out-of-grant data exists (breaks G1)."""
     coverage: dict[str, Any] = {
         "partial": False,
-        "note": "Searched indexed history (source plugins and Penpal capture) within this client's granted scope.",
+        "capture_completeness": "unknown",
+        "by_source_basis": "grant_observed_index",
+        "note": "Searched indexed history within the granted scope and query filters. Per-source spans describe the grant-wide observed index, not complete capture or live access.",
         "time_range": {"start": start, "end": end},
         "buckets": list(grant.buckets),
         "sources": list(grant.sources) if grant.sources is not None else None,
@@ -239,6 +241,7 @@ def _coverage(grant: Grant, start: Optional[str], end: Optional[str]) -> dict[st
         )
     except sqlite3.Error:
         coverage["by_source"] = None  # unknown; never an error text
+        coverage["partial"] = True
         return coverage
     if grant.sources is not None:
         seen = {s["source"] for s in spans}
@@ -255,8 +258,8 @@ def _coverage(grant: Grant, start: Optional[str], end: Optional[str]) -> dict[st
     coverage["unavailable_sources"] = unavailable_now
     if unavailable_now:
         coverage["note"] += (
-            " Sources listed in unavailable_sources could not be read (reason given) and were NOT searched: "
-            "say that instead of claiming nothing exists in them."
+            " Sources listed in unavailable_sources could not be probed for current source access. "
+            "Their historical indexed records can still be searched; do not claim absence or complete capture."
         )
     return coverage
 
@@ -346,7 +349,7 @@ def _compact(payload: dict[str, Any]) -> dict[str, Any]:
     out["results"] = [_compact_result(r) for r in payload.get("results") or []]
     cov = payload.get("coverage")
     if isinstance(cov, dict):
-        lean = {"partial": cov.get("partial", False)}
+        lean = {"partial": cov.get("partial", False), "capture_completeness": cov.get("capture_completeness", "unknown")}
         if cov.get("unavailable_sources"):
             lean["unavailable_sources"] = cov["unavailable_sources"]
         out["coverage"] = lean
@@ -631,6 +634,8 @@ def _get_evidence(grant: Grant, evidence_id: Any, full: Any = False, context_tur
         # The stored excerpt and any original both pass the response redaction backstop.
         "excerpt": " ".join((row["excerpt_text"] or "").split())[:EXCERPT_CHARS],
         "available": available,
+        "captured_state": "present" if row["excerpt_text"] else "empty",
+        "original_state": "unknown",
         "locator": None,
     }
     # Penpal's own stored copy: available whether or not the original file still exists.
@@ -649,6 +654,7 @@ def _get_evidence(grant: Grant, evidence_id: Any, full: Any = False, context_tur
     elif context_turns:
         evidence["context"] = []
     if is_unresolvable_locator(row["locator"]):
+        evidence["original_state"] = "captured_only"
         reason = NOT_RESOLVABLE_MESSAGES.get(unresolvable_source(row["locator"]), NOT_RESOLVABLE_DEFAULT)
         return {"status": "not_resolvable", "message": reason, "evidence": evidence}
     original = None
@@ -663,11 +669,13 @@ def _get_evidence(grant: Grant, evidence_id: Any, full: Any = False, context_tur
             available = evidence["available"] = False
             _store_unavailable(row["evidence_id"])
     if not available:
+        evidence["original_state"] = "source_unavailable"
         # AT21: keep the stored excerpt, give no path / commit that could look openable.
         return {"status": "source_unavailable", "message": SOURCE_UNAVAILABLE_MESSAGE, "evidence": evidence}
     parsed = split_git_locator(row["locator"])
     if is_penpal_locator(row["locator"]):
         # Penpal is the original record: point at the event itself, always available.
+        evidence["original_state"] = "captured_only"
         evidence["locator"] = {"type": "penpal", "event_id": f"evt_{row['event_id']}"}
     elif parsed is not None:
         evidence["locator"] = {"type": "git", "repo": parsed[0], "commit": parsed[1]}
@@ -676,6 +684,8 @@ def _get_evidence(grant: Grant, evidence_id: Any, full: Any = False, context_tur
         evidence["locator"] = {"type": "browser_visit", "db": db_path, "visit_id": visit_id}
     else:
         evidence["locator"] = {"type": "file", "path": row["locator"], "line": row["line"]}
+    if not is_penpal_locator(row["locator"]):
+        evidence["original_state"] = "live_read_unverified" if original is not None else "locator_unverified"
     if original is not None:
         evidence["original"] = original
     return {"status": "ok", "evidence": evidence}
