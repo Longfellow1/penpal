@@ -302,4 +302,22 @@ def serve_stdio(server: Any, config: Config | None = None, *, parent_pid: int | 
         file=sys.stderr,
         flush=True,
     )
-    anyio.run(_serve_async, server, cfg, start_identity, handoff, parent_pid)
+    # Positive telemetry registration belongs at the actual common stdio leaf,
+    # not a command-line wrapper. It must never prevent the host from working.
+    registration = None
+    try:
+        from penpal.foundation.mcp_census import register_mcp_leaf
+
+        registration = register_mcp_leaf(generation)
+        if registration is None:
+            print("penpal MCP census registration unavailable", file=sys.stderr, flush=True)
+    except Exception as exc:
+        print(f"penpal MCP census registration unavailable: {type(exc).__name__}", file=sys.stderr, flush=True)
+    try:
+        anyio.run(_serve_async, server, cfg, start_identity, handoff, parent_pid)
+    finally:
+        if registration is not None:
+            try:
+                registration.close()
+            except Exception as exc:
+                print(f"penpal MCP census cleanup unavailable: {type(exc).__name__}", file=sys.stderr, flush=True)

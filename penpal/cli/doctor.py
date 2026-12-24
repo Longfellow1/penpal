@@ -18,6 +18,44 @@ from .legacy import find_legacy_artifacts
 from ._shared import PLAIN_HELP, _runtime_fix_command, _runtime_status_line, console, get_config, require_db
 
 
+def _mcp_census_note() -> str:
+    unknown_note = "unknown (no recent registered census)"
+    try:
+        from penpal.foundation.mcp_census import latest_census_sample
+        from time import time_ns
+
+        census = latest_census_sample()
+        if not census or type(census.get("sample_format_version")) is not int or census["sample_format_version"] != 1:
+            return unknown_note
+        def count(key):
+            value = census.get(key)
+            return value if type(value) is int and value >= 0 else None
+
+        sampled = count("sampled_at_ns")
+        if not sampled or not 0 <= time_ns() - sampled <= 180 * 1_000_000_000:
+            return unknown_note
+        measured = count("measured_footprint_count")
+        rtc = count("registered_identity_count")
+        subtotal = count("measured_footprint_bytes")
+        peak = count("measured_footprint_subtotal_peak_bytes_since_daemon_start")
+        unknown = count("unknown_count")
+        rss_only = count("measured_rss_count")
+        attempts = count("sample_attempts_since_daemon_start")
+        complete = census.get("inventory_complete") is True
+        margin = census.get("known_subtotal_margin_to_aggregate_warning_mb")
+        margin = margin if type(margin) is int else "unknown"
+        return (
+            f"registered footprint {measured}/{rtc}, subtotal "
+            f"{round(subtotal / 1048576) if measured and subtotal is not None else 'unknown'} MiB; "
+            f"peak {round(peak / 1048576) if peak is not None else 'unknown'} MiB (last sampling daemon); "
+            f"RSS-only {rss_only}, unknown {unknown}, sample attempts {attempts}; "
+            f"registry {'same at scan boundaries' if complete else 'partial'}, known subtotal warning margin {margin} MiB; "
+            "all-MCP total unknown"
+        )
+    except Exception:
+        return unknown_note
+
+
 def _is_legacy_mcp_command(command: Any) -> bool:
     if isinstance(command, list):
         command = command[0] if command and isinstance(command[0], str) else ""
@@ -242,6 +280,8 @@ def doctor(plain, json_output, fix):
              else f"OFF; to turn on again: {ENABLE_COMMAND}"),
         ),
     }
+    census_note = _mcp_census_note()
+    info_rows[T("MCP 内存观测", "MCP memory census")] = (census_note, census_note)
     if not historical_imports_allowed():
         info_rows["历史导入"] = (WAITING_TEXT, "WAITING: run penpal install onboard")
     # Sources that cannot be read right now are a status, not a failure (issue #22). Checked for every source
