@@ -27,10 +27,11 @@ from penpal.store.migration_v41 import migrate_v41
 from penpal.store.migration_v42 import migrate_v42
 from penpal.store.migration_v43 import migrate_v43
 from penpal.store.migration_v44 import migrate_v44
+from penpal.store.migration_v45 import migrate_v45
 
 LOGGER = logging.getLogger("penpal.store.migrations")
 
-SCHEMA_VERSION = 44
+SCHEMA_VERSION = 45
 
 MIGRATIONS = [
     # v1
@@ -278,6 +279,7 @@ MIGRATIONS = [
     migrate_v43,
     # v44 — empty native structural relation store and transactional lifecycle invalidation.
     migrate_v44,
+    migrate_v45,
 ]
 
 

@@ -37,7 +37,10 @@ def test_v43_to_v44_backup_preserves_material_and_assets_without_backfill(tmp_pa
     path=tmp_path/'historical.sqlite'
     with closing(sqlite3.connect(path)) as conn:
         create_schema_through(conn,43,monkeypatch);fixture(conn);before=snapshot(conn)
-        migrations.run_migrations(conn);migrations.run_migrations(conn)
+        # Exercise the historical v44 step, independent of the current latest schema.
+        with monkeypatch.context() as historical:
+            historical.setattr(migrations,"MIGRATIONS",migrations.MIGRATIONS[:44])
+            migrations.run_migrations(conn);migrations.run_migrations(conn)
         assert version(conn)==44 and snapshot(conn)==before
         assert all(conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]==0 for name in DERIVED)
         assert conn.execute("SELECT COUNT(*) FROM _schema_version WHERE version=44").fetchone()[0]==1
