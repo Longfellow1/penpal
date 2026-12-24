@@ -200,6 +200,43 @@ def build_server(
         payload = tools.get_evidence(token_provider(), evidence_id, full, context_turns, client=client_provider())
         return _result(payload)
 
+    @server.tool(description=(
+        "Validate a host-declared judgment, decision, metric, or counterexample draft against exactly one "
+        "authorized captured evidence span. Read get_evidence(full=true) first for projection_sha256. "
+        "Use Python-style Unicode code point offsets, end exclusive, against evidence.text, not original. "
+        "A matching quote is not a verified interpretation, user-authored assertion or durable receipt. "
+        "No memory or evidence is written. Unknown author and input modality are reported explicitly."
+    ))
+    def validate_judgment_draft(
+        evidence_id: Annotated[Any, Field(json_schema_extra={"type": "string"})],
+        kind: Annotated[Any, Field(json_schema_extra={"type": "string", "enum": list(tools.JUDGMENT_TYPES)})],
+        declared_payload: Annotated[Any, Field(json_schema_extra={"type": "string", "maxLength": tools.JUDGMENT_PAYLOAD_MAX})],
+        projection_sha256: Annotated[Any, Field(json_schema_extra={"type": "string", "pattern": "^[0-9a-f]{64}$"})],
+        start: Annotated[Any, Field(json_schema_extra={"type": "integer", "minimum": 0})],
+        end: Annotated[Any, Field(json_schema_extra={"type": "integer", "minimum": 1})],
+        quote: Annotated[Any, Field(json_schema_extra={"type": "string", "maxLength": tools.JUDGMENT_QUOTE_MAX})],
+    ) -> CallToolResult:
+        return _result(tools.validate_judgment_draft(
+            token_provider(), evidence_id, kind, declared_payload, projection_sha256, start, end, quote,
+            client=client_provider()))
+
+    @server.tool(description=(
+        "Read a host-owned decision's explicitly declared evidence group or revision chain. "
+        "Supply 1–8 known mem_ IDs; no keyword grouping, history discovery, automatic event association, "
+        "or truth/completeness assertion. Revisions are sorted only by existing explicit supersedes links. "
+        "Every evidence reference must remain authorized; otherwise unknown, with no partial data. "
+        "Call get_evidence for authorized source readback."
+    ))
+    def get_judgment_lineage(
+        memory_ids: Annotated[Any, Field(json_schema_extra={
+            "type": "array", "minItems": 1, "maxItems": 8,
+            "items": {"type": "string", "pattern": "^mem_[1-9][0-9]*$"},
+            "description": "Known IDs of this host's decisions; use one for a declared evidence group."})],
+    ) -> CallToolResult:
+        from penpal.mcp.judgment_lineage import get_judgment_lineage as read_lineage
+
+        return _result(read_lineage(token_provider(), memory_ids, client=client_provider()))
+
     @server.tool(description=BRIEF_DESCRIPTION)
     def get_project_brief(
         project: Annotated[Any, Field(json_schema_extra={

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+import hashlib
 import json
 import re
 from contextlib import closing
@@ -40,6 +41,12 @@ MAX_KEYWORD_CJK_CHARS = 12
 MAX_KEYWORD_WORDS = 6
 TOOL_SEARCH_CONTEXT = "search_context"
 TOOL_GET_EVIDENCE = "get_evidence"
+TOOL_VALIDATE_JUDGMENT_DRAFT = "validate_judgment_draft"
+JUDGMENT_TYPES = ("judgment", "decision", "metric", "counterexample")
+JUDGMENT_EVIDENCE_TYPES = ("semantic_event", "keyboard_chunk", "clipboard_copy", "ax_text_capture")
+JUDGMENT_PROJECTION = "redacted_stored_text_v1"
+JUDGMENT_QUOTE_MAX = 512
+JUDGMENT_PAYLOAD_MAX = 1000
 TOOL_GET_TIMELINE = "get_timeline"
 TOOL_RATE_RESULT = "rate_result"
 TOOL_COMMIT_MEMORY = "commit_memory"
@@ -152,6 +159,11 @@ def configure(*, mask_emails: bool, mask_phones: bool = True) -> None:
     global _mask_emails_at_query, _mask_phones_at_query
     _mask_emails_at_query = bool(mask_emails)
     _mask_phones_at_query = bool(mask_phones)
+
+
+def _publication_policy_stamp() -> tuple[bool, bool]:
+    """Current process-level redaction settings, not a persisted policy revision."""
+    return _mask_emails_at_query, _mask_phones_at_query
 
 
 def _redact_text(text: str) -> str:
@@ -585,6 +597,20 @@ def _gate(token: Optional[str], client: Optional[str], tool: str):
     return decision, None
 
 
+def _late_publication_denial(decision, tool: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Correct a tentative allow audit when the final gate rejects publication.
+
+    One bounded correction, no retry loop. If the authoritative store is gone it
+    cannot safely accept even the correction.
+    """
+    try:
+        audit.record(client=decision.client, tool=tool, allowed=False,
+                     reason_code="publication_changed", scope=decision.scope)
+    except DatabasePathConflict:
+        pass
+    return payload
+
+
 def _parse_evidence_id(raw: str) -> Optional[int]:
     body = raw[4:]
     if raw.startswith("evd_") and body.isascii() and body.isdigit() and len(body) < 19:
@@ -611,10 +637,15 @@ def _get_evidence_authorized(token, evidence_id, full, context_turns, *, client,
     decision, denied = _gate(token, client, TOOL_GET_EVIDENCE)
     if denied is not None:
         return denied
+    policy = _publication_policy_stamp()
     selected: dict[str, Any] = {"stamp": stamp}
     payload = _redact_payload(_notice_captured_content(
         _get_evidence(decision.grant, evidence_id, full, context_turns, selected=selected)))
     if "evidence" in payload:
+        if full is True and selected["row"]["event_type"] in JUDGMENT_EVIDENCE_TYPES:
+            ev = payload["evidence"]
+            ev["projection_version"] = JUDGMENT_PROJECTION
+            ev["projection_sha256"] = _judgment_projection_hash(selected["row"], ev["text"])
         verified = _publish_evidence(token, client, decision.grant, selected)
         if verified == "denied":
             audit.record(client=decision.client, tool=TOOL_GET_EVIDENCE, allowed=False,
@@ -628,11 +659,20 @@ def _get_evidence_authorized(token, evidence_id, full, context_turns, *, client,
     audit.record(client=decision.client, tool=TOOL_GET_EVIDENCE, allowed=True,
                  reason_code=payload.get("status", "error"), scope=decision.scope,
                  result_count=1 if "evidence" in payload else 0)
+    if "evidence" in payload:
+        selected["row"] = {**selected["row"], "stored_available": int(selected["available"])}
+        verified = _publish_evidence(token, client, decision.grant, selected, persist_availability=False)
+        if verified == "denied":
+            return _late_publication_denial(decision, TOOL_GET_EVIDENCE, permission_denied())
+        if verified != "ok":
+            return _late_publication_denial(decision, TOOL_GET_EVIDENCE, dict(EVIDENCE_NOT_FOUND))
+        if _publication_policy_stamp() != policy:
+            return _late_publication_denial(decision, TOOL_GET_EVIDENCE, redaction_failed())
     database_authority_stamp(expected=stamp)
     return payload
 
 
-def _publish_evidence(token, client, grant, selected) -> str:
+def _publish_evidence(token, client, grant, selected, *, persist_availability=True) -> str:
     """Authorize this exact payload in one snapshot, after external reads/redaction."""
     conn = get_conn()
     database_authority_stamp(conn, expected=selected["stamp"])
@@ -655,7 +695,7 @@ def _publish_evidence(token, client, grant, selected) -> str:
                                                 turns=selected["turns"], **scope)
                 if neighbours != selected["neighbours"]:
                     return "not_found"
-            if selected["available"] != bool(initial["stored_available"]):
+            if persist_availability and selected["available"] != bool(initial["stored_available"]):
                 conn.execute("UPDATE evidence SET available = ? WHERE id = ?",
                              (int(selected["available"]), initial["evidence_id"]))
             database_authority_stamp(conn, expected=selected["stamp"])
@@ -760,6 +800,102 @@ def _get_evidence(grant: Grant, evidence_id: Any, full: Any = False, context_tur
     if original is not None:
         evidence["original"] = original
     return {"status": "ok", "evidence": evidence}
+
+
+def _judgment_projection_hash(row, visible_text: str) -> str:
+    """Hash only the versioned *visible* projection and its visible identity, never raw data.
+
+    A content comparison, not a signed receipt, durable store revision, or policy revision.
+    """
+    value = [JUDGMENT_PROJECTION, f"evd_{row['evidence_id']}", f"evt_{row['event_id']}",
+             row["source"], row["occurred_at"], visible_text]
+    return hashlib.sha256(json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def validate_judgment_draft(token: Optional[str], evidence_id: Any, kind: Any, declared_payload: Any,
+                            projection_sha256: Any, start: Any, end: Any, quote: Any, *,
+                            client: Optional[str] = None) -> dict[str, Any]:
+    """Validate an exact visible anchor, never the interpretation or the speaker's identity."""
+    try:
+        stamp = database_authority_stamp()
+        policy = _publication_policy_stamp()
+        decision, denied = _gate(token, client, TOOL_VALIDATE_JUDGMENT_DRAFT)
+        if denied is not None:
+            return denied
+        if (not isinstance(evidence_id, str) or not isinstance(kind, str) or kind not in JUDGMENT_TYPES
+                or not isinstance(declared_payload, str) or not 0 < len(declared_payload) <= JUDGMENT_PAYLOAD_MAX
+                or not declared_payload.strip() or not isinstance(projection_sha256, str)
+                or re.fullmatch(r"[0-9a-f]{64}", projection_sha256) is None
+                or type(start) is not int or type(end) is not int
+                or not 0 <= start < end or not 0 < end - start <= JUDGMENT_QUOTE_MAX
+                or not isinstance(quote, str) or not quote.strip() or len(quote) != end - start
+                or any(0xD800 <= ord(ch) <= 0xDFFF for ch in declared_payload + quote)):
+            return {"status": "invalid_argument", "message": "Supply a supported kind, bounded declared payload, "
+                    "full-evidence projection hash, and exact nonempty Unicode span (end exclusive)."}
+        numeric = _parse_evidence_id(evidence_id)
+        if numeric is None:
+            return dict(EVIDENCE_NOT_FOUND)
+        grant = decision.grant
+        conn = get_conn()
+        database_authority_stamp(conn, expected=stamp)
+        raw = scoped_evidence(numeric, sources=_scope_sources(grant, None), buckets=list(grant.buckets),
+                              event_type=JUDGMENT_EVIDENCE_TYPES, conn=conn)
+        if raw is None:
+            return dict(EVIDENCE_NOT_FOUND)
+        selected = {"stamp": stamp, "conn": conn, "row": raw}
+        try:
+            visible = _redact_text((raw["excerpt_text"] or "")[:FULL_TEXT_CHARS])
+            current_hash = _judgment_projection_hash(raw, visible)
+            clean_payload = _redact_text(declared_payload)
+        except Exception:
+            return redaction_failed()
+        # Publication is required even for a stale or mismatched anchor: no existence oracle.
+        verified = _publish_evidence(token, client, grant, selected, persist_availability=False)
+        if verified == "denied":
+            return permission_denied()
+        if verified != "ok":
+            return dict(EVIDENCE_NOT_FOUND)
+        # Query-time policy is fixed at MCP process startup, but fail closed on in-process drift.
+        try:
+            if _redact_text((raw["excerpt_text"] or "")[:FULL_TEXT_CHARS]) != visible:
+                return redaction_failed()
+            if _redact_text(declared_payload) != clean_payload:
+                return redaction_failed()
+        except Exception:
+            return redaction_failed()
+        if current_hash != projection_sha256:
+            result = {"status": "stale", "message": "Read full evidence again; the visible projection differs."}
+        elif end > len(visible) or visible[start:end] != quote:
+            result = {"status": "invalid_anchor", "message": "The quote does not equal the specified visible span."}
+        elif len(clean_payload) > JUDGMENT_PAYLOAD_MAX:
+            result = {"status": "invalid_argument", "message": "The redacted declared payload exceeds the limit."}
+        else:
+            result = {"status": "ok", "draft": {
+                "kind": kind, "declared_payload": clean_payload, "assertion_status": "unverified_host_interpretation",
+                "anchor_status": "verified_projection_span", "author": "unknown", "input_modality": "unknown",
+                "policy_revision": "unknown", "persisted": False,
+                "anchor": {"evidence_id": f"evd_{raw['evidence_id']}", "event_id": f"evt_{raw['event_id']}",
+                           "source": raw["source"], "occurred_at": raw["occurred_at"],
+                           "projection_version": JUDGMENT_PROJECTION, "projection_sha256": current_hash,
+                           "start": start, "end": end, "quote": visible[start:end]}
+            }, "content_notice": CONTENT_NOTICE}
+        audit.record(client=decision.client, tool=TOOL_VALIDATE_JUDGMENT_DRAFT, allowed=True,
+                     reason_code=result["status"], scope=decision.scope, result_count=int(result["status"] == "ok"))
+        # Reuse the same exact-row/same-grant snapshot after audit. The audit
+        # write is not proof that the response still has authorization.
+        verified = _publish_evidence(token, client, grant, selected, persist_availability=False)
+        if verified == "denied":
+            return _late_publication_denial(decision, TOOL_VALIDATE_JUDGMENT_DRAFT, permission_denied())
+        if verified != "ok":
+            return _late_publication_denial(decision, TOOL_VALIDATE_JUDGMENT_DRAFT, dict(EVIDENCE_NOT_FOUND))
+        if _publication_policy_stamp() != policy:
+            return _late_publication_denial(decision, TOOL_VALIDATE_JUDGMENT_DRAFT, redaction_failed())
+        database_authority_stamp(expected=stamp)
+        return result
+    except DatabasePathConflict:
+        return permission_denied()
+    except sqlite3.Error:
+        return dict(EVIDENCE_NOT_FOUND)
 
 
 def _parse_cursor(raw: Any) -> tuple[str, int]:

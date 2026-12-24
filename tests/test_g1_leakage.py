@@ -44,6 +44,9 @@ def _isolated_home(tmp_path, monkeypatch):
 G1_COVERED_TOOLS = {
     "search_context": {"keywords", "time_range", "sources", "limit", "include_penpal_echoes", "authority", "max_chars", "session_id", "verbose"},
     "get_evidence": {"evidence_id", "full", "context_turns"},
+    # Bounded same-owner revision/hidden/missing/revocation tests: test_judgment_lineage.py.
+    "validate_judgment_draft": {"evidence_id", "kind", "declared_payload", "projection_sha256", "start", "end", "quote"},
+    "get_judgment_lineage": {"memory_ids"},
     "get_timeline": {"start", "end", "sources", "limit", "cursor", "include_penpal_echoes"},
     # M2-3: its G1 tests (unseen / other-bucket ids, differential) live in tests/test_feedback.py
     "rate_result": {"result_id", "verdict", "note", "query"},
@@ -55,6 +58,15 @@ G1_COVERED_TOOLS = {
 }
 G1_COVERED_RESPONSE_FIELDS = {
     "status", "reason_code", "message", "next_action", "content_notice",
+    "evidence.projection_sha256", "evidence.projection_version",
+    "draft", "draft.kind", "draft.declared_payload", "draft.assertion_status", "draft.anchor_status",
+    "draft.author", "draft.input_modality", "draft.policy_revision", "draft.persisted", "draft.anchor",
+    "draft.anchor.evidence_id", "draft.anchor.event_id", "draft.anchor.source", "draft.anchor.occurred_at",
+    "draft.anchor.projection_version", "draft.anchor.projection_sha256", "draft.anchor.start", "draft.anchor.end", "draft.anchor.quote",
+    "relation", "semantic_membership", "cross_source", "revisions",
+    "revisions[].id", "revisions[].content", "revisions[].authority", "revisions[].created_at",
+    "revisions[].evidence", "revisions[].evidence[].evidence_id", "revisions[].evidence[].event_id",
+    "revisions[].evidence[].source", "revisions[].evidence[].occurred_at",
     "results", "results[].id", "results[].snippet", "results[].occurred_at", "results[].source",
     "results[].bucket", "results[].evidence_id", "results[].evidence_available", "results[].match", "results[].match_reason",
     "results[].occurrences", "results[].first_seen", "results[].last_seen",
@@ -693,6 +705,26 @@ def _observed_response_fields(monkeypatch=None) -> set[str]:
         search(token, [SHARED_WORD], time_range={"start": "bad"}),    # invalid_argument
         search("kp_nope", [SHARED_WORD]),                               # permission_denied
     ]
+    from penpal.mcp import judgment_lineage, memory_tools
+    writer = auth.create_grant("lineage-guard", buckets=["Work"], sources=["claude_code"], operations=["read", "write"])
+    item = memory_tools.commit_memory(writer, [{"type": "decision", "scope": "global",
+                                      "content": "synthetic lineage guard", "evidence_ids": [evd(file_event)]}],
+                                      client="lineage-guard")["items"][0]["id"]
+    responses.extend([
+        judgment_lineage.get_judgment_lineage(writer, [item], client="lineage-guard"),
+        judgment_lineage.get_judgment_lineage(writer, ["mem_999999"], client="lineage-guard"),
+        judgment_lineage.get_judgment_lineage("kp_nope", [item], client="lineage-guard"),
+    ])
+    assert responses[-3]["status"] == "ok"
+    projected = tools.get_evidence(token, evd(file_event), full=True, client="guard")
+    ev = projected["evidence"]
+    draft = dict(evidence_id=ev["id"], kind="judgment", declared_payload="synthetic draft guard",
+                 projection_sha256=ev["projection_sha256"], start=0, end=len(SHARED_WORD), quote=SHARED_WORD)
+    responses.append(projected)
+    result = tools.validate_judgment_draft(token, **draft, client="guard")
+    assert result["status"] == "ok"
+    responses.extend([result, tools.validate_judgment_draft(token, **{**draft, "projection_sha256": "0"*64}, client="guard"),
+                      tools.validate_judgment_draft("kp_nope", **draft, client="guard")])
     fields: set[str] = set()
     for r in responses:
         if "evidence" in r:
