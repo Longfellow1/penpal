@@ -11,8 +11,11 @@ import hashlib
 import os
 import stat
 from dataclasses import dataclass
+from typing import Callable
 
-from penpal.sources.recipes.catalog import HistoryRecipe, ToolRecipe
+from penpal.sources.recipes.catalog import (
+    HistoryRecipe, ToolRecipe, has_bundled_relation_schema, has_bundled_status_schema,
+)
 from penpal.sources.recipes.native_status import (
     NativeTerminalStatus,
     observe_native_status_header,
@@ -40,6 +43,45 @@ class NativeLine:
     witness: NativeWitness | None
 
 
+@dataclass(frozen=True, repr=False)
+class NativeSnapshotIdentity:
+    """Descriptor observation, not a grant or durable file identity."""
+
+    stat_stamp: tuple[int, ...]
+    header_sha256: bytes
+    native_thread_id: str
+
+
+@dataclass(frozen=True, repr=False)
+class NativeSourceScope:
+    """Identity returned by the trusted source/material authority, not caller labels."""
+
+    source_id: int
+    partition: str
+    authorization_revision: str
+
+
+NativeAuthority = Callable[[int, NativeSnapshotIdentity], NativeSourceScope | None]
+
+
+@dataclass(frozen=True, repr=False)
+class NativePublication:
+    """A revalidated publication candidate, not a durable authorization receipt."""
+
+    scope: NativeSourceScope
+    snapshot: NativeSnapshotIdentity
+    terminals: tuple[NativeTerminalStatus, ...]
+    witnesses: tuple[NativeLine, ...]
+
+
+def _valid_scope(scope: NativeSourceScope | None) -> bool:
+    return (type(scope) is NativeSourceScope
+            and type(scope.source_id) is int and scope.source_id > 0
+            and type(scope.partition) is str and 0 < len(scope.partition) <= 4096
+            and type(scope.authorization_revision) is str
+            and 0 < len(scope.authorization_revision) <= 256)
+
+
 def _stamp(fd: int) -> tuple[int, ...]:
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode) or st.st_nlink == 0:
@@ -51,7 +93,8 @@ def _stamp(fd: int) -> tuple[int, ...]:
 class NativeSnapshotReader:
     """One immutable bounded view. Instances and internal observations are not credentials."""
 
-    def __init__(self, fd: int, tool: ToolRecipe, history: HistoryRecipe):
+    def __init__(self, fd: int, tool: ToolRecipe, history: HistoryRecipe, *,
+                 authority: NativeAuthority | None = None):
         if type(fd) is not int or fd < 0:
             raise NativeSnapshotUnknown("invalid descriptor")
         self._fd = None
@@ -59,6 +102,10 @@ class NativeSnapshotReader:
         self._tool = tool
         self._history = history
         self._generation = object()
+        self._authority = authority
+        self._scope = None
+        self._relation_capability = has_bundled_relation_schema(tool, history)
+        self._status_capability = has_bundled_status_schema(tool, history)
         try:
             self._fd = os.dup(fd)
             self._stamp = _stamp(self._fd)
@@ -77,6 +124,15 @@ class NativeSnapshotReader:
             self._offset = self._header_end
             self._number = 1
             self._check_header()
+            native_id = (self._status_header.thread_id if self._status_header is not None
+                         else self._witness_header.native_id)
+            if (self._status_header is not None and self._witness_header is not None
+                    and native_id != self._witness_header.native_id):
+                raise NativeSnapshotUnknown("native header identity mismatch")
+            self._identity = NativeSnapshotIdentity(self._stamp, self._header_hash, native_id)
+            if authority is not None:
+                self._scope = self._get_scope()
+                self._check_header()
         except (OSError, UnicodeError, NativeSnapshotUnknown) as exc:
             self.close()
             raise NativeSnapshotUnknown("unavailable native snapshot") from exc
@@ -94,6 +150,11 @@ class NativeSnapshotReader:
 
     def _check(self) -> None:
         try:
+            if (self._tool.enabled is not True or self._tool.readable is not True
+                    or not (self._relation_capability or self._status_capability)
+                    or self._relation_capability != has_bundled_relation_schema(self._tool, self._history)
+                    or self._status_capability != has_bundled_status_schema(self._tool, self._history)):
+                raise NativeSnapshotUnknown("packaged schema no longer current")
             if (self._fd is None or _stamp(self._fd) != self._stamp
                     or _stamp(self._source_fd) != self._stamp):
                 raise NativeSnapshotUnknown("descriptor snapshot changed")
@@ -127,11 +188,60 @@ class NativeSnapshotReader:
 
     def is_current(self) -> bool:
         try:
-            self._check_header()
+            if self._authority is not None:
+                self._check_scope()
+            else:
+                self._check_header()
             return True
         except (OSError, NativeSnapshotUnknown):
             self.close()
             return False
+
+    def _get_scope(self) -> NativeSourceScope:
+        # The callback is supplied by the trusted reader host; it must resolve
+        # the descriptor to the actual source, partition and authorized revision.
+        if self._authority is None:
+            raise NativeSnapshotUnknown("no authority")
+        try:
+            scope = self._authority(self._source_fd, self._identity)
+        except Exception as exc:
+            raise NativeSnapshotUnknown("authority unavailable") from exc
+        if not _valid_scope(scope):
+            raise NativeSnapshotUnknown("source authority unavailable")
+        return scope
+
+    def _check_scope(self) -> None:
+        self._check_header()
+        if self._scope is None or self._get_scope() != self._scope:
+            raise NativeSnapshotUnknown("source or authorization changed")
+        self._check_header()
+
+    def publish(self) -> NativePublication:
+        """Complete bounded batch revalidated at return, not safe for later reuse.
+
+        The authority callback owns lookup/ACL; this reader cannot establish
+        hostile-writer atomicity or revoke data already returned. A later
+        persistence/serving transaction must independently revalidate.
+        """
+        try:
+            self._check_scope()
+            if self._stamp[2] > _MAX_BATCH_BYTES:
+                raise NativeSnapshotUnknown("oversized publication snapshot")
+            terminals = self.terminal_statuses() if self._status_header is not None else ()
+            witnesses = []
+            if self._witness_header is not None:
+                # Restart only within same verified immutable snapshot.
+                self._offset, self._number = self._header_end, 1
+                while True:
+                    line = self.read_next_witness()
+                    if line is None:
+                        break
+                    witnesses.append(line)
+            self._check_scope()
+            return NativePublication(self._scope, self._identity, terminals, tuple(witnesses))
+        except (OSError, UnicodeError, NativeSnapshotUnknown) as exc:
+            self.close()
+            raise NativeSnapshotUnknown("unavailable native publication") from exc
 
     def read_next_witness(self) -> NativeLine | None:
         """Return next physical row's optional witness, or None at exact EOF.
@@ -141,10 +251,12 @@ class NativeSnapshotReader:
         """
         try:
             self._check_header()
-            if self._witness_header is None:
-                raise NativeSnapshotUnknown("unsupported witness schema")
+            if self._witness_header is None or self._stamp[2] > _MAX_BATCH_BYTES:
+                raise NativeSnapshotUnknown("unsupported or oversized witness snapshot")
             if self._offset == self._stamp[2]:
                 return None
+            if self._number > _MAX_BATCH_RECORDS:
+                raise NativeSnapshotUnknown("too many witness records")
             raw, end = self._line(self._offset)
             witness = observe_native_witness(
                 self._tool, self._history, raw.decode("utf-8", "strict"),
