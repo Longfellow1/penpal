@@ -13,7 +13,7 @@ from collections import Counter
 from dataclasses import dataclass
 
 from penpal.sources.recipes.catalog import (
-    HistoryRecipe,
+    NativeRecipe,
     ToolRecipe,
     has_bundled_status_schema,
 )
@@ -26,7 +26,7 @@ _MAX_BATCH_CHARS = 2_097_152
 @dataclass(frozen=True, repr=False, eq=False)
 class NativeStatusHeader:
     tool: ToolRecipe
-    history: HistoryRecipe
+    history: NativeRecipe
     file_generation: object
     thread_id: str
 
@@ -42,7 +42,7 @@ class NativeTerminalStatus:
 
 
 def observe_native_status_header(
-    tool: ToolRecipe, history: HistoryRecipe, raw: str, *,
+    tool: ToolRecipe, history: NativeRecipe, raw: str, *,
     first_record_number: int, file_generation: object,
 ) -> NativeStatusHeader | None:
     if (type(first_record_number) is not int or first_record_number != 1
@@ -61,7 +61,7 @@ def observe_native_status_header(
 
 
 def observe_native_terminal_batch(
-    tool: ToolRecipe, history: HistoryRecipe, records: tuple[str, ...], *,
+    tool: ToolRecipe, history: NativeRecipe, records: tuple[str, ...], *,
     header: NativeStatusHeader | None, file_generation: object,
 ) -> tuple[NativeTerminalStatus, ...] | None:
     """Records immediately after physical header; None means batch-level unknown.

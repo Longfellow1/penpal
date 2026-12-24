@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from penpal.sources.recipes.catalog import (
-    HistoryRecipe, ToolRecipe, has_bundled_relation_schema, has_bundled_status_schema,
+    NativeRecipe, NativeStructureRecipe, ToolRecipe, has_bundled_relation_schema, has_bundled_status_schema,
 )
 from penpal.sources.recipes.native_status import (
     NativeTerminalStatus,
@@ -59,6 +59,26 @@ class NativeSourceScope:
     source_id: int
     partition: str
     authorization_revision: str
+    adapter: str = ""
+    schema_id: str = ""
+
+
+@dataclass(frozen=True, repr=False)
+class NativePartitionRequest:
+    """Exact observed adapter/source partition selected by trusted reader host."""
+
+    source_id: int
+    partition: str
+    adapter: str
+    schema_id: str
+
+
+def _valid_request(request: NativePartitionRequest | None) -> bool:
+    return (type(request) is NativePartitionRequest
+            and type(request.source_id) is int and request.source_id > 0
+            and type(request.partition) is str and 0 < len(request.partition) <= 4096
+            and type(request.adapter) is str and 0 < len(request.adapter) <= 64
+            and type(request.schema_id) is str and 0 < len(request.schema_id) <= 64)
 
 
 NativeAuthority = Callable[[int, NativeSnapshotIdentity], NativeSourceScope | None]
@@ -93,8 +113,9 @@ def _stamp(fd: int) -> tuple[int, ...]:
 class NativeSnapshotReader:
     """One immutable bounded view. Instances and internal observations are not credentials."""
 
-    def __init__(self, fd: int, tool: ToolRecipe, history: HistoryRecipe, *,
-                 authority: NativeAuthority | None = None):
+    def __init__(self, fd: int, tool: ToolRecipe, history: NativeRecipe, *,
+                 authority: NativeAuthority | None = None,
+                 expected: NativePartitionRequest | None = None):
         if type(fd) is not int or fd < 0:
             raise NativeSnapshotUnknown("invalid descriptor")
         self._fd = None
@@ -103,6 +124,11 @@ class NativeSnapshotReader:
         self._history = history
         self._generation = object()
         self._authority = authority
+        self._expected = expected
+        if type(history) is NativeStructureRecipe:
+            if (authority is None or not _valid_request(expected)
+                    or expected.adapter != tool.adapter or expected.schema_id != history.schema_id):
+                raise NativeSnapshotUnknown("structural source binding required")
         self._scope = None
         self._relation_capability = has_bundled_relation_schema(tool, history)
         self._status_capability = has_bundled_status_schema(tool, history)
@@ -208,6 +234,12 @@ class NativeSnapshotReader:
             raise NativeSnapshotUnknown("authority unavailable") from exc
         if not _valid_scope(scope):
             raise NativeSnapshotUnknown("source authority unavailable")
+        if self._expected is not None:
+            if (scope.source_id, scope.partition, scope.adapter, scope.schema_id) != (
+                self._expected.source_id, self._expected.partition,
+                self._expected.adapter, self._expected.schema_id,
+            ):
+                raise NativeSnapshotUnknown("source partition or schema mismatch")
         return scope
 
     def _check_scope(self) -> None:
@@ -294,3 +326,22 @@ class NativeSnapshotReader:
         except (OSError, UnicodeError, NativeSnapshotUnknown) as exc:
             self.close()
             raise NativeSnapshotUnknown("unavailable native status snapshot") from exc
+
+
+def publish_native_structure(
+    fd: int, tool: ToolRecipe, request: NativePartitionRequest, *,
+    authority: NativeAuthority,
+) -> NativePublication:
+    """Explicit opt-in host entry point for an already-open adapter descriptor.
+
+    No path resolution, second open, capture, or authority invention. The host
+    must supply the actual source partition and independent resolver; callers
+    cannot obtain a production authorization receipt from this object.
+    """
+    if not _valid_request(request):
+        raise NativeSnapshotUnknown("invalid structural request")
+    structures = [r for r in tool.native_structures if r.schema_id == request.schema_id]
+    if len(structures) != 1:
+        raise NativeSnapshotUnknown("unsupported structural schema")
+    with NativeSnapshotReader(fd, tool, structures[0], authority=authority, expected=request) as reader:
+        return reader.publish()

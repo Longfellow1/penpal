@@ -34,6 +34,7 @@ _ALLOWED_TOP_KEYS = {
     "adapter",
     "detect",
     "history",
+    "native_structures",
     "mcp",
 }
 _ALLOWED_DETECT_KEYS = {"any"}
@@ -227,6 +228,41 @@ class HistoryRecipe:
     native_status_rules: tuple[NativeStatusRule, ...] = ()
 
 
+@dataclass(frozen=True)
+class NativeStructureRecipe:
+    """Adapter-owned structural schema, with no glob or content fields."""
+
+    schema_id: str
+    producer_commit: str
+    native_status_rules: tuple[NativeStatusRule, ...]
+    native_witness_rules: tuple[NativeWitnessRule, ...]
+
+
+NativeRecipe = HistoryRecipe | NativeStructureRecipe
+
+
+def _parse_native_structures(value: Any, adapter: str) -> tuple[NativeStructureRecipe, ...]:
+    if type(value) is not list or len(value) > 4 or (value and not adapter):
+        raise ValueError("structural schema requires a named adapter")
+    out = []
+    for rule in value:
+        keys = {"schema_id", "producer_commit", "native_status_rules", "native_witness_rules"}
+        if type(rule) is not dict or not {"schema_id", "producer_commit"} <= set(rule) <= keys:
+            raise ValueError("fixed structural-only schema shape required")
+        name, commit = rule["schema_id"], rule["producer_commit"]
+        if (type(name) is not str or not re.fullmatch(r"[a-z0-9_-]{1,64}", name)
+                or type(commit) is not str or not re.fullmatch(r"[0-9a-f]{40}", commit)):
+            raise ValueError("literal schema ID and pinned producer commit required")
+        status = _parse_native_status_rules(rule.get("native_status_rules", []))
+        witness = _parse_native_rules(rule.get("native_witness_rules", []))
+        if not status and not witness:
+            raise ValueError("missing structural capability")
+        out.append(NativeStructureRecipe(name, commit, status, witness))
+    if len({r.schema_id for r in out}) != len(out):
+        raise ValueError("ambiguous schema ID")
+    return tuple(out)
+
+
 @dataclass
 class McpConfig:
     config: str
@@ -248,6 +284,7 @@ class ToolRecipe:
     # Internal loader attestation; parser input cannot set this.
     _role_attestations: tuple = field(default=(), init=False, repr=False, compare=False)
     enabled: bool = True
+    native_structures: tuple[NativeStructureRecipe, ...] = ()
 
 
 def expand_vars_and_tilde(text: str, env: Mapping[str, str] | None = None) -> str:
@@ -476,6 +513,7 @@ def parse_recipe_dict(data: dict[str, Any], origin: str = "<memory>") -> ToolRec
         detect=DetectConfig(any=detect_rules),
         history=history_entries,
         mcp=mcp_config,
+        native_structures=_parse_native_structures(data.get("native_structures", []), adapter),
     )
 
 
@@ -493,7 +531,14 @@ def get_default_catalog_dir() -> Path:
     return Path(__file__).resolve().parent.parent / "catalog"
 
 
-def _role_schema_snapshot(tool: ToolRecipe, history: HistoryRecipe) -> tuple:
+def _role_schema_snapshot(tool: ToolRecipe, history: NativeRecipe) -> tuple:
+    if type(history) is NativeStructureRecipe:
+        return ("native-structure", tool.id, tool.adapter, bool(tool.readable),
+                history.schema_id, history.producer_commit,
+                tuple(tuple(getattr(r, k) for k in NativeStatusRule.__dataclass_fields__)
+                      for r in history.native_status_rules),
+                tuple(tuple(getattr(r, k) for k in NativeWitnessRule.__dataclass_fields__)
+                      for r in history.native_witness_rules))
     # Binding includes the actual history object and all interpretation-affecting fields.
     return (
         tool.id, tool.adapter, bool(tool.readable), history.format, history.glob,
@@ -508,8 +553,9 @@ def _role_schema_snapshot(tool: ToolRecipe, history: HistoryRecipe) -> tuple:
     )
 
 
-def _has_bundled_schema(tool: ToolRecipe, history: HistoryRecipe) -> bool:
-    if tool.user_recipe or not any(h is history for h in tool.history):
+def _has_bundled_schema(tool: ToolRecipe, history: NativeRecipe) -> bool:
+    members = tool.native_structures if type(history) is NativeStructureRecipe else tool.history
+    if tool.user_recipe or not any(h is history for h in members):
         return False
     try:
         return any(h is history and snapshot == _role_schema_snapshot(tool, history)
@@ -522,11 +568,11 @@ def has_bundled_role_schema(tool: ToolRecipe, history: HistoryRecipe) -> bool:
     return bool(history.declared_role_field) and _has_bundled_schema(tool, history)
 
 
-def has_bundled_relation_schema(tool: ToolRecipe, history: HistoryRecipe) -> bool:
+def has_bundled_relation_schema(tool: ToolRecipe, history: NativeRecipe) -> bool:
     return bool(history.native_witness_rules) and _has_bundled_schema(tool, history)
 
 
-def has_bundled_status_schema(tool: ToolRecipe, history: HistoryRecipe) -> bool:
+def has_bundled_status_schema(tool: ToolRecipe, history: NativeRecipe) -> bool:
     return bool(history.native_status_rules) and _has_bundled_schema(tool, history)
 
 
@@ -547,6 +593,8 @@ def load_catalog(catalog_dir: Path | None = None) -> list[ToolRecipe]:
                 and toml_file.stem == recipe.id):
             recipe._role_attestations = tuple(
                 (h, _role_schema_snapshot(recipe, h)) for h in recipe.history if h.declared_role_field or h.native_witness_rules or h.native_status_rules
+            ) + tuple(
+                (h, _role_schema_snapshot(recipe, h)) for h in recipe.native_structures
             )
         recipes.append(recipe)
     return recipes

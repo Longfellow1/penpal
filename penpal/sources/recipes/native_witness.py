@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from penpal.sources.recipes.catalog import (
-    HistoryRecipe,
+    NativeRecipe,
     ToolRecipe,
     has_bundled_relation_schema,
 )
@@ -31,7 +31,7 @@ _MISSING = object()
 @dataclass(frozen=True, repr=False, eq=False)
 class NativeHeader:
     tool: ToolRecipe = field(compare=False)
-    history: HistoryRecipe = field(compare=False)
+    history: NativeRecipe = field(compare=False)
     file_generation: object = field(compare=False)
     native_id: str
 
@@ -69,7 +69,7 @@ def _valid_id(value: Any) -> bool:
 
 def observe_native_header(
     tool: ToolRecipe,
-    history: HistoryRecipe,
+    history: NativeRecipe,
     raw: str,
     *,
     first_record_number: int,
@@ -93,7 +93,7 @@ def observe_native_header(
 
 def observe_native_witness(
     tool: ToolRecipe,
-    history: HistoryRecipe,
+    history: NativeRecipe,
     raw: str,
     *,
     header: NativeHeader | None,
