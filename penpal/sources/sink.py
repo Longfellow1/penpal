@@ -3,11 +3,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 import threading
 import time
 from concurrent.futures import ALL_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import replace
-from typing import Any
+from dataclasses import dataclass, replace
+from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 from penpal.capture.capture_control import source_writes_allowed
@@ -19,8 +20,8 @@ from penpal.store.context_label import context_label
 from penpal.store.models import RawEvent
 from penpal.store.provenance import ProvenanceObservation, declared_role
 from penpal.store.repository import get_conn
-from penpal.store.repository import insert_raw_event
-from penpal.store.sync_repo import add_evidence, ensure_source
+from penpal.store.repository import RawEventDisposition, RawEventWriteResult, insert_raw_event_with_disposition
+from penpal.store.sync_repo import add_evidence_with_disposition, ensure_source
 from penpal.utils.logging import get_logger
 
 LOGGER = get_logger("sources.sink")
@@ -76,37 +77,159 @@ class SourceWritesBlocked(RuntimeError):
     """The source was paused or switched off while its events were being stored (review M5)."""
 
 
+def _source_write_permitted(
+    event: SemanticEvent, raise_when_blocked: bool, *, conn: sqlite3.Connection | None = None
+) -> bool:
+    if source_writes_allowed(event.source, conn=conn):  # paused or switched off (#28)
+        return True
+    if raise_when_blocked:
+        # Scans and imports must not commit a cursor past events that were never stored.
+        raise SourceWritesBlocked(event.source)
+    return False
+
+
+@dataclass(frozen=True)
+class MaterialIdentity:
+    """Exact newly inserted stored material; not original-source availability or attestation."""
+
+    event_id: int
+    evidence_id: int
+    source_id: int
+    source: str
+    source_locator: str
+    external_id: str
+    content_hash: str
+    evidence_locator: str
+    evidence_line: int | None
+    evidence_hash: str
+
+
+@dataclass(frozen=True)
+class MaterialReceipt:
+    row_id: int
+    redacted_event: SemanticEvent | None
+    raw_write: RawEventWriteResult | None
+    evidence_inserted_id: int | None
+    status: Literal["blocked", "new_exact", "existing_exact", "legacy_reused", "unanchored", "mismatch", "no_row"]
+    identity: MaterialIdentity | None = None
+
+
+@dataclass(frozen=True)
+class _MaterialWrite:
+    event: SemanticEvent
+    raw_event: RawEvent
+    raw_write: RawEventWriteResult
+    evidence_inserted_id: int | None
+    evidence_hash: str
+
+
+def _write_material(
+    event: SemanticEvent, *, conn: sqlite3.Connection, raise_when_blocked: bool
+) -> _MaterialWrite | None:
+    if not _source_write_permitted(event, raise_when_blocked, conn=conn):
+        return None
+    if not conn.in_transaction:
+        raise RuntimeError("material persistence requires an active caller-owned transaction")
+    event = redact_event(event)
+    source_id = None
+    source_locator = event.source_locator or event.source
+    if event.external_id or event.source_locator:
+        source_id = ensure_source(event.source, source_locator, conn=conn, commit=False)
+    raw_event = semantic_event_to_raw_event(event, include_named_entities=False, source_id=source_id)
+    raw_write = insert_raw_event_with_disposition(raw_event, conn=conn, commit=False)
+    row_id = raw_write.row_id
+    evidence_hash = hashlib.sha256((event.intent or "").encode("utf-8")).hexdigest()
+    evidence_inserted_id = None
+    if row_id > 0 and event.evidence_locator:
+        evidence_inserted_id = add_evidence_with_disposition(
+            row_id, event.evidence_locator, event.evidence_line, evidence_hash, conn=conn, commit=False
+        ).inserted_id
+
+    return _MaterialWrite(event, raw_event, raw_write, evidence_inserted_id, evidence_hash)
+
+
+def persist_semantic_event_material_receipt(
+    event: SemanticEvent, *, conn: sqlite3.Connection, raise_when_blocked: bool = False
+) -> MaterialReceipt:
+    """Persist material in the caller's active write transaction, without committing or backfill.
+
+    An exact newly inserted source/event/evidence identity is available only for this transaction;
+    existing rows, legacy enrichment, collisions and missing anchors never produce a new identity.
+    The legacy material path remains unchanged, including its idempotent evidence write on a
+    reused row. This receipt does not attest a native source, author, action, relation,
+    original-source availability (including unresolvable locators), or durable commit.
+    A relation writer must decide whether to rollback its savepoint on mismatch;
+    reverify references, authority and commit state before using a receipt.
+    """
+    material = _write_material(event, conn=conn, raise_when_blocked=raise_when_blocked)
+    if material is None:
+        return MaterialReceipt(0, None, None, None, "blocked")
+    event, raw_event, raw_write = material.event, material.raw_event, material.raw_write
+    row_id, source_id = raw_write.row_id, raw_event.source_id
+    evidence_hash, evidence_inserted_id = material.evidence_hash, material.evidence_inserted_id
+    source_locator = event.source_locator or event.source
+
+    if row_id <= 0:
+        return MaterialReceipt(row_id, event, raw_write, evidence_inserted_id, "no_row")
+    if source_id is None or not event.source_locator or not event.external_id or not event.evidence_locator:
+        return MaterialReceipt(row_id, event, raw_write, evidence_inserted_id, "unanchored")
+    row = conn.execute(
+        "SELECT e.source_id,e.source,e.external_id,e.event_type,e.ts_start,e.content_hash,e.content_text,"
+        "e.bucket,e.kind,s.type,s.locator FROM raw_events e LEFT JOIN sources s ON s.id=e.source_id WHERE e.id=?",
+        (row_id,),
+    ).fetchone()
+    expected = (source_id, raw_event.source, event.external_id, raw_event.event_type, raw_event.ts_start,
+                raw_event.content_hash, raw_event.content_text, raw_event.bucket, raw_event.kind,
+                event.source, source_locator)
+    evidence = conn.execute(
+        "SELECT id,event_id,locator,offset_or_line,content_hash FROM evidence WHERE event_id=? AND locator=? LIMIT 2",
+        (row_id, event.evidence_locator),
+    ).fetchall()
+    if (row is None or tuple(row) != expected or len(evidence) != 1
+            or tuple(evidence[0])[1:] != (row_id, event.evidence_locator, event.evidence_line, evidence_hash)):
+        return MaterialReceipt(row_id, event, raw_write, evidence_inserted_id, "mismatch")
+    if raw_write.disposition == RawEventDisposition.INSERTED and evidence_inserted_id == evidence[0][0]:
+        assert raw_event.content_hash is not None
+        identity = MaterialIdentity(
+            row_id, evidence_inserted_id, source_id, event.source, source_locator, event.external_id,
+            raw_event.content_hash, event.evidence_locator, event.evidence_line, evidence_hash,
+        )
+        return MaterialReceipt(row_id, event, raw_write, evidence_inserted_id, "new_exact", identity)
+    if raw_write.disposition == RawEventDisposition.INSERTED:
+        # A newly inserted raw row without a new evidence insert is not a complete new receipt.
+        return MaterialReceipt(row_id, event, raw_write, evidence_inserted_id, "mismatch")
+    # Exact stored material that reached the legacy time/hash path is not a native-ID replay.
+    status = "existing_exact" if raw_write.disposition == RawEventDisposition.EXISTING_EXTERNAL_ID else "legacy_reused"
+    return MaterialReceipt(row_id, event, raw_write, evidence_inserted_id, status)
+
+
+def persist_semantic_event_material(
+    event: SemanticEvent, *, conn: sqlite3.Connection, raise_when_blocked: bool = False
+) -> tuple[int, SemanticEvent | None]:
+    """Compatibility wrapper: caller owns transaction and post-commit backfill."""
+    material = _write_material(event, conn=conn, raise_when_blocked=raise_when_blocked)
+    return (material.raw_write.row_id, material.event) if material is not None else (0, None)
+
+
 def persist_semantic_event(
     event: SemanticEvent, *, async_named_entities: bool = True, raise_when_blocked: bool = False
 ) -> int:
-    if not source_writes_allowed(event.source):  # paused or switched off (#28)
-        if raise_when_blocked:
-            # Scans and imports must not commit a cursor past events that were never stored.
-            raise SourceWritesBlocked(event.source)
+    # Preserve the blocked path even when no database is open. The material helper
+    # also checks the switch for callers who manage their own transaction.
+    if not _source_write_permitted(event, raise_when_blocked):
         return 0
-    event = redact_event(event)
-    source_id = None
-    if event.external_id or event.source_locator:
-        source_id = ensure_source(event.source, event.source_locator or event.source)
-    raw_event = semantic_event_to_raw_event(event, include_named_entities=False, source_id=source_id)
     conn = get_conn()
-    try:
-        row_id = insert_raw_event(raw_event, conn=conn, commit=False)
-        if row_id > 0 and event.evidence_locator:
-            add_evidence(
-                row_id,
-                event.evidence_locator,
-                event.evidence_line,
-                hashlib.sha256((event.intent or "").encode("utf-8")).hexdigest(),
-                conn=conn,
-                commit=False,
-            )
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
+    if conn.in_transaction:
+        raise RuntimeError("persist_semantic_event cannot own an already-active transaction")
+    with conn:
+        # Reserve the writer before reading policy in the transaction: a deferred
+        # read-to-write upgrade can fail with SQLITE_BUSY_SNAPSHOT during backfill.
+        conn.execute("BEGIN IMMEDIATE")
+        row_id, event = persist_semantic_event_material(
+            event, conn=conn, raise_when_blocked=raise_when_blocked
+        )
 
-    if row_id > 0:
+    if row_id > 0 and event is not None:
         if async_named_entities:
             _submit_named_entity_backfill(row_id, event)
         else:
