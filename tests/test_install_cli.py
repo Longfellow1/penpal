@@ -399,7 +399,7 @@ def test_install_init_native_launcher_sets_daemon_program_arguments_and_prints_n
 
     health_plist = tmp_path / "Library" / "LaunchAgents" / "com.penpal.healthcheck.plist"
     h_payload = plistlib.loads(health_plist.read_bytes())
-    assert h_payload["ProgramArguments"] == [str(executable), "healthcheck"]
+    assert h_payload["ProgramArguments"] == [str(executable), "healthcheck", "--scheduled"]
 
     assert "输入监控" in result.output or "Input Monitoring" in result.output
     assert "完全磁盘访问权限" in result.output or "Full Disk Access" in result.output
