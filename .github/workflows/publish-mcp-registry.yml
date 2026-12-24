@@ -1,0 +1,89 @@
+name: Publish stable release to MCP Registry
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing stable tag (vX.Y.Z)
+        required: true
+        type: string
+permissions: {}
+concurrency:
+  group: mcp-registry-publish
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && github.repository == 'Longfellow1/penpal'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Validate published release without running its code
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          version="${RELEASE_TAG#v}"
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" |
+            jq -e --arg tag "$RELEASE_TAG" '.tag_name==$tag and .draft==false and .prerelease==false and .published_at!=null' >/dev/null
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          mkdir -p "$RUNNER_TEMP/penpal-registry"
+          cd "$RUNNER_TEMP/penpal-registry"
+          gh api "repos/$GITHUB_REPOSITORY/contents/server.json?ref=$sha" --jq .content | base64 -d > server.json
+          jq -e --arg v "$version" '
+            .name=="io.github.Longfellow1/penpal" and .version==$v and
+            .repository.url=="https://github.com/Longfellow1/penpal" and
+            (.description|contains("macOS")) and (.description|contains("daemon")) and
+            ((.remotes // [])|length)==0 and (.packages|length)==1 and
+            (.packages[0] | .registryType=="pypi" and .identifier=="penpal-mcp" and .version==$v and
+             .registryBaseUrl=="https://pypi.org" and .runtimeHint=="uvx" and .transport.type=="stdio" and
+             any(.environmentVariables[]; .name=="PENPAL_TOKEN" and .isSecret==true and .isRequired==true and (.description|contains("same release"))) and
+             any(.environmentVariables[]; .name=="PENPAL_CLIENT" and .isRequired==true))
+          ' server.json >/dev/null
+          curl --fail --silent --show-error --retry 2 --max-time 30 "https://pypi.org/pypi/penpal-mcp/$version/json" |
+            jq -e --arg v "$version" '.info.version==$v and (.info.description|contains("mcp-name: io.github.Longfellow1/penpal")) and any(.urls[]; .yanked==false)' >/dev/null
+          printf 'RELEASE_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
+      - name: Refuse existing exact version
+        shell: bash
+        run: |
+          set -euo pipefail
+          url="https://registry.modelcontextprotocol.io/v0.1/servers/io.github.Longfellow1%2Fpenpal/versions/$RELEASE_VERSION?include_deleted=true"
+          status=$(curl --silent --show-error --max-time 30 --output "$RUNNER_TEMP/registry-existing.json" --write-out '%{http_code}' "$url")
+          case "$status" in
+            404) ;;
+            200) echo "This exact version is already listed; refusing to overwrite."; exit 1 ;;
+            *) echo "Registry preflight failed with HTTP $status"; exit 1 ;;
+          esac
+      - name: Install pinned verifier
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.3
+      - name: Verify and install pinned publisher
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/penpal-registry"
+          base="https://github.com/modelcontextprotocol/registry/releases/download/v1.8.41"
+          asset="mcp-publisher_linux_amd64.tar.gz"
+          curl --fail --silent --show-error --location --retry 2 --max-time 90 "$base/$asset" -o "$asset"
+          curl --fail --silent --show-error --location --retry 2 --max-time 90 "$base/$asset.sigstore.json" -o "$asset.sigstore.json"
+          printf '%s  %s\n' 19c312e8ca959461cdcd66dd64439a0cbfba0ad546faf9ab2b69d66955821 "$asset" | sha256sum -c -
+          cosign verify-blob --bundle "$asset.sigstore.json" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/v1.8.41" "$asset"
+          tar -xzf "$asset" mcp-publisher
+      - name: Publish and verify public registration
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/penpal-registry"
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish ./server.json
+          url="https://registry.modelcontextprotocol.io/v0.1/servers/io.github.Longfellow1%2Fpenpal/versions/$RELEASE_VERSION"
+          curl --fail --silent --show-error --retry 5 --retry-all-errors --max-time 20 "$url" |
+            jq -e --arg v "$RELEASE_VERSION" '.server.name=="io.github.Longfellow1/penpal" and .server.version==$v' >/dev/null
