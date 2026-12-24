@@ -257,15 +257,21 @@ def build_server(
             return _result(create_asset(token_provider(), evidence_id, kind, declared_payload, projection_sha256,
                                         start, end, quote, client=client_provider()), include_capture_health=False)
 
-        @server.tool(description="List this host's explicitly saved, unreviewed judgment assets with authorized evidence only. Filter by kind and asset creation time. Defaults to last 30 days; at most 366 days and 10 assets. A matching anchor does not establish author or truth.")
+        @server.tool(description="List this host's explicitly saved, unreviewed judgment assets with authorized evidence only. Filter by kind and asset creation time. Optional keywords are literal AND matches in the host-declared payload, not semantic truth; pass [] for unfiltered cursor paging. Exact source and source-instance/session filters are stored-context identity only. Repeat the same filters with next_cursor; an incomplete or empty typed page is not absence from raw history, use search_context for uncompiled traces. Defaults to last 30 days; at most 366 days and 10 assets.")
         def list_judgment_assets(
             kind: Annotated[Any, Field(json_schema_extra={"anyOf": [{"type": "string", "enum": list(tools.JUDGMENT_TYPES)}, {"type": "null"}]})] = None,
             start: Annotated[Any, Field(json_schema_extra={"anyOf": [{"type": "string"}, {"type": "null"}]})] = None,
             end: Annotated[Any, Field(json_schema_extra={"anyOf": [{"type": "string"}, {"type": "null"}]})] = None,
             limit: Annotated[Any, Field(json_schema_extra={"type": "integer", "minimum": 1, "maximum": 10})] = 10,
+            keywords: Annotated[Any, Field(json_schema_extra={"anyOf": [{"type": "array", "maxItems": 6, "items": {"type": "string", "maxLength": 64}}, {"type": "null"}]})] = None,
+            anchor_source: Annotated[Any, Field(json_schema_extra={"anyOf": [{"type": "string", "maxLength": 128}, {"type": "null"}]})] = None,
+            anchor_session: Annotated[Any, Field(json_schema_extra={"anyOf": [{"type": "object", "properties": {"source_instance_id": {"type": "integer", "minimum": 1}, "session_id": {"type": "string", "maxLength": 256}}, "required": ["source_instance_id", "session_id"], "additionalProperties": False}, {"type": "null"}]})] = None,
+            cursor: Annotated[Any, Field(json_schema_extra={"anyOf": [{"type": "string", "pattern": "^cur_[0-9a-f]{64}$"}, {"type": "null"}]})] = None,
         ) -> CallToolResult:
             from penpal.mcp.judgment_assets import list_judgment_assets as list_assets
-            return _result(list_assets(token_provider(), kind, start, end, limit, client=client_provider()),
+            return _result(list_assets(token_provider(), kind, start, end, limit, keywords=keywords,
+                                         anchor_source=anchor_source, anchor_session=anchor_session, cursor=cursor,
+                                         client=client_provider()),
                            include_capture_health=False)
 
     @server.tool(description=(
