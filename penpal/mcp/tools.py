@@ -22,6 +22,7 @@ from penpal.sources.cleaning.path_filter import is_excluded_path
 from penpal.sources.registry import get_source, unavailable_sources
 from penpal.store import feedback
 from penpal.store.db import database_authority_stamp, get_conn
+from penpal.store.provenance import CHANNELS, ROLES, view as provenance_view
 from penpal.utils.paths import DatabasePathConflict
 from penpal.store.capture_events import CAPTURE_SEARCHABLE_EVENT_TYPES, is_penpal_locator
 from penpal.store.evidence import (
@@ -744,6 +745,7 @@ def _get_evidence(grant: Grant, evidence_id: Any, full: Any = False, context_tur
         "excerpt": " ".join((row["excerpt_text"] or "").split())[:EXCERPT_CHARS],
         "available": available,
         "captured_state": "present" if (row["excerpt_text"] or "").strip() else "empty",
+        "provenance": provenance_view(row["provenance_observation_json"]),
         "original_state": "unknown",
         "locator": None,
     }
@@ -915,7 +917,7 @@ EVENT_STATS_ROW_CAP = 20_000
 EVENT_STATS_CHAR_CAP = 4_000_000
 EVENT_STATS_ROW_BYTE_CAP = 256_000
 EVENT_STATS_TIMEOUT_SECONDS = 2.0
-EVENT_STATS_GROUPS = ("source", "event_type", "day", "length")
+EVENT_STATS_GROUPS = ("source", "event_type", "day", "length", "observation_channel", "source_declared_role")
 _EVENT_STATS_SCOPE = "searchable_stored_events_only"
 _EVENT_STATS_RANGE = {"status": "invalid_argument", "message": "start and end must be valid inclusive ISO bounds"}
 _EVENT_STATS_TOO_BROAD = {
@@ -928,19 +930,24 @@ def _stats_group(row, group_by: str, chars: int) -> str:
         return "0" if chars == 0 else "1–99" if chars < 100 else "100–999" if chars < 1000 else "1000+"
     if group_by == "day":
         return row["ts_start"][:10]
+    if group_by in ("observation_channel", "source_declared_role"):
+        return provenance_view(row["provenance_observation_json"])[group_by]
     return _redact_text(row[group_by])
 
 
 def get_event_stats(token: Optional[str], start: Any, end: Any, group_by: Any = None,
-                    sources: Any = None, *, client: Optional[str] = None) -> dict[str, Any]:
+                    sources: Any = None, *, client: Optional[str] = None, observation_channels: Any = None,
+                    source_declared_roles: Any = None) -> dict[str, Any]:
     try:
         stamp = database_authority_stamp()
-        return _get_event_stats_authorized(token, start, end, group_by, sources, client=client, stamp=stamp)
+        return _get_event_stats_authorized(token, start, end, group_by, sources, client=client, stamp=stamp,
+                                           observation_channels=observation_channels, source_declared_roles=source_declared_roles)
     except DatabasePathConflict:
         return permission_denied()
 
 
-def _get_event_stats_authorized(token, start, end, group_by, sources, *, client, stamp):
+def _get_event_stats_authorized(token, start, end, group_by, sources, *, client, stamp,
+                                observation_channels=None, source_declared_roles=None):
     decision, denied = _gate(token, client, TOOL_GET_EVENT_STATS)
     if denied is not None:
         return denied
@@ -953,7 +960,8 @@ def _get_event_stats_authorized(token, start, end, group_by, sources, *, client,
 
     payload = _get_event_stats(
         decision.grant, start, end, group_by, sources,
-        authorize_snapshot=authorize_snapshot,
+        authorize_snapshot=authorize_snapshot, observation_channels=observation_channels,
+        source_declared_roles=source_declared_roles,
     )
     # The final authorization read is the publication boundary for this tool:
     # no result from an older grant may cross it, even if the scan succeeded.
@@ -977,9 +985,14 @@ def _get_event_stats_authorized(token, start, end, group_by, sources, *, client,
 
 
 def _get_event_stats(grant: Grant, start: Any, end: Any, group_by: Any, sources: Any, *,
-                     authorize_snapshot: Callable[[sqlite3.Connection], bool]) -> dict[str, Any]:
+                     authorize_snapshot: Callable[[sqlite3.Connection], bool],
+                     observation_channels: Any = None, source_declared_roles: Any = None) -> dict[str, Any]:
     if group_by is not None and (not isinstance(group_by, str) or group_by not in EVENT_STATS_GROUPS):
-        return {"status": "invalid_argument", "message": "group_by must be source, event_type, day or length"}
+        return {"status": "invalid_argument", "message": "group_by must be source, event_type, day, length, observation_channel or source_declared_role"}
+    for value, allowed in ((observation_channels, CHANNELS), (source_declared_roles, ROLES)):
+        if value is not None and not (isinstance(value, list) and len(value) <= len(allowed) + 1
+                                     and all(isinstance(item, str) and item in (*allowed, "unknown") for item in value)):
+            return {"status": "invalid_argument", "message": "Invalid observation channel or source-declared role filter."}
     if sources is not None and not (isinstance(sources, list) and len(sources) <= 100
                                     and all(isinstance(x, str) and 0 < len(x) <= 200 for x in sources)):
         return {"status": "invalid_argument", "message": "sources must be a list of at most 100 source names"}
@@ -993,7 +1006,7 @@ def _get_event_stats(grant: Grant, start: Any, end: Any, group_by: Any, sources:
     if since is None or until is None or since > until:
         return _EVENT_STATS_RANGE
     groups: dict[str, int] = {}
-    count = char_count = scanned_chars = 0
+    count = char_count = scanned_chars = scanned_rows = 0
     try:
         with closing(scoped_event_texts(
             since=since, until=until, sources=_scope_sources(grant, sources),
@@ -1006,8 +1019,15 @@ def _get_event_stats(grant: Grant, start: Any, end: Any, group_by: Any, sources:
                     return _EVENT_STATS_TOO_BROAD
                 text = row["content_text"] or ""
                 scanned_chars += len(text)
-                if count >= EVENT_STATS_ROW_CAP or scanned_chars > EVENT_STATS_CHAR_CAP:
+                if scanned_rows >= EVENT_STATS_ROW_CAP or scanned_chars > EVENT_STATS_CHAR_CAP:
                     return _EVENT_STATS_TOO_BROAD
+                scanned_rows += 1
+                if observation_channels is not None or source_declared_roles is not None:
+                    proof = provenance_view(row["provenance_observation_json"])
+                    if observation_channels is not None and proof["observation_channel"] not in observation_channels:
+                        continue
+                    if source_declared_roles is not None and proof["source_declared_role"] not in source_declared_roles:
+                        continue
                 try:
                     chars = len(_redact_text(text)) if text else 0
                     key = _stats_group(row, group_by, chars) if group_by is not None else None

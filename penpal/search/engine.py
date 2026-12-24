@@ -608,6 +608,8 @@ def scoped_event_texts(
         params.extend((_event_stats_utc(since), _event_stats_utc(until)))
         cursor = conn.execute(
             "SELECT e.source, e.event_type, event_stats_utc(e.ts_start) AS ts_start, "
+            "CASE WHEN length(CAST(e.provenance_observation_json AS BLOB)) <= 256 "
+            "THEN e.provenance_observation_json END AS provenance_observation_json, "
             "CASE WHEN length(CAST(e.content_text AS BLOB)) > ? THEN 1 ELSE 0 END AS oversized, "
             "CASE WHEN length(CAST(e.content_text AS BLOB)) <= ? THEN e.content_text END AS content_text "
             f"FROM raw_events e WHERE {' AND '.join(where)} LIMIT ?",
@@ -709,7 +711,7 @@ def scoped_evidence(
         f"""
         SELECT ev.id AS evidence_id, ev.event_id, ev.locator, ev.offset_or_line AS line, ev.available AS stored_available,
                e.source, e.ts_start AS occurred_at, e.bucket, e.content_text, e.window_title, e.app_name,
-               e.event_type, e.ts_end, e.source_id, e.external_id, ev.content_hash AS evidence_hash, {SESSION_SQL} AS session_id
+               e.event_type, e.ts_end, e.source_id, e.external_id, ev.content_hash AS evidence_hash, e.provenance_observation_json, {SESSION_SQL} AS session_id
         FROM evidence ev JOIN raw_events e ON e.id = ev.event_id
         WHERE {' AND '.join(where)}
         """,

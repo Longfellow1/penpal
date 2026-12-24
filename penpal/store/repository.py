@@ -8,6 +8,7 @@ from penpal.store.db import get_conn
 from penpal.store import memories
 from penpal.utils.text_filters import strip_invisible
 from penpal.store.models import RawEvent, Session, SearchDoc, Policy
+from penpal.store.provenance import encode as encode_provenance
 from penpal.store.snapshots import mark_previous_snapshot
 
 
@@ -104,14 +105,14 @@ def insert_raw_event(
            (source, event_type, ts_start, ts_end, app_name, window_title,
             process_name, content_text, content_hash, metadata_json,
             sensitivity_level, skipped_reason, session_id, speaker, semantic_weight, user_present, created_at,
-            source_id, external_id, bucket, kind)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            source_id, external_id, bucket, kind, provenance_observation_json)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
            ON CONFLICT DO NOTHING""",
         (e.source, e.event_type, e.ts_start, e.ts_end, e.app_name,
          e.window_title, e.process_name, e.content_text, e.content_hash,
          e.metadata_json, e.sensitivity_level, e.skipped_reason,
          e.session_id, e.speaker, e.semantic_weight, e.user_present, e.created_at,
-         e.source_id, e.external_id, e.bucket, e.kind),
+         e.source_id, e.external_id, e.bucket, e.kind, encode_provenance(e.provenance)),
     )
     if cur.rowcount > 0 and e.event_type in CAPTURE_SEARCHABLE_EVENT_TYPES:
         # Penpal itself is the original record: evidence points at the event, always available.

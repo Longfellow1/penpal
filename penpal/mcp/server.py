@@ -268,7 +268,8 @@ def build_server(
 
     @server.tool(description=(
         "Count searchable stored events in an inclusive time range, within the client's granted scope. "
-        "Optionally group by source, event_type, day or length (character buckets). "
+        "Optionally group by source, event_type, day, length (character buckets), observation_channel, or source_declared_role. "
+        "Optional observation_channels/source_declared_roles filter stored observations; neither is verified author or input action. "
         "Use YYYY-MM-DD or ISO datetimes; dates span the full UTC day, and naive datetimes are UTC. "
         "Day groups use UTC. Only searchable stored rows with a parseable start time count; length and character_count count "
         "Unicode code points in redacted stored text, not raw bytes or original-source length. "
@@ -278,11 +279,16 @@ def build_server(
         start: Annotated[Any, Field(json_schema_extra={"type": "string", "description": "ISO date/datetime."})],
         end: Annotated[Any, Field(json_schema_extra={"type": "string", "description": "ISO date/datetime."})],
         group_by: Annotated[Any, Field(json_schema_extra={
-            "anyOf": [{"type": "string", "enum": ["source", "event_type", "day", "length"]}, {"type": "null"}]})] = None,
+            "anyOf": [{"type": "string", "enum": list(tools.EVENT_STATS_GROUPS)}, {"type": "null"}]})] = None,
         sources: Annotated[Any, Field(json_schema_extra={
             "anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}]})] = None,
+        observation_channels: Annotated[Any, Field(json_schema_extra={
+            "anyOf": [{"type": "array", "items": {"type": "string", "enum": [*tools.CHANNELS, "unknown"]}}, {"type": "null"}]})] = None,
+        source_declared_roles: Annotated[Any, Field(json_schema_extra={
+            "anyOf": [{"type": "array", "items": {"type": "string", "enum": [*tools.ROLES, "unknown"]}}, {"type": "null"}]})] = None,
     ) -> CallToolResult:
-        return _result(tools.get_event_stats(token_provider(), start, end, group_by, sources, client=client_provider()))
+        return _result(tools.get_event_stats(token_provider(), start, end, group_by, sources, client=client_provider(),
+            observation_channels=observation_channels, source_declared_roles=source_declared_roles))
 
     @server.tool(description=RATE_DESCRIPTION)
     def rate_result(

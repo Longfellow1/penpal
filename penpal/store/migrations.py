@@ -23,10 +23,11 @@ from penpal.store.migration_v37 import migrate_v37
 from penpal.store.migration_v38 import migrate_v38
 from penpal.store.migration_v39 import migrate_v39
 from penpal.store.migration_v40 import migrate_v40
+from penpal.store.migration_v41 import migrate_v41
 
 LOGGER = logging.getLogger("penpal.store.migrations")
 
-SCHEMA_VERSION = 40
+SCHEMA_VERSION = 41
 
 MIGRATIONS = [
     # v1
@@ -267,6 +268,8 @@ MIGRATIONS = [
     migrate_v39,
     # v40 — KeyPulse-era spellings via_keypulse and keypulse://event/ renamed to their Penpal names (see migration_v40).
     migrate_v40,
+    # v41 — nullable independent observation, historical records stay unknown.
+    migrate_v41,
 ]
 
 

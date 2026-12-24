@@ -17,6 +17,7 @@ from penpal.sources.availability import (
     unavailable,
 )
 from penpal.utils.logging import get_logger
+from penpal.store.provenance import declared_role
 
 LOGGER = get_logger("sources.types")
 
@@ -77,6 +78,7 @@ class SemanticEvent:
     evidence_locator: str | None = None  # where the original lives (file path)
     evidence_line: int | None = None     # line / offset inside evidence_locator
     kind: str | None = None              # e.g. "message", "commit"
+    source_declared_role: str | None = None  # explicit structured role claim; never default
 
     def __post_init__(self) -> None:
         if self.time.tzinfo is None or self.time.utcoffset() is None:
@@ -95,14 +97,19 @@ class ContentShape(str, Enum):
         *,
         source: str,
         privacy_tier: str,
+        source_declared_role: str | None = None,
     ) -> SemanticEvent | None:
+        """Adapter may pass a role from an explicit source field, never a generated actor default."""
+        event = None
         if self is ContentShape.TABULAR_ROWS:
-            return _tabular_to_event(raw, source=source, privacy_tier=privacy_tier)
-        if self is ContentShape.KV_JSON_BLOB:
-            return _kv_blob_to_event(raw, source=source, privacy_tier=privacy_tier)
-        if self is ContentShape.DOCUMENT_FILE:
-            return _document_to_event(raw, source=source, privacy_tier=privacy_tier)
-        return None
+            event = _tabular_to_event(raw, source=source, privacy_tier=privacy_tier)
+        elif self is ContentShape.KV_JSON_BLOB:
+            event = _kv_blob_to_event(raw, source=source, privacy_tier=privacy_tier)
+        elif self is ContentShape.DOCUMENT_FILE:
+            event = _document_to_event(raw, source=source, privacy_tier=privacy_tier)
+        if event is not None:
+            event.source_declared_role = declared_role(source_declared_role)
+        return event
 
 
 @dataclass

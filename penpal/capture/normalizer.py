@@ -4,6 +4,7 @@ import json
 from datetime import datetime, timezone
 from typing import Optional
 from penpal.store.models import RawEvent
+from penpal.store.provenance import ProvenanceObservation
 from penpal.capture.ime import strip_ime_pinyin
 from penpal.capture.policy import redact_url
 
@@ -60,6 +61,7 @@ def normalize_keyboard_chunk_event(
     return RawEvent(
         source="keyboard_chunk",
         event_type="keyboard_chunk",
+        provenance=ProvenanceObservation("keyboard_event_stream"),
         ts_start=ts_start or _now(),
         app_name=app_name,
         window_title=window_title,
@@ -116,6 +118,7 @@ def normalize_clipboard_event(
     return RawEvent(
         source="clipboard",
         event_type="clipboard_copy",
+        provenance=ProvenanceObservation("pasteboard_snapshot"),
         ts_start=ts_start or _now(),
         app_name=app_name,
         process_name=process_name,
@@ -156,6 +159,7 @@ def normalize_ax_text_event(
     return RawEvent(
         source="ax_text",
         event_type="ax_text_capture",
+        provenance=ProvenanceObservation("accessibility_snapshot"),
         ts_start=ts_start or _now(),
         app_name=app_name,
         window_title=window_title,

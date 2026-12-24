@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Literal, Optional
 import uuid
+from penpal.store.provenance import ProvenanceObservation
 
 
 def _now() -> str:
@@ -38,6 +39,7 @@ class RawEvent:
     external_id: Optional[str] = None
     bucket: Optional[str] = None
     kind: Optional[str] = None
+    provenance: Optional[ProvenanceObservation] = None  # typed server-owned ingestion field
 
 
 @dataclass

@@ -17,6 +17,7 @@ from penpal.sources.entity_extractor import extract_named_entities
 from penpal.sources.types import SemanticEvent
 from penpal.store.context_label import context_label
 from penpal.store.models import RawEvent
+from penpal.store.provenance import ProvenanceObservation, declared_role
 from penpal.store.repository import get_conn
 from penpal.store.repository import insert_raw_event
 from penpal.store.sync_repo import add_evidence, ensure_source
@@ -156,6 +157,7 @@ def semantic_event_to_raw_event(
         external_id=event.external_id,
         bucket=None,  # assigned in insert_raw_event: source default + app rules (store.buckets)
         kind=event.kind or "semantic_event",
+        provenance=ProvenanceObservation("source_record", declared_role(event.source_declared_role)),
     )
 
 
