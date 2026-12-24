@@ -1,5 +1,7 @@
 import sqlite3
 import json
+from dataclasses import dataclass
+from enum import Enum
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from penpal.foundation.desensitizer import redact_secrets
@@ -64,12 +66,35 @@ def _merge_window_revisit(conn: sqlite3.Connection, e: RawEvent) -> Optional[int
                  (end, json.dumps(meta, ensure_ascii=False), row["id"]))
     return row["id"]
 
+class RawEventDisposition(str, Enum):
+    INSERTED = "inserted"
+    WINDOW_REVISIT = "window_revisit"
+    EXISTING_EXTERNAL_ID = "existing_external_id"
+    EXISTING_TIME_HASH = "existing_time_hash"
+    LEGACY_ENRICHED = "legacy_enriched"
+    LEGACY_ENRICHMENT_REJECTED = "legacy_enrichment_rejected"
+    NO_ROW = "no_row"
+
+
+@dataclass(frozen=True)
+class RawEventWriteResult:
+    row_id: int
+    disposition: RawEventDisposition
+
+
 def insert_raw_event(
+    e: RawEvent, *, conn: Optional[sqlite3.Connection] = None, commit: bool = True
+) -> int:
+    """Legacy stable row ID API; a returned ID alone does not prove a new insert."""
+    return insert_raw_event_with_disposition(e, conn=conn, commit=commit).row_id
+
+
+def insert_raw_event_with_disposition(
     e: RawEvent,
     *,
     conn: Optional[sqlite3.Connection] = None,
     commit: bool = True,
-) -> int:
+) -> RawEventWriteResult:
     """Idempotent insert.
 
     A unique index on (source, ts_start, IFNULL(content_hash,'')) blocks
@@ -98,7 +123,7 @@ def insert_raw_event(
     if merged is not None:
         if commit:
             conn.commit()
-        return merged
+        return RawEventWriteResult(merged, RawEventDisposition.WINDOW_REVISIT)
     cur = conn.execute(
         """INSERT INTO raw_events
            (source, event_type, ts_start, ts_end, app_name, window_title,
@@ -126,21 +151,22 @@ def insert_raw_event(
     if commit:
         conn.commit()
     if cur.rowcount > 0:
-        return cur.lastrowid
+        return RawEventWriteResult(cur.lastrowid, RawEventDisposition.INSERTED)
     if e.external_id is not None:
         row = conn.execute(
             "SELECT id FROM raw_events WHERE source_id IS ? AND external_id = ?",
             (e.source_id, e.external_id),
         ).fetchone()
         if row:
-            return row[0]
+            return RawEventWriteResult(row[0], RawEventDisposition.EXISTING_EXTERNAL_ID)
     row = conn.execute(
-        """SELECT id FROM raw_events
+        """SELECT id, source_id, external_id, bucket, kind FROM raw_events
            WHERE source=? AND ts_start=? AND IFNULL(content_hash,'')=IFNULL(?,'')""",
         (e.source, e.ts_start, e.content_hash),
     ).fetchone()
     if not row:
-        return 0
+        return RawEventWriteResult(0, RawEventDisposition.NO_ROW)
+    disposition = RawEventDisposition.EXISTING_TIME_HASH
     if e.source_id is not None or e.external_id is not None or e.bucket or e.kind:
         # Legacy row hit by the dedup index: fill missing provenance, never overwrite.
         # (A same-key row already owning this external_id is left alone.)
@@ -154,12 +180,18 @@ def insert_raw_event(
                    WHERE id = ?""",
                 (e.source_id, e.external_id, e.bucket, e.kind, row[0]),
             )
+            fresh = conn.execute(
+                "SELECT source_id, external_id, bucket, kind FROM raw_events WHERE id=?", (row[0],)
+            ).fetchone()
+            if fresh is not None and tuple(fresh) != tuple(row)[1:]:
+                disposition = RawEventDisposition.LEGACY_ENRICHED
             if commit:
                 conn.commit()
         except sqlite3.IntegrityError:
+            disposition = RawEventDisposition.LEGACY_ENRICHMENT_REJECTED
             if commit:
                 conn.rollback()
-    return row[0]
+    return RawEventWriteResult(row[0], disposition)
 
 
 def query_raw_events(

@@ -43,7 +43,7 @@ def test_source_creation_rolls_back_when_evidence_write_fails(monkeypatch, own_d
     before = counts(c)
     def fail(*args, **kwargs):
         raise RuntimeError("synthetic failure")
-    monkeypatch.setattr(sink, "add_evidence", fail)
+    monkeypatch.setattr(sink, "add_evidence_with_disposition", fail)
     with pytest.raises(RuntimeError, match="synthetic failure"):
         sink.persist_semantic_event(event())
     assert counts(c) == before
@@ -75,11 +75,11 @@ from penpal.sources import sink
 from penpal.sources.types import SemanticEvent
 from penpal.store.db import init_db
 init_db(Path(sys.argv[1]))
-orig=sink.insert_raw_event
+orig=sink.insert_raw_event_with_disposition
 def crash(*args, **kwargs):
     orig(*args, **kwargs)
     os._exit(73)
-sink.insert_raw_event=crash
+sink.insert_raw_event_with_disposition=crash
 sink.persist_semantic_event(SemanticEvent(time=datetime(2026,5,6,tzinfo=timezone.utc),source='claude_code',actor='user',intent='synthetic crash',artifact='fixture',raw_ref='fixture',privacy_tier='green',external_id='crash-id',source_locator='/synthetic/crash',evidence_locator='/synthetic/crash/file'))
 '''
     root = str(Path(__file__).resolve().parents[1])
@@ -165,12 +165,12 @@ def test_material_uses_injected_connection_and_preserves_caller_error_transactio
 
         monkeypatch.setattr(sink, "get_conn", no_global_conn)
         monkeypatch.setattr("penpal.store.sync_repo.get_conn", no_global_conn)
-        real_add = sink.add_evidence
+        real_add = sink.add_evidence_with_disposition
 
         def fail(*args, **kwargs):
             raise RuntimeError("synthetic caller-owned failure")
 
-        monkeypatch.setattr(sink, "add_evidence", fail)
+        monkeypatch.setattr(sink, "add_evidence_with_disposition", fail)
         with pytest.raises(RuntimeError, match="synthetic caller-owned failure"):
             sink.persist_semantic_event_material(event(), conn=injected)
         # The caller decides the fate of all pending writes; nothing escaped to another connection.
@@ -178,7 +178,7 @@ def test_material_uses_injected_connection_and_preserves_caller_error_transactio
         assert counts(c) == original
         injected.rollback()
         assert counts(injected) == original
-        monkeypatch.setattr(sink, "add_evidence", real_add)
+        monkeypatch.setattr(sink, "add_evidence_with_disposition", real_add)
         injected.execute("BEGIN")
         row, _ = sink.persist_semantic_event_material(event(), conn=injected)
         assert row > 0 and counts(c) == original
