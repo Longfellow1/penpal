@@ -35,6 +35,8 @@ These are sequential dependency gates, not promised versions or dates. Design wo
 | M4 — Transport-neutral memory kernel | Versioned query/evidence/write/revise/forget/scope contracts and capability discovery; MCP maintained, local SDK/CLI reference client; portable adapters and archives. | Same contract fixtures across hosts and supported platforms, backward-compatible default tools, versioned import/export and migration/restore without scope expansion. Mac-only capture entitlement does not imply Windows/Linux sensor parity. |
 | M5 — Optional multi-device memory | If justified by user needs, trusted device association and owner-selected scoped synchronization; local primary and portable key/data ownership. | Explicit opt-in, tested conflict/revocation/erase/restore policy and bounded cost; no assumption of cloud plaintext or automatic syncing. |
 
+**Independent admission gate:** The atomic declared-assertion projection proposed in [RFC §13](event-evidence-relationship-index-rfc.md#13-atomic-declared-assertions-candidate-admission-not-truth) tests storage/index semantics for evidence candidate admission, distinct from episode links and typed observation provenance. A win there does not qualify episode aggregation or authored-input claims. No schema promotion or release-scope change follows from the diagnostic.
+
 ## 4. Design rules that survive host and device changes
 
 - Separate observed, ingested and evidenced effective time; newer capture is not necessarily the latest valid assertion.
