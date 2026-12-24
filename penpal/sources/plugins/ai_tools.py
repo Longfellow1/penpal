@@ -34,10 +34,12 @@ class AiToolsSource(DataSource):
         catalog_dir: Path | None = None,
         use_cursor: bool = False,
         env: Mapping[str, str] | None = None,
+        native_sql_fixture=None,
     ) -> None:
         self._catalog_dir = catalog_dir
         self._use_cursor = use_cursor
         self._env = env
+        self._native_sql_fixture = native_sql_fixture
         self._engine = RecipeEngine(env=env)
         self._pending_cursors: dict[int, dict[str, Any]] = {}
 
@@ -138,12 +140,19 @@ class AiToolsSource(DataSource):
             source_id = ensure_source(self.name, instance.locator)
             initial_cursor = get_cursor(source_id)
 
+        options = {}
+        if self._native_sql_fixture is not None and history.format == "sqlite" and source_id is not None:
+            from penpal.sources.recipes.native_sql_fixture import FixtureProbe
+            options["fixture_probe"] = FixtureProbe(
+                self._native_sql_fixture,tool,history,history_idx,instance,self.discover,source_id,root_path,
+            )
         stream = self._engine.stream_recipe(
             tool,
             history,
             root_path,
             source_id or 0,
             initial_cursor,
+            **options,
         )
 
         def _iter() -> Iterator[SemanticEvent]:

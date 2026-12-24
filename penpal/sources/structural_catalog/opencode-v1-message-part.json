@@ -1,0 +1,13 @@
+{
+  "schema_id":"opencode-v1-message-part",
+  "producer_pin":"4ee426ba549131c4903a71dfb6259200467aca81",
+  "projection":{"tool_id":"opencode","history_index":0,"query_fingerprint":"85ba18260452337cf748df0677253bd15ab9458a17b35e1dd3c5d6fed281cb41","text_entity":"part","owner_relation":"native_part_ownership","role_field":"role","exclusive_absent_tables":["session_v2","session_message"]},
+  "entities":[
+    {"name":"message","table":"message","key":"id","partition":"session_id","revision":"time_updated","partition_index":"message_session_time_created_id_idx","fields":[{"name":"role","column":"data","json_key":"role","required_text":true,"allowed_values":["user","assistant"]},{"name":"parent","column":"data","json_key":"parentID"}]},
+    {"name":"part","table":"part","key":"id","partition":"session_id","revision":"time_updated","partition_index":"part_session_idx","fields":[{"name":"owner","column":"message_id","required_text":true},{"name":"type","column":"data","json_key":"type","required_text":true},{"name":"synthetic","column":"data","json_key":"synthetic"},{"name":"ignored","column":"data","json_key":"ignored"}],"text_column":"data","text_discriminator":["type","text"],"text_exclude_nonnull":["synthetic","ignored"]}
+  ],
+  "relations":[
+    {"source":"message","field":"parent","target":"message","kind":"native_parent_reference","source_discriminator":["role","assistant"],"target_discriminator":["role","user"]},
+    {"source":"part","field":"owner","target":"message","kind":"native_part_ownership"}
+  ]
+}

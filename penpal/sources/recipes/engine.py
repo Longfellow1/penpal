@@ -324,6 +324,7 @@ class RecipeEngine:
         root_path: Path,
         source_id: int,
         initial_cursor: dict[str, Any],
+        *, fixture_probe=None,
     ) -> Iterator[SemanticEvent]:
         """Stream events with bounded buffering during format drift probe window."""
         self.last_cursor = None
@@ -339,7 +340,10 @@ class RecipeEngine:
                 return
 
         if history.format == "sqlite":
-            yield from self._stream_sqlite(tool, history, root_path, source_id, initial_cursor)
+            if fixture_probe is None:
+                yield from self._stream_sqlite(tool, history, root_path, source_id, initial_cursor)
+            else:
+                yield from self._stream_sqlite(tool, history, root_path, source_id, initial_cursor, fixture_probe=fixture_probe)
         else:
             yield from self._stream_files(tool, history, root_path, source_id, initial_cursor)
 
@@ -566,6 +570,7 @@ class RecipeEngine:
         root_path: Path,
         source_id: int,
         initial_cursor: dict[str, Any],
+        *, fixture_probe=None,
     ) -> Iterator[SemanticEvent]:
         blocked, reason = is_blocked_sqlite(root_path)
         if blocked:
@@ -592,7 +597,8 @@ class RecipeEngine:
         prior_wal_mtime = initial_cursor.get("wal_mtime")
 
         if (
-            prior_db_size == db_stat.st_size
+            fixture_probe is None
+            and prior_db_size == db_stat.st_size
             and prior_db_mtime == db_stat.st_mtime
             and prior_wal_size == wal_size
             and prior_wal_mtime == wal_mtime
@@ -602,7 +608,10 @@ class RecipeEngine:
             return
 
         prior_watermark = initial_cursor.get("watermark")
-        rows, cols = self._query_sqlite_auto(root_path, history.query, watermark_col, prior_watermark)
+        if fixture_probe is None:
+            rows, cols = self._query_sqlite_auto(root_path, history.query, watermark_col, prior_watermark)
+        else:
+            rows, cols = self._query_sqlite_auto(root_path, history.query, watermark_col, prior_watermark, fixture_probe=fixture_probe)
         if self.last_error in {"schema_mismatch", "sqlite_locked", "read_error"}:
             return
 
@@ -666,6 +675,7 @@ class RecipeEngine:
         query: str,
         watermark_col: str,
         prior_watermark: Any,
+        *, fixture_probe=None,
     ) -> tuple[list[dict[str, Any]], list[str]]:
         clean_q = query.strip().rstrip(";")
         params: list[Any] = []
@@ -682,16 +692,31 @@ class RecipeEngine:
         shm_file = db_path.with_name(db_path.name + "-shm")
         is_wal = (wal_file.is_file() and wal_file.stat().st_size > 0) or shm_file.is_file()
 
-        uri = f"file:{db_path.resolve()}?mode=ro" if is_wal else f"file:{db_path.resolve()}?mode=ro&immutable=1"
+        authority = fixture_probe.begin() if fixture_probe is not None else None
+        uri = f"file:{db_path.resolve()}?mode=ro" if is_wal or authority is not None else f"file:{db_path.resolve()}?mode=ro&immutable=1"
         try:
             conn = sqlite3.connect(uri, uri=True, timeout=2.0)
-            if is_wal:
-                conn.execute("PRAGMA query_only=1;")
-            conn.row_factory = sqlite3.Row
-            cursor = conn.execute(wrapped_q, params)
-            rows = [dict(r) for r in cursor.fetchall()]
-            cols = [col[0] for col in cursor.description] if cursor.description else []
-            conn.close()
+            try:
+                if is_wal or authority is not None:
+                    conn.execute("PRAGMA query_only=1;")
+                conn.row_factory = sqlite3.Row
+                if authority is not None:
+                    before_version = conn.execute("PRAGMA data_version").fetchone()[0]
+                    conn.execute("BEGIN")
+                cursor = conn.execute(wrapped_q, params)
+                rows = [dict(r) for r in cursor.fetchall()]
+                cols = [col[0] for col in cursor.description] if cursor.description else []
+                if authority is not None:
+                    observation = None
+                    try:
+                        observation = fixture_probe.acquire(conn, authority)
+                    except Exception:
+                        LOGGER.debug("native SQL fixture observation unavailable")
+                    conn.rollback()
+                    unchanged = conn.execute("PRAGMA data_version").fetchone()[0] == before_version
+                    fixture_probe.finish(authority, observation, unchanged)
+            finally:
+                conn.close()
             return rows, cols
         except sqlite3.OperationalError as exc:
             msg = str(exc).lower()
