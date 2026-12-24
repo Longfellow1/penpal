@@ -142,8 +142,8 @@ def test_inflight_grant_change_discards_result(token, monkeypatch, change):
     through_scan, publish = Barrier(2, timeout=5), Barrier(2, timeout=5)
     original = tools._get_event_stats
 
-    def blocked(*args):
-        result = original(*args)
+    def blocked(*args, **kwargs):
+        result = original(*args, **kwargs)
         assert result["count"] == 1
         through_scan.wait()
         publish.wait()
@@ -223,8 +223,8 @@ def test_publication_uses_one_grant_and_whitelist_snapshot(token, monkeypatch):
     preparing_whitelist, replaced = Barrier(2, timeout=5), Barrier(2, timeout=5)
     original = tools._get_event_stats
 
-    def arm_before_final_check(*args):
-        result = original(*args)
+    def arm_before_final_check(*args, **kwargs):
+        result = original(*args, **kwargs)
         assert result["count"] == 1
         fired = False
 
@@ -250,3 +250,141 @@ def test_publication_uses_one_grant_and_whitelist_snapshot(token, monkeypatch):
         assert replacement != token
         replaced.wait()
         assert result.result(timeout=5) == tools.permission_denied()
+
+@pytest.mark.parametrize("change", ["missing", "narrow", "source", "whitelist", "clone"])
+def test_real_stdio_denies_scanner_database_with_different_grant(token, tmp_path, change):
+    """Inject path divergence only, then call the real cli MCP server over stdio."""
+    import sqlite3
+    from penpal.store.db import get_conn
+
+    add(1, text="private-to-scanner-grant")
+    add(2, bucket="Private")
+    add(3, source="codex_cli")
+    scanner_path = tmp_path / "scanner.db"
+    with sqlite3.connect(scanner_path) as scanner:
+        get_conn().backup(scanner)
+        if change == "missing":
+            scanner.execute("DELETE FROM access_grants")
+        elif change == "narrow":
+            scanner.execute("UPDATE access_grants SET buckets=?", ('["Private"]',))
+        elif change == "source":
+            scanner.execute("UPDATE access_grants SET sources=?", ('["codex_cli"]',))
+        elif change == "whitelist":
+            scanner.execute("DELETE FROM client_whitelist")
+        elif change == "clone":
+            scanner.execute("UPDATE raw_events SET content_text=? WHERE bucket='Work'", ("distinct authority row",))
+
+    async def call():
+        params = StdioServerParameters(command=sys.executable, args=[
+            "-c",
+            "from pathlib import Path; import os; "
+            "from penpal.search import engine; "
+            "engine.initialized_db_path = lambda: Path(os.environ['PENPAL_SCANNER_FIXTURE']); "
+            "from penpal.cli import main; main(args=['mcp','serve'])",
+        ], env={**os.environ, "PENPAL_TOKEN": token, "PENPAL_CLIENT": "host",
+                "PENPAL_SCANNER_FIXTURE": str(scanner_path)})
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as client:
+                await client.initialize()
+                res = await client.call_tool("get_event_stats", {
+                    "start": "2026-12-16", "end": "2026-12-17", "group_by": "source",
+                })
+                return json.loads(res.content[0].text)
+
+    result = asyncio.run(asyncio.wait_for(call(), 10))
+    assert result == tools.permission_denied()
+    row = get_conn().execute(
+        "SELECT decision, reason_code, result_count FROM mcp_audit "
+        "WHERE tool=? ORDER BY id DESC LIMIT 1", (tools.TOOL_GET_EVENT_STATS,)
+    ).fetchone()
+    assert tuple(row) == ("deny", "scope_changed", None)
+
+
+@pytest.mark.parametrize("operation", ["get_event_stats", "get_evidence"])
+@pytest.mark.parametrize("change", ["revoke", "dual", "replace", "unchanged"])
+def test_real_stdio_revocation_during_scan_cannot_publish(token, tmp_path, change, operation):
+    """Revoke from a distinct process connection after the scan reads a real row."""
+    from penpal.store.db import get_conn
+    from pathlib import Path
+
+    add(1, text="unique-wire-snapshot-row")
+    from penpal.store.sync_repo import add_evidence
+    event_id = get_conn().execute("SELECT id FROM raw_events WHERE content_text=?", ("unique-wire-snapshot-row",)).fetchone()[0]
+    fixture = tmp_path / "native.jsonl"
+    fixture.write_text("synthetic source\n")
+    add_evidence(event_id, str(fixture), 1, None)
+    evidence_id = "evd_" + str(get_conn().execute("SELECT id FROM evidence WHERE event_id=?", (event_id,)).fetchone()[0])
+    ready, resume = tmp_path / "scan-ready", tmp_path / "scan-resume"
+    child = """
+import os
+import time
+from pathlib import Path
+from penpal.mcp import tools
+real = tools._redact_text if os.environ['PENPAL_SCAN_OPERATION'] == 'get_event_stats' else tools._redact_payload
+ready = Path(os.environ['PENPAL_SCAN_READY'])
+resume = Path(os.environ['PENPAL_SCAN_RESUME'])
+def pause(text):
+    if text == 'unique-wire-snapshot-row' or isinstance(text, dict) and 'evidence' in text and text['evidence']['excerpt'] == 'unique-wire-snapshot-row':
+        ready.touch()
+        deadline = time.monotonic() + 2.0
+        while not resume.exists():
+            if time.monotonic() >= deadline:
+                raise RuntimeError("test barrier timed out")
+            time.sleep(.005)
+    return real(text)
+if os.environ["PENPAL_SCAN_OPERATION"] == "get_event_stats":
+    tools._redact_text = pause
+else:
+    tools._redact_payload = pause
+from penpal.cli import main
+main(args=['mcp','serve'])
+"""
+    async def call():
+        params = StdioServerParameters(command=sys.executable, args=["-c", child],
+            env={**os.environ, "PENPAL_TOKEN": token, "PENPAL_CLIENT": "host",
+                 "PENPAL_SCAN_READY": str(ready), "PENPAL_SCAN_RESUME": str(resume),
+                 "PENPAL_SCAN_OPERATION": operation})
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as client:
+                await client.initialize()
+                pending = asyncio.create_task(client.call_tool(operation, {"start": "2026-12-16", "end": "2026-12-17"}
+                    if operation == "get_event_stats" else {"evidence_id": evidence_id, "full": True}))
+                try:
+                    deadline = asyncio.get_running_loop().time() + 2.0
+                    while not ready.exists():
+                        if asyncio.get_running_loop().time() >= deadline:
+                            pytest.fail("real scan did not reach the barrier")
+                        await asyncio.sleep(.005)
+                    if change == "revoke":
+                        assert auth.revoke_token(token) == 1
+                    elif change == "dual":
+                        import sqlite3
+                        sqlite3.connect(Path.home() / ".penpal" / "keypulse.db").close()
+                    elif change == "replace":
+                        import sqlite3
+                        path = Path.home() / ".penpal" / "penpal.db"
+                        replacement = tmp_path / "replacement.db"
+                        with sqlite3.connect(replacement) as other:
+                            get_conn().backup(other)
+                        os.replace(replacement, path)
+                finally:
+                    resume.touch()
+                result = await pending
+                return json.loads(result.content[0].text)
+
+    result = asyncio.run(asyncio.wait_for(call(), 10))
+    if change == "unchanged":
+        if operation == "get_event_stats":
+            assert result["status"] == "ok" and result["count"] == 1
+        else:
+            assert result["status"] == "ok" and result["evidence"]["excerpt"] == "unique-wire-snapshot-row"
+        return
+    assert result == tools.permission_denied()
+    if change in {"dual", "replace"}:
+        # An unavailable authority cannot safely accept a denial audit.
+        return
+    row = get_conn().execute(
+        "SELECT decision, reason_code, result_count FROM mcp_audit "
+        "WHERE tool=? ORDER BY id DESC LIMIT 1", (operation,)
+    ).fetchone()
+    assert tuple(row) == ("deny", "token_revoked" if operation == "get_event_stats" else "publication_denied", None)

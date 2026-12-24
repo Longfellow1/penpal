@@ -70,6 +70,7 @@ G1_COVERED_RESPONSE_FIELDS = {
     "truncated",
     "coverage", "coverage.partial", "coverage.note", "coverage.time_range",
     "coverage.time_range.start", "coverage.time_range.end", "coverage.buckets", "coverage.sources",
+    "coverage.capture_completeness", "coverage.by_source_basis", "coverage.source_health_scope",
     # M2-2: per-source span inside the grant (names / times of in-scope sources only; NO excluded counts)
     "recorded",  # rate_result: {"status": "ok", "recorded": true}
     # issue #22: in-grant sources that could not be read (fixed reason enum; names inside the grant only)
@@ -84,7 +85,7 @@ G1_COVERED_RESPONSE_FIELDS = {
     "count", "character_count", "group_by", "groups", "groups[].key", "groups[].count",
     # get_evidence
     "evidence", "evidence.id", "evidence.event_id", "evidence.source", "evidence.bucket", "evidence.occurred_at",
-    "evidence.excerpt", "evidence.available", "evidence.locator", "evidence.locator.type", "evidence.locator.path",
+    "evidence.excerpt", "evidence.available", "evidence.captured_state", "evidence.original_state", "evidence.locator", "evidence.locator.type", "evidence.locator.path",
     "evidence.locator.line", "evidence.locator.repo", "evidence.locator.commit",
     # capture events (D26): locator {"type": "penpal", "event_id": ...}
     "evidence.locator.event_id",
@@ -694,6 +695,12 @@ def _observed_response_fields(monkeypatch=None) -> set[str]:
     ]
     fields: set[str] = set()
     for r in responses:
+        if "evidence" in r:
+            evidence = r["evidence"]
+            assert evidence["captured_state"] in {"present", "empty"}
+            assert evidence["original_state"] in {
+                "captured_only", "source_unavailable", "locator_unverified", "live_read_unverified", "unknown",
+            }
         fields |= _field_paths(r)
     return fields
 

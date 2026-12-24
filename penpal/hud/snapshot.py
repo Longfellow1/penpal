@@ -188,6 +188,15 @@ def collect_snapshot(cfg, *, now: Optional[datetime] = None) -> Snapshot:
     now = now or datetime.now(timezone.utc)
     read_error = False
 
+    from penpal.runtime.evaluate import database_path_conflict_status
+    from penpal.utils.paths import DatabasePathConflict
+
+    try:
+        db_path = cfg.db_path_expanded
+    except DatabasePathConflict:
+        status = database_path_conflict_status()
+        return Snapshot(now=now, health={"code": status.code, "message": state_message(status)},
+                        runtime_status=status, read_error=True)
     disabled = _safe("disabled", disabled_sources, frozenset())
     runtime_status = _safe("health", lambda: evaluate(now=now), None)
     paused = runtime_status is not None and runtime_status.state == RuntimeState.PAUSED
@@ -195,7 +204,8 @@ def collect_snapshot(cfg, *, now: Optional[datetime] = None) -> Snapshot:
     if runtime_status is not None and (runtime_status.state != RuntimeState.RUNNING or runtime_status.issues):
         health = {"code": runtime_status.code, "message": state_message(runtime_status, language=current_lang())}
 
-    db_path = cfg.db_path_expanded
+    if runtime_status is not None and runtime_status.state == RuntimeState.DB_PATH_CONFLICT:
+        return Snapshot(now=now, health=health, runtime_status=runtime_status, read_error=True)
 
     day_start, _ = local_day_bounds(resolve_local_date(date="today"))
     try:

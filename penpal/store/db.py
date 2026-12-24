@@ -8,11 +8,12 @@ import time
 from pathlib import Path
 from penpal.store.migrations import run_migrations
 from penpal.store.migrations import SCHEMA_VERSION
-from penpal.utils.paths import db_lock_path, follow_renamed_db, open_existing_db
+from penpal.utils.paths import DatabasePathConflict, db_lock_path, open_existing_db, resolve_database_path
 
 _local = threading.local()
 
 _db_path: Path | None = None
+_db_identity: tuple[Path, tuple[int, int]] | None = None
 MIGRATION_LOCK_TIMEOUT_SEC = 60.0
 
 
@@ -55,9 +56,19 @@ def _migration_lock(db_path: Path, timeout: float | None = None):
         os.close(fd)
 
 
+def _resolve_read_authority(path: Path) -> Path:
+    if _db_identity is not None:
+        bound, identity = _db_identity
+        if path == bound or (path.parent == bound.parent and path.name in {"penpal.db", "keypulse.db"}
+                             and bound.name in {"penpal.db", "keypulse.db"}):
+            _validate_identity(bound, identity)
+            return bound
+    return resolve_database_path(path)
+
+
 def read_schema_version(db_path: Path) -> int | None:
     """Read the database's recorded schema without opening it for writes."""
-    target = Path(db_path)
+    target = _resolve_read_authority(Path(db_path))
     if not target.is_file():
         return 0
     conn = None
@@ -83,7 +94,7 @@ def read_app_state(db_path: Path, key: str) -> str | None:
 
     Returns None if database does not exist, table does not exist, or key is not found.
     """
-    target = Path(db_path)
+    target = _resolve_read_authority(Path(db_path))
     if not target.is_file():
         return None
     conn = None
@@ -126,24 +137,91 @@ def _raise_if_schema_too_new(conn: sqlite3.Connection) -> None:
         raise DatabaseSchemaTooNewError(recorded)
 
 
+def _file_identity(path: Path) -> tuple[int, int]:
+    if resolve_database_path(path) != path:
+        raise DatabasePathConflict("Database authority changed; no database was opened.")
+    try:
+        stat = path.stat()
+    except FileNotFoundError as exc:
+        raise DatabasePathConflict("Database authority disappeared; no database was opened.") from exc
+    return stat.st_dev, stat.st_ino
+
+
+def _validate_identity(path: Path, identity: tuple[int, int]) -> None:
+    if _file_identity(path) != identity:
+        raise DatabasePathConflict("Database file identity changed; no database was opened.")
+
+
+def database_authority_stamp(
+    conn: sqlite3.Connection | None = None,
+    *,
+    expected: tuple[Path, tuple[int, int]] | None = None,
+    configured_path: Path | None = None,
+) -> tuple[Path, tuple[int, int]]:
+    """Return this process's pinned store identity, only while its binding remains valid.
+
+    Call immediately before external publication; a restored/replaced file, alias conflict,
+    or missing authority must abort publication, not authorize against a different store.
+    """
+    if _db_identity is None or _db_identity[0] != _db_path:
+        raise DatabasePathConflict("No confirmed database authority.")
+    bound, fingerprint = _db_identity
+    _validate_identity(bound, fingerprint)
+    if expected is not None and expected != _db_identity:
+        raise DatabasePathConflict("Database authority changed since operation entry.")
+    if configured_path is not None and resolve_database_path(configured_path) != bound:
+        raise DatabasePathConflict("Configured database is no longer the bound authority.")
+    if conn is not None:
+        # The independent scanner must be checked, not merely the configured pathname.
+        filename = next((row[2] for row in conn.execute("PRAGMA database_list") if row[1] == "main"), "")
+        if not filename or Path(filename).resolve() != bound.resolve():
+            raise DatabasePathConflict("Connection does not use the confirmed database authority.")
+        _validate_identity(bound, fingerprint)
+    return _db_identity
+
+
 def init_db(db_path: Path):
-    global _db_path
-    target = Path(db_path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    # One migrator at a time across processes; the version is re-read under the lock.
-    with _migration_lock(target):
+    global _db_path, _db_identity
+    requested = Path(db_path)
+    # Guard the supplied directory before creating any paths; this is only preflight.
+    resolve_database_path(requested)
+    requested.parent.mkdir(parents=True, exist_ok=True)
+    with _migration_lock(requested):
+        # Resolve inside the shared alias lock, not before acquiring it.
+        target = resolve_database_path(requested)
+        if _db_identity is not None and _db_identity[0].parent == target.parent:
+            bound, fingerprint = _db_identity
+            if bound.name in {"penpal.db", "keypulse.db"} and target.name in {"penpal.db", "keypulse.db"}:
+                _validate_identity(bound, fingerprint)
         recorded_schema = read_schema_version(target)
         if recorded_schema is not None and recorded_schema > SCHEMA_VERSION:
             raise DatabaseSchemaTooNewError(recorded_schema)
-        if _db_path is not None and _db_path != target and hasattr(_local, "conn") and _local.conn:
-            _local.conn.close()
-            _local.conn = None
-        _db_path = target
-        conn = _get_conn()
-        if recorded_schema is None:
-            # The read-only probe failed (e.g. no -shm yet); re-check on the write connection before migrating.
+        if not target.exists():
+            # Only the locked authority selection may create a database. Ordinary connections never do.
+            fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            os.close(fd)
+        fingerprint = _file_identity(target)
+        old_conn = getattr(_local, "conn", None)
+        reuse = old_conn is not None and getattr(_local, "path", None) == target and getattr(_local, "identity", None) == fingerprint
+        conn = old_conn if reuse else _connect(target)
+        try:
+            _validate_identity(target, fingerprint)
+            conn.execute("PRAGMA busy_timeout=15000")
+            conn.row_factory = sqlite3.Row
             _raise_if_schema_too_new(conn)
-        run_migrations(conn)
+            run_migrations(conn)
+            _validate_identity(target, fingerprint)
+        except BaseException:
+            if not reuse:
+                conn.close()
+            raise
+        if old_conn is not None and not reuse:
+            old_conn.close()
+        _db_path = target
+        _db_identity = (target, fingerprint)
+        _local.conn = conn
+        _local.path = target
+        _local.identity = fingerprint
 
 
 def is_initialized() -> bool:
@@ -155,39 +233,37 @@ def initialized_db_path() -> Path | None:
 
 
 def _connect(path: Path) -> sqlite3.Connection:
-    """Open the database. The old KeyPulse file name is opened only if it still exists: another
-    process may have renamed it since this one resolved the path, and connecting to the old name
-    must then reach the renamed file instead of creating an empty database there."""
-    global _db_path
-    if path.name != "keypulse.db":
-        return sqlite3.connect(str(path), timeout=15, check_same_thread=False)
-    try:
-        return open_existing_db(path, timeout=15, check_same_thread=False)
-    except sqlite3.OperationalError:
-        renamed = follow_renamed_db(path)
-        if renamed == path:
-            raise
-        _db_path = renamed
-        return sqlite3.connect(str(renamed), timeout=15, check_same_thread=False)
+    return open_existing_db(path, timeout=15, check_same_thread=False)
 
 
 def _get_conn() -> sqlite3.Connection:
-    global _db_path
-    if _db_path is not None:
-        _db_path = follow_renamed_db(_db_path)
-    # init_db only resets the calling thread's connection; a pooled thread (entity backfill, scan
-    # executor) still holding one to a previous database reconnects here instead of writing there.
-    if getattr(_local, "conn", None) is not None and getattr(_local, "path", None) != _db_path:
+    if _db_path is None:
+        raise RuntimeError("DB not initialized. Call init_db() first.")
+    fingerprint = _db_identity[1] if _db_identity is not None and _db_identity[0] == _db_path else None
+    if fingerprint is not None:
+        _validate_identity(_db_path, fingerprint)
+    else:
+        # Keep read-only probes and test fixtures non-creating.
+        if resolve_database_path(_db_path) != _db_path:
+            raise DatabasePathConflict("Database authority changed; no database was opened.")
+    if getattr(_local, "conn", None) is not None and (
+        getattr(_local, "path", None) != _db_path or getattr(_local, "identity", None) != fingerprint
+    ):
         _local.conn.close()
         _local.conn = None
-    if not hasattr(_local, "conn") or _local.conn is None:
-        if _db_path is None:
-            raise RuntimeError("DB not initialized. Call init_db() first.")
+    if getattr(_local, "conn", None) is None:
         conn = _connect(_db_path)
-        conn.execute("PRAGMA busy_timeout=15000")
-        conn.row_factory = sqlite3.Row
+        try:
+            if fingerprint is not None:
+                _validate_identity(_db_path, fingerprint)
+            conn.execute("PRAGMA busy_timeout=15000")
+            conn.row_factory = sqlite3.Row
+        except BaseException:
+            conn.close()
+            raise
         _local.conn = conn
         _local.path = _db_path
+        _local.identity = fingerprint
     return _local.conn
 
 

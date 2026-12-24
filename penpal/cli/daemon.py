@@ -68,7 +68,7 @@ def resume():
 def status(plain):
     """Show status."""
     runtime_status = evaluate()
-    if runtime_status.state == RuntimeState.SCHEMA_TOO_NEW:
+    if runtime_status.state in {RuntimeState.SCHEMA_TOO_NEW, RuntimeState.DB_PATH_CONFLICT}:
         if plain:
             print(f"runtime_state={runtime_status.code}")
             print(f"runtime_message={state_message(runtime_status)}")

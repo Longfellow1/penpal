@@ -193,19 +193,19 @@ def is_whitelisted(client_id: str) -> bool:
     ).fetchone() is not None
 
 
-def list_grants() -> list[dict]:
-    rows = get_conn().execute(
+def list_grants(*, conn=None) -> list[dict]:
+    rows = (conn if conn is not None else get_conn()).execute(
         "SELECT id, client_id, created_at, revoked_at, rotated_at, buckets, sources, operations, purpose, expires_at"
         " FROM access_grants ORDER BY id"
     ).fetchall()
     return [dict(r) for r in rows]
 
 
-def active_grants() -> list[dict]:
+def active_grants(*, conn=None) -> list[dict]:
     """Grants that can still serve calls (not revoked, not expired), with the scope parsed into tuples.
     A malformed scope column reads as an empty scope, like the serving path (fails closed)."""
     out: list[dict] = []
-    for row in list_grants():
+    for row in list_grants(conn=conn):
         if row["revoked_at"] or _expired(row["expires_at"]):
             continue
         try:
@@ -239,7 +239,7 @@ def _expired(expires_at: Optional[str]) -> bool:
     return when <= _now()
 
 
-def _resolve(token: Optional[str]) -> tuple[Optional[Grant], str, bool]:
+def _resolve(token: Optional[str], *, conn=None) -> tuple[Optional[Grant], str, bool]:
     """Read grant and approval from one SQLite statement/snapshot.
 
     Reasons are for audit only. A rotated-away token is simply unknown (its hash is gone).
@@ -247,7 +247,7 @@ def _resolve(token: Optional[str]) -> tuple[Optional[Grant], str, bool]:
     if not token:
         return None, "token_missing", False
     digest = hash_token(token)
-    row = get_conn().execute(
+    row = (conn if conn is not None else get_conn()).execute(
         "SELECT id, client_id, token_hash, revoked_at, buckets, sources, operations, purpose, expires_at,"
         " EXISTS (SELECT 1 FROM client_whitelist w WHERE w.client_id = g.client_id) AS approved"
         " FROM access_grants g WHERE g.token_hash = ?",
@@ -291,10 +291,10 @@ class AccessDecision:
     scope: Optional[str]    # bucket names of the matched grant, when one was found
 
 
-def check_access(token: Optional[str], client: Optional[str], operation: str = "read") -> AccessDecision:
+def check_access(token: Optional[str], client: Optional[str], operation: str = "read", *, conn=None) -> AccessDecision:
     presented = client.strip() if isinstance(client, str) else ""
     label = presented if valid_client_id(presented) else UNKNOWN_CLIENT
-    grant, reason, approved = _resolve(token)
+    grant, reason, approved = _resolve(token, conn=conn)
     scope = grant.scope_summary if grant is not None else None
     if grant is None:
         return AccessDecision(None, reason, label, scope)

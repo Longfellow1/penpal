@@ -38,17 +38,17 @@ def _value(path: Path) -> str:
         conn.close()
 
 
-def test_keypulse_db_is_renamed_to_penpal_db_once(home):
+def test_keypulse_db_stays_authoritative_without_rename(home):
     data = home / ".penpal"
     data.mkdir()
     _wal_db(data / "keypulse.db", "kept")
 
-    assert paths.get_db_path() == data / "penpal.db"
-    assert Config().db_path_expanded == data / "penpal.db"
-    assert _value(data / "penpal.db") == "kept"
+    assert paths.get_db_path() == data / "keypulse.db"
+    assert Config().db_path_expanded == data / "keypulse.db"
+    assert _value(data / "keypulse.db") == "kept"
     # penpal.db.migrate.lock is the database's usual lock file (init_db creates it too).
     leftovers = [p.name for p in data.iterdir() if p.name.startswith(("keypulse", "penpal.db"))]
-    assert sorted(leftovers) == ["penpal.db", "penpal.db.migrate.lock"]
+    assert sorted(leftovers) == ["keypulse.db"]
 
 
 def test_rename_waits_while_another_process_holds_the_old_database(home):
@@ -64,8 +64,8 @@ def test_rename_waits_while_another_process_holds_the_old_database(home):
     finally:
         holder.close()
 
-    assert paths.get_db_path() == data / "penpal.db"
-    assert _value(data / "penpal.db") == "kept"
+    assert paths.get_db_path() == legacy
+    assert _value(legacy) == "kept"
 
 
 def test_old_name_stays_usable_while_other_processes_keep_it_open(home, caplog):
@@ -97,24 +97,26 @@ def test_old_name_stays_usable_while_other_processes_keep_it_open(home, caplog):
     conn.close()
 
 
-def test_existing_penpal_db_wins_and_old_file_is_left_alone(home):
+def test_distinct_database_files_are_both_left_alone(home):
     data = home / ".penpal"
     data.mkdir()
     _wal_db(data / "penpal.db", "current")
     _wal_db(data / "keypulse.db", "old")
 
-    assert Config().db_path_expanded == data / "penpal.db"
+    with pytest.raises(paths.DatabasePathConflict):
+        _ = Config().db_path_expanded
     assert _value(data / "keypulse.db") == "old"
+    assert _value(data / "penpal.db") == "current"
 
 
-def test_config_naming_keypulse_db_means_penpal_db(home):
+def test_config_naming_keypulse_db_keeps_sole_existing_db(home):
     data = home / ".penpal"
     data.mkdir()
     _wal_db(data / "keypulse.db", "kept")
     config = Config(app={"db_path": "~/.penpal/keypulse.db"})
 
-    assert config.db_path_expanded == data / "penpal.db"
-    assert _value(data / "penpal.db") == "kept"
+    assert config.db_path_expanded == data / "keypulse.db"
+    assert _value(data / "keypulse.db") == "kept"
 
 
 def test_unmoved_keypulse_dir_stops_with_upgrade_hint(home):
@@ -185,7 +187,7 @@ def test_v40_renames_stored_keypulse_spellings():
     assert not is_penpal_locator("keypulse://event/1")
 
 
-def test_late_connection_follows_a_rename_made_by_another_process(tmp_path):
+def test_late_connection_rejects_a_rename_made_by_another_process(tmp_path):
     from penpal.store import db
 
     data = tmp_path / "data"
@@ -195,15 +197,10 @@ def test_late_connection_follows_a_rename_made_by_another_process(tmp_path):
     db.close()
     db.init_db(legacy)
     db.close()
-    assert paths.adopt_legacy_db(data / "penpal.db") == data / "penpal.db"
-
-    conn = db.get_conn()
-    try:
-        assert conn.execute("SELECT x FROM t").fetchone()[0] == "kept"
-        assert db.initialized_db_path() == data / "penpal.db"
-        assert not legacy.exists()
-    finally:
-        db.close()
+    legacy.rename(data / "penpal.db")
+    with pytest.raises(paths.DatabasePathConflict):
+        db.get_conn()
+    db.close()
 
 
 # ── v0.5.0 cross-review fixes ────────────────────────────────────────────────────────────────
@@ -244,24 +241,21 @@ def test_old_name_is_never_created_when_the_file_is_gone(tmp_path):
 
     _wal_db(data / "penpal.db", "renamed")
     db.close()
-    try:
-        conn = db._connect(legacy)
-        conn.close()
-        assert db.initialized_db_path() == data / "penpal.db"
-        assert not legacy.exists()
-    finally:
-        db.close()
+    with pytest.raises(sqlite3.OperationalError):
+        db._connect(legacy)
+    assert not legacy.exists()
 
 
-def test_rename_after_resolution_but_before_init_uses_the_renamed_file(tmp_path):
+def test_rename_after_resolution_but_before_init_uses_the_sole_file(tmp_path):
     from penpal.store import db
 
     data = tmp_path / "data"
     data.mkdir()
     legacy = data / "keypulse.db"
     _wal_db(legacy, "kept")
-    resolved_by_a = paths.adopt_legacy_db(data / "penpal.db")  # process A: lock free, renames
-    assert resolved_by_a == data / "penpal.db"
+    resolved_by_a = paths.adopt_legacy_db(data / "penpal.db")
+    assert resolved_by_a == legacy
+    legacy.rename(data / "penpal.db")
 
     db.close()
     try:
@@ -284,7 +278,7 @@ def test_rename_waits_while_another_process_holds_the_database_lock(tmp_path):
         assert paths.adopt_legacy_db(data / "penpal.db") == legacy
         assert legacy.exists() and not (data / "penpal.db").exists()
 
-    assert paths.adopt_legacy_db(data / "penpal.db") == data / "penpal.db"
+    assert paths.adopt_legacy_db(data / "penpal.db") == legacy
 
 
 def test_old_and_new_names_share_one_migration_lock(tmp_path):
@@ -312,8 +306,8 @@ def test_config_paths_under_keypulse_dir_mean_penpal_dir_and_are_rewritten(home,
 
     config = Config.load()
 
-    assert config.db_path_expanded == data / "penpal.db"
-    assert _value(data / "penpal.db") == "history"
+    assert config.db_path_expanded == data / "keypulse.db"
+    assert _value(data / "keypulse.db") == "history"
     assert not (home / ".keypulse" / "penpal.db").exists()
     rewritten = config_path.read_text(encoding="utf-8")
     assert f"db_path = {quote}~/.penpal/keypulse.db{quote}  # kept comment" in rewritten
@@ -395,8 +389,9 @@ def test_processes_starting_together_after_upgrade_share_one_database(tmp_path):
         worker.join(60)
         assert worker.exitcode == 0
 
-    assert not legacy.exists()
-    conn = sqlite3.connect(data / "penpal.db")
+    assert legacy.exists()
+    assert not (data / "penpal.db").exists()
+    conn = sqlite3.connect(legacy)
     try:
         rows = sorted(r[0] for r in conn.execute("SELECT x FROM t"))
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"

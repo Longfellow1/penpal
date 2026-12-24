@@ -21,7 +21,7 @@ from penpal.foundation.process_memory import (
 from penpal.foundation.runtime_identity import IdentityWatcher, RELOAD_EXIT_CODE
 from penpal.i18n import T
 from penpal.utils.lock import SingleInstanceLock
-from penpal.utils.paths import get_daemon_lock_path, get_pid_path
+from penpal.utils.paths import DatabasePathConflict, get_daemon_lock_path, get_pid_path
 from penpal.utils.logging import setup_logging, get_logger
 from penpal.store.db import DatabaseSchemaTooNewError, init_db, read_schema_version
 from penpal.store.migrations import SCHEMA_VERSION
@@ -253,9 +253,18 @@ def run(config: Optional[Config] = None, *, config_path: str | Path | None = Non
         sys.stderr.write(message + "\n")
         sys.exit(73)
 
-    recorded_schema = read_schema_version(config.db_path_expanded)
-    if recorded_schema is not None and recorded_schema > SCHEMA_VERSION:
-        _suspend_for_new_schema(config, config_path, lock, recorded_schema)
+    try:
+        recorded_schema = read_schema_version(config.db_path_expanded)
+        if recorded_schema is not None and recorded_schema > SCHEMA_VERSION:
+            _suspend_for_new_schema(config, config_path, lock, recorded_schema)
+            return
+        init_db(config.db_path_expanded)
+    except DatabaseSchemaTooNewError as exc:
+        _suspend_for_new_schema(config, config_path, lock, exc.recorded)
+        return
+    except DatabasePathConflict as exc:
+        logger.error("DB_PATH_CONFLICT: %s", exc)
+        lock.release()
         return
 
     try:
@@ -270,11 +279,6 @@ def run(config: Optional[Config] = None, *, config_path: str | Path | None = Non
     except Exception as exc:
         logger.warning("permission prompt trigger failed: %s", exc)
 
-    try:
-        init_db(config.db_path_expanded)
-    except DatabaseSchemaTooNewError as exc:
-        _suspend_for_new_schema(config, config_path, lock, exc.recorded)
-        return
     cleared_denied = clear_browser_automation_denied_browsers_on_startup()
     logger.info(
         "daemon startup reset browser automation denied cache (cleared=%d, browsers=%s)",

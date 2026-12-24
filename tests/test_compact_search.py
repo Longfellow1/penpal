@@ -37,7 +37,7 @@ def test_default_is_compact_and_verbose_restores_every_field(token) -> None:
         assert hit[key] == whole[key]
     for key in ("match_reason", "first_seen", "last_seen", "occurrences", "also_seen_in"):
         assert key not in hit and key in whole
-    assert set(compact["coverage"]) <= {"partial", "unavailable_sources"}
+    assert set(compact["coverage"]) <= {"partial", "unavailable_sources", "capture_completeness", "source_health_scope"}
     assert "by_source" in full["coverage"]
 
 

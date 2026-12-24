@@ -372,8 +372,7 @@ def test_connect_list(tmp_path, monkeypatch):
 
 
 def test_cli_connect_and_disconnect(tmp_path, monkeypatch):
-    """Test CLI commands penpal connect --auto, --list, disconnect."""
-    _setup_db()
+    """Test CLI commands penpal connect --auto, --list, disconnect in their configured HOME."""
     home = tmp_path / "home"
     home.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("HOME", str(home))

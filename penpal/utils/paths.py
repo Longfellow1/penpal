@@ -101,11 +101,10 @@ def secure_data_dir(directory: Path | None = None) -> Path:
 
 # ── KeyPulse leftovers (ENGINEERING §7: remove in 0.6.0) ─────────────────────────────────────
 # Penpal 0.4 moved ~/.keypulse to ~/.penpal but kept using keypulse.db / keypulse.log inside it.
-# 0.5.0 renames those once and no longer moves the old directory itself.
+# 0.5.0 supports either database spelling without renaming; only the log is renamed.
 _LEGACY_DIRNAME = ".keypulse"
 _LEGACY_DB_NAME = "keypulse.db"
 _LEGACY_LOG_NAME = "keypulse.log"
-_DEFERRED_RENAMES: set[str] = set()  # warn once per process while the old database is held
 
 
 _LEGACY_LABELS_LOOP = (
@@ -210,74 +209,32 @@ def _check_unmigrated_legacy_dir(home: Path, data_dir: Path) -> None:
     raise LegacyDataDirError(LEGACY_DIR_STOP_MESSAGE)
 
 
-def adopt_legacy_db(path: Path) -> Path:
-    """Rename ``keypulse.db`` beside ``path`` to ``penpal.db`` once and return the database to open.
+class DatabasePathConflict(RuntimeError):
+    """Two database spellings prevent an unambiguous SQLite open."""
 
-    The rename happens only while no other process has the old database open: leaving WAL mode
-    succeeds only for the sole connection (and folds the WAL into the main file), and the exclusive
-    transaction then holds the file while it is renamed. If any other Penpal process (daemon, HUD, an
-    AI tool's MCP server) still has it open, this process keeps using the old file and the rename is
-    tried again by the next process that resolves the path, so the data is never split across two files.
 
-    With a daemon and MCP servers running, that moment may never come, so ``keypulse.db`` is a
-    permanently supported name, not transition code: never remove this fallback (decided 2026-12-15).
-    """
-    if path.name != "penpal.db" or path.exists():
+def resolve_database_path(path: Path) -> Path:
+    """Select one on-disk spelling without renaming or initializing either file."""
+    path = _guard_penpal_path(path)
+    if path.name not in ("penpal.db", _LEGACY_DB_NAME):
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise DatabasePathConflict("Invalid Penpal database path; no database was opened.")
         return path
+    canonical = path.with_name("penpal.db")
     legacy = path.with_name(_LEGACY_DB_NAME)
-    if not legacy.is_file() or legacy.is_symlink():
-        return path
-    with try_db_lock(path) as locked:
-        if not locked:  # another process is renaming or migrating; open whichever file exists
-            return path if path.exists() or not legacy.exists() else legacy
-        return _rename_legacy_db(path, legacy)
+    # Lexical presence also catches a dangling alias: don't let SQLite create through it.
+    present = [p for p in (canonical, legacy) if p.exists() or p.is_symlink()]
+    if any(p.is_symlink() or not p.is_file() for p in present):
+        raise DatabasePathConflict("Invalid Penpal database path; no database was opened.")
+    if len(present) == 2:
+        # Even hard links can have different WAL/SHM files. Never pick a spelling here.
+        raise DatabasePathConflict("Both penpal.db and keypulse.db exist; no database was opened.")
+    return present[0] if present else canonical
 
 
-def _rename_legacy_db(path: Path, legacy: Path) -> Path:
-    import sqlite3
-
-    if path.exists() or not legacy.is_file():
-        return path
-    try:
-        conn = open_existing_db(legacy, timeout=0, isolation_level=None)
-    except sqlite3.Error as exc:
-        LOGGER.warning("legacy database open failed: %s", type(exc).__name__)
-        return path if path.exists() or not legacy.exists() else legacy
-    try:
-        try:
-            mode = conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
-            if str(mode).lower() != "delete":
-                raise sqlite3.OperationalError("journal mode unchanged")
-            conn.execute("BEGIN EXCLUSIVE")
-        except sqlite3.Error as exc:
-            if str(legacy) not in _DEFERRED_RENAMES:
-                _DEFERRED_RENAMES.add(str(legacy))
-                # Expected while other Penpal processes run (see above), so not a warning users see.
-                LOGGER.debug("legacy database in use, rename deferred: %s", type(exc).__name__)
-            return legacy
-        if path.exists():  # another process finished the rename first
-            return path
-        try:
-            legacy.rename(path)
-        except OSError as exc:
-            LOGGER.warning("legacy database rename failed: %s", type(exc).__name__)
-            return legacy if legacy.exists() else path
-        lock = legacy.with_name(f"{legacy.name}.migrate.lock")
-        if lock.is_file() and not lock.is_symlink():
-            lock.unlink(missing_ok=True)
-        return path
-    finally:
-        conn.close()
-
-
-def follow_renamed_db(path: Path) -> Path:
-    """A path resolved to ``keypulse.db`` before another process renamed it now means ``penpal.db``,
-    so a late connection never creates an empty database under the old name."""
-    if path.name == _LEGACY_DB_NAME and not path.exists():
-        renamed = path.with_name("penpal.db")
-        if renamed.exists():
-            return renamed
-    return path
+def adopt_legacy_db(path: Path) -> Path:
+    """Compatibility alias for the read-only database resolver."""
+    return resolve_database_path(path)
 
 
 def get_data_dir() -> Path:
@@ -296,7 +253,7 @@ def get_codex_home() -> Path:
 
 
 def get_db_path() -> Path:
-    return _guard_penpal_path(adopt_legacy_db(get_data_dir() / "penpal.db"))
+    return _guard_penpal_path(resolve_database_path(get_data_dir() / "penpal.db"))
 
 
 def get_pid_path() -> Path:

@@ -287,7 +287,7 @@ class Config(BaseModel):
     policies: list[PolicyConfig] = Field(default_factory=list)
 
     @classmethod
-    def load(cls) -> "Config":
+    def load(cls, *, rewrite_legacy: bool = True) -> "Config":
         """Load config from ~/.penpal/config.toml, falling back to defaults (./config.toml only with PENPAL_DEV=1)."""
         from penpal.utils.env import load_dotenv_quiet
 
@@ -295,19 +295,16 @@ class Config(BaseModel):
         for p in _config_candidates():
             if p.exists():
                 config = read_config(p)
-                if p == get_config_path():
+                if rewrite_legacy and p == get_config_path():
                     _rewrite_legacy_paths(p)
                 return config
         return cls()
 
     @property
     def db_path_expanded(self) -> Path:
-        from penpal.utils.paths import adopt_legacy_db
+        from penpal.utils.paths import resolve_database_path
 
-        path = Path(self.app.db_path).expanduser()
-        if path.name == "keypulse.db":  # a config written by 0.4 can still name the old file
-            path = path.with_name("penpal.db")
-        return adopt_legacy_db(path)
+        return resolve_database_path(Path(self.app.db_path).expanduser())
 
     @property
     def log_path_expanded(self) -> Path:
