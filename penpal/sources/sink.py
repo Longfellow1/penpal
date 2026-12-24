@@ -20,6 +20,8 @@ from penpal.store.models import RawEvent
 from penpal.store.repository import get_conn
 from penpal.store.repository import insert_raw_event
 from penpal.store.sync_repo import add_evidence, ensure_source
+from penpal.store.buckets import resolve_for_event
+from penpal.utils.text_filters import strip_invisible
 from penpal.utils.logging import get_logger
 
 LOGGER = get_logger("sources.sink")
@@ -75,37 +77,127 @@ class SourceWritesBlocked(RuntimeError):
     """The source was paused or switched off while its events were being stored (review M5)."""
 
 
+class SourceMaterialConflict(RuntimeError):
+    """An existing canonical identity does not prove this candidate material."""
+
+
+def _comparable_metadata(value):
+    try:
+        obj = json.loads(value)
+        if isinstance(obj, dict) and isinstance(obj.get("entities"), dict):
+            obj["entities"].pop("named_entities", None)  # derived after canonical commit
+        return obj
+    except (TypeError, ValueError):
+        return None
+
+
+def _exact_material(row, raw):
+    if row is None:
+        return False
+    fields = ("source", "source_id", "external_id", "bucket", "event_type", "ts_start", "ts_end",
+              "app_name", "window_title", "process_name", "content_text", "content_hash", "session_id",
+              "speaker", "kind", "sensitivity_level", "skipped_reason", "semantic_weight", "user_present")
+    return (all(row[field] == getattr(raw, field) for field in fields)
+            and _comparable_metadata(row["metadata_json"]) == _comparable_metadata(raw.metadata_json))
+
+
+def _exact_replay_material(row, raw, event):
+    if _exact_material(row, raw):
+        return True
+    # L4's per-scan occurrence count is not a native observation identity.
+    # Independently recompute both historical/current digests from the candidate
+    # source material and their explicit positive counts. No other field is ignored.
+    old = _comparable_metadata(row["metadata_json"]) if row is not None else None
+    current = _comparable_metadata(raw.metadata_json)
+    if not isinstance(old, dict) or not isinstance(current, dict):
+        return False
+    old_count, new_count = old.get("dedup_count"), current.get("dedup_count")
+    if not all(type(n) is int and 1 <= n <= 2**31 - 1 for n in (old_count, new_count)) or old_count == new_count:
+        return False
+    if event.metadata.get("dedup_count") != new_count or raw.content_hash != _content_hash(event):
+        return False
+    previous_event = replace(event, metadata={**event.metadata, "dedup_count": old_count})
+    historical_hash = _content_hash(previous_event)
+    if row["content_hash"] != historical_hash:
+        return False
+    current["dedup_count"] = old_count
+    return _exact_material(row, replace(raw, content_hash=historical_hash, metadata_json=json.dumps(current)))
+
+
+def _collision_rows(conn, raw):
+    result = {row["id"]: row for row in conn.execute(
+        "SELECT * FROM raw_events WHERE source=? AND ts_start=? AND IFNULL(content_hash,'')=IFNULL(?,'')",
+        (raw.source, raw.ts_start, raw.content_hash))}
+    if raw.external_id is not None:
+        for row in conn.execute("SELECT * FROM raw_events WHERE source_id IS ? AND external_id=?",
+                                (raw.source_id, raw.external_id)):
+            result[row["id"]] = row
+    return result
+
+
 def persist_semantic_event(
     event: SemanticEvent, *, async_named_entities: bool = True, raise_when_blocked: bool = False
 ) -> int:
-    if not source_writes_allowed(event.source):  # paused or switched off (#28)
+    if not source_writes_allowed(event.source):
         if raise_when_blocked:
-            # Scans and imports must not commit a cursor past events that were never stored.
             raise SourceWritesBlocked(event.source)
         return 0
     event = redact_event(event)
-    source_id = None
-    if event.external_id or event.source_locator:
-        source_id = ensure_source(event.source, event.source_locator or event.source)
-    raw_event = semantic_event_to_raw_event(event, include_named_entities=False, source_id=source_id)
     conn = get_conn()
+    if conn.in_transaction:
+        raise RuntimeError("semantic event persistence requires its own transaction")
+    conn.execute("BEGIN IMMEDIATE")
+    new_material = False
     try:
-        row_id = insert_raw_event(raw_event, conn=conn, commit=False)
-        if row_id > 0 and event.evidence_locator:
-            add_evidence(
-                row_id,
-                event.evidence_locator,
-                event.evidence_line,
-                hashlib.sha256((event.intent or "").encode("utf-8")).hexdigest(),
-                conn=conn,
-                commit=False,
-            )
+        if not source_writes_allowed(event.source):
+            raise SourceWritesBlocked(event.source)
+        source_id = None
+        if event.external_id or event.source_locator:
+            source_id = ensure_source(event.source, event.source_locator or event.source, conn=conn, commit=False)
+        raw_event = semantic_event_to_raw_event(event, include_named_entities=False, source_id=source_id)
+        # Use the repository's persisted normalization and current bucket resolver
+        # before comparing canonical identity. Global legacy dedup is not an authority proof.
+        raw_event.content_text = redact_secrets(strip_invisible(raw_event.content_text))
+        raw_event.window_title = redact_secrets(strip_invisible(raw_event.window_title))
+        raw_event.bucket = resolve_for_event(conn, raw_event.source, raw_event.app_name, raw_event.process_name,
+            metadata_json=raw_event.metadata_json, ts_start=raw_event.ts_start, window_title=raw_event.window_title)
+        collision = _collision_rows(conn, raw_event)
+        if collision:
+            row = next(iter(collision.values()))
+            if len(collision) != 1 or not _exact_replay_material(row, raw_event, event):
+                raise SourceMaterialConflict("canonical material conflict; candidate not stored")
+            row_id = row["id"]
+            # Existing valid canonical replay never acquires new evidence or entities.
+            if event.evidence_locator and not conn.execute(
+                "SELECT 1 FROM evidence WHERE event_id=? AND locator=? AND offset_or_line IS ? AND content_hash IS ? LIMIT 1",
+                (row_id, event.evidence_locator, event.evidence_line, hashlib.sha256((event.intent or "").encode("utf-8")).hexdigest()),
+            ).fetchone():
+                raise SourceMaterialConflict("canonical evidence conflict; candidate not stored")
+        else:
+            row_id = insert_raw_event(raw_event, conn=conn, commit=False)
+            retained = conn.execute("SELECT * FROM raw_events WHERE id=?", (row_id,)).fetchone()
+            if row_id <= 0 or not _exact_material(retained, raw_event):
+                raise SourceMaterialConflict("canonical material conflict; candidate not stored")
+            if event.evidence_locator:
+                add_evidence(row_id, event.evidence_locator, event.evidence_line,
+                    hashlib.sha256((event.intent or "").encode("utf-8")).hexdigest(), conn=conn, commit=False)
+            new_material = True
         conn.commit()
-    except Exception:
+    except SourceWritesBlocked:
+        conn.rollback()
+        if raise_when_blocked:
+            raise
+        return 0
+    except SourceMaterialConflict:
+        conn.rollback()
+        LOGGER.warning("semantic material conflict source=%s; candidate not stored", event.source)
+        if raise_when_blocked:
+            raise
+        return 0
+    except BaseException:
         conn.rollback()
         raise
-
-    if row_id > 0:
+    if new_material:
         if async_named_entities:
             _submit_named_entity_backfill(row_id, event)
         else:

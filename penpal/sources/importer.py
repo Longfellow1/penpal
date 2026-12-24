@@ -25,7 +25,7 @@ from penpal.sources.availability import PROBE_ERROR, Availability, unavailable
 from penpal.sources.cleaning.config import load_cleaning_config
 from penpal.sources.cleaning.dedup import dedup_events
 from penpal.sources.registry import accept_event, get_source, list_sources
-from penpal.sources.sink import persist_semantic_event
+from penpal.sources.sink import SourceMaterialConflict, persist_semantic_event
 from penpal.sources.types import DataSource, SemanticEvent
 from penpal.store.repository import get_state, set_state
 from penpal.utils.logging import get_logger
@@ -39,6 +39,7 @@ STATE_DONE = "done"
 STATE_INTERRUPTED = "interrupted"
 STATE_FAILED = "failed"
 READ_ERROR = "read_error"  # ImportResult.reason when part of the source could not be read
+MATERIAL_CONFLICT = "material_conflict"
 _RESUMABLE_STATES = frozenset({STATE_RUNNING, STATE_INTERRUPTED, STATE_FAILED})
 
 
@@ -92,6 +93,11 @@ def import_source(
             for event in batch:
                 try:
                     persist_semantic_event(event, raise_when_blocked=True)
+                except SourceMaterialConflict:
+                    LOGGER.warning("import incomplete: canonical material conflict source=%s; cursor retained", name)
+                    result.reason = MATERIAL_CONFLICT
+                    failed = True
+                    break
                 except Exception as exc:
                     LOGGER.warning("import persist failed source=%s ref=%s: %s", name, event.raw_ref, exc)
                     failed = True
@@ -206,6 +212,8 @@ def _save_progress(result: ImportResult, state: str) -> None:
         "resumed": result.resumed,
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
+    if result.reason is not None:
+        record["reason"] = result.reason
     try:
         set_state(PROGRESS_KEY_PREFIX + result.source, json.dumps(record, sort_keys=True))
     except Exception as exc:  # pragma: no cover - progress is informational; never fail the import for it

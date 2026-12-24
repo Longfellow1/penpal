@@ -14,9 +14,10 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def ensure_source(source_type: str, locator: str) -> int:
-    """Return the id of the (type, locator) source, creating it on first use."""
-    conn = get_conn()
+def ensure_source(source_type: str, locator: str, *, conn: Optional[sqlite3.Connection] = None, commit: bool = True) -> int:
+    """Return the source ID; optional caller-owned transaction."""
+    if conn is None:
+        conn = get_conn()
     conn.execute(
         "INSERT INTO sources(type, locator, created_at) VALUES (?,?,?) ON CONFLICT(type, locator) DO NOTHING",
         (source_type, locator, _now()),
@@ -24,7 +25,8 @@ def ensure_source(source_type: str, locator: str) -> int:
     row = conn.execute(
         "SELECT id FROM sources WHERE type = ? AND locator = ?", (source_type, locator)
     ).fetchone()
-    conn.commit()
+    if commit:
+        conn.commit()
     return int(row[0])
 
 
