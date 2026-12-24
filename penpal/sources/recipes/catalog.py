@@ -53,6 +53,7 @@ _ALLOWED_HISTORY_KEYS = {
     "declared_role_field",
     "declared_role_record_type",
     "native_witness_rules",
+    "native_status_rules",
 }
 _ALLOWED_FIELDS_KEYS = {
     "message_id",
@@ -134,6 +135,79 @@ def _parse_native_rules(value: Any) -> tuple[NativeWitnessRule, ...]:
     return tuple(out)
 
 
+@dataclass(frozen=True)
+class NativeStatusRule:
+    """Literal source-declared turn/item status schema; no effect assertion."""
+
+    envelope_type: str
+    event_type: str
+    event_type_path: str
+    item_type: str
+    item_type_path: str
+    header_type: str
+    header_id_path: str
+    header_mode_path: str
+    header_mode: str
+    thread_id_path: str
+    turn_id_path: str
+    item_id_path: str
+    status_path: str
+    terminal_states: tuple[str, ...]
+
+
+def _parse_native_status_rules(value: Any) -> tuple[NativeStatusRule, ...]:
+    if type(value) is not list or len(value) > 4:
+        raise ValueError("native_status_rules must be at most four rules")
+    keys = set(NativeStatusRule.__dataclass_fields__)
+    out = []
+    paths = {
+        "event_type_path": {"type"},
+        "item_type_path": {"type"},
+        "header_id_path": {"id", "thread_id"},
+        "header_mode_path": {"history_mode", "mode"},
+        "thread_id_path": {"thread_id", "threadId"},
+        "turn_id_path": {"turn_id", "turnId"},
+        "item_id_path": {"id", "item_id", "itemId"},
+        "status_path": {"status", "state"},
+    }
+    for rule in value:
+        if type(rule) is not dict or set(rule) != keys:
+            raise ValueError("fixed structural status rule shape required")
+        for k, v in rule.items():
+            if k == "terminal_states":
+                if (type(v) is not list or not 1 <= len(v) <= 6
+                        or any(type(x) is not str or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", x) for x in v)
+                        or len(set(v)) != len(v)):
+                    raise ValueError("bounded literal status enum required")
+            elif k in paths:
+                if type(v) is not str:
+                    raise ValueError("literal structural path required")
+                parts = v.split(".")
+                if (not 1 <= len(parts) <= 3 or parts[-1] not in paths[k]
+                        or any(x not in {"payload", "item", "event", "header"} for x in parts[:-1])):
+                    raise ValueError("only typed structural paths are allowed")
+            elif type(v) is not str or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", v):
+                raise ValueError("literal discriminator required")
+        if len({rule[k] for k in ("event_type_path", "item_type_path", "thread_id_path",
+                                   "turn_id_path", "item_id_path", "status_path")}) != 6:
+            raise ValueError("distinct structural paths required")
+        out.append(NativeStatusRule(**{**rule, "terminal_states": tuple(rule["terminal_states"])}))
+    if len({(r.header_type, r.header_id_path, r.header_mode_path, r.header_mode) for r in out}) > 1:
+        raise ValueError("all status rules must agree on header")
+    # A shared event family must count all explicit item identities, including
+    # unsupported item subtypes, before deciding whether an endpoint is unique.
+    families: dict[tuple[str, str, str], set[tuple[str, str, str]]] = {}
+    for r in out:
+        key = (r.envelope_type, r.event_type_path, r.event_type)
+        families.setdefault(key, set()).add((r.thread_id_path, r.turn_id_path, r.item_id_path))
+    if any(len(v) != 1 for v in families.values()):
+        raise ValueError("status event family must share identity paths")
+    # Runtime checks unique matching too; different paths can overlap on one record.
+    if len(set(out)) != len(out):
+        raise ValueError("duplicate status rule")
+    return tuple(out)
+
+
 @dataclass
 class HistoryRecipe:
     format: str
@@ -150,6 +224,7 @@ class HistoryRecipe:
     declared_role_field: str = ""
     declared_role_record_type: str = ""
     native_witness_rules: tuple[NativeWitnessRule, ...] = ()
+    native_status_rules: tuple[NativeStatusRule, ...] = ()
 
 
 @dataclass
@@ -333,7 +408,8 @@ def parse_recipe_dict(data: dict[str, Any], origin: str = "<memory>") -> ToolRec
                 raise ValueError(f"{origin}: history[{idx}].declared_role_record_type requires a literal file role schema")
 
             native_witness_rules = _parse_native_rules(h.get("native_witness_rules", []))
-            if native_witness_rules and fmt != "jsonl":
+            native_status_rules = _parse_native_status_rules(h.get("native_status_rules", []))
+            if (native_witness_rules or native_status_rules) and fmt != "jsonl":
                 raise ValueError("native witness header requires a JSONL record stream")
             role_map = h.get("role_map", {})
             if not isinstance(role_map, dict):
@@ -371,6 +447,7 @@ def parse_recipe_dict(data: dict[str, Any], origin: str = "<memory>") -> ToolRec
                     declared_role_field=declared_role_field,
                     declared_role_record_type=declared_role_record_type,
                     native_witness_rules=native_witness_rules,
+                    native_status_rules=native_status_rules,
                 )
             )
 
@@ -426,6 +503,8 @@ def _role_schema_snapshot(tool: ToolRecipe, history: HistoryRecipe) -> tuple:
         history.declared_role_field, history.declared_role_record_type,
         tuple((r.kind, r.record_id_path, r.link_path, r.record_type_path, r.record_type,
                r.envelope_type, r.header_type, r.header_id_path) for r in history.native_witness_rules),
+        tuple(tuple(getattr(r, k) for k in NativeStatusRule.__dataclass_fields__)
+              for r in history.native_status_rules),
     )
 
 
@@ -447,6 +526,10 @@ def has_bundled_relation_schema(tool: ToolRecipe, history: HistoryRecipe) -> boo
     return bool(history.native_witness_rules) and _has_bundled_schema(tool, history)
 
 
+def has_bundled_status_schema(tool: ToolRecipe, history: HistoryRecipe) -> bool:
+    return bool(history.native_status_rules) and _has_bundled_schema(tool, history)
+
+
 def load_catalog(catalog_dir: Path | None = None) -> list[ToolRecipe]:
     package_dir = get_default_catalog_dir().resolve()
     target_dir = catalog_dir or package_dir
@@ -463,7 +546,7 @@ def load_catalog(catalog_dir: Path | None = None) -> list[ToolRecipe]:
         if (bundled_catalog and toml_file.resolve() == package_dir / toml_file.name
                 and toml_file.stem == recipe.id):
             recipe._role_attestations = tuple(
-                (h, _role_schema_snapshot(recipe, h)) for h in recipe.history if h.declared_role_field or h.native_witness_rules
+                (h, _role_schema_snapshot(recipe, h)) for h in recipe.history if h.declared_role_field or h.native_witness_rules or h.native_status_rules
             )
         recipes.append(recipe)
     return recipes
