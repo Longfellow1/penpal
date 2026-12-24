@@ -144,7 +144,9 @@ def _older_daemon_holds_database(db_path) -> int | None:
 
 
 @mcp_group.command("serve", help="Run the MCP server over stdio (env PENPAL_TOKEN + PENPAL_CLIENT).")
-def serve_command() -> None:
+@click.option("--experimental-event-preview", is_flag=True, default=False,
+              help="Opt in to the captured evidence navigator prototype (read-only, not verified event grouping).")
+def serve_command(experimental_event_preview: bool = False) -> None:
     parent_pid = os.getppid()
     from penpal.mcp import tools
     from penpal.mcp.server import serve_stdio
@@ -185,7 +187,10 @@ def serve_command() -> None:
             err=True,
         )
         raise click.exceptions.Exit(1) from exc
-    serve_stdio(parent_pid=parent_pid)
+    if experimental_event_preview:
+        serve_stdio(parent_pid=parent_pid, experimental_event_preview=True)
+    else:
+        serve_stdio(parent_pid=parent_pid)
 
 
 @mcp_group.command("grant", help="Authorize an AI client: creates a token (shown once) and prints connection config.")

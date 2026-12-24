@@ -84,10 +84,10 @@ def _default_client() -> Optional[str]:
     return get_env(CLIENT_ENV)
 
 
-def _result(payload: dict) -> CallToolResult:
+def _result(payload: dict, *, include_capture_health: bool = True) -> CallToolResult:
     # Headless failure visibility (D33): attach a short warning only when capture is broken. Never on
     # permission_denied (that answer must stay fixed text), and never allowed to break the tool call.
-    if payload.get("status") != "permission_denied":
+    if include_capture_health and payload.get("status") != "permission_denied":
         try:
             health = current_capture_health()
         except Exception:
@@ -140,6 +140,8 @@ _MEMORY_ITEM_SCHEMA = {
 def build_server(
     token_provider: Callable[[], Optional[str]] = _default_token,
     client_provider: Callable[[], Optional[str]] = _default_client,
+    *,
+    experimental_event_preview: bool = False,
 ) -> FastMCP:
     """Token and client id are read at call time and checked against the DB on every call, so a
     revoked / rotated token takes effect immediately. The client id comes from env PENPAL_CLIENT
@@ -199,6 +201,25 @@ def build_server(
     ) -> CallToolResult:
         payload = tools.get_evidence(token_provider(), evidence_id, full, context_turns, client=client_provider())
         return _result(payload)
+
+    if experimental_event_preview:
+        @server.tool(description=(
+            "Experimental captured evidence navigator. Use an evd_ handle from an authorized search "
+            "to inspect bounded captured excerpts in the same stored source instance, session, file "
+            "and thread. The related context candidates are NOT verified event members, author "
+            "identity or outcomes. Missing context remains unknown; use get_evidence or get_timeline "
+            "for original evidence or continuation. Read-only; no original-file probing. An explicit "
+            "scoped context index is required for context expansion; without it returns anchor only."
+        ))
+        def get_event_evidence_preview(
+            evidence_id: Annotated[Any, Field(json_schema_extra={"type": "string", "description": "Authorized evd_ identifier."})],
+            context_turns: Annotated[Any, Field(json_schema_extra={"type": "integer", "minimum": 0, "maximum": 4})] = 2,
+            max_chars: Annotated[Any, Field(json_schema_extra={"type": "integer", "minimum": 1024, "maximum": 6000})] = 6000,
+        ) -> CallToolResult:
+            payload = tools.get_event_evidence_preview(token_provider(), evidence_id, context_turns, max_chars,
+                                                        client=client_provider())
+            # Preserve the explicit JSON payload cap and no extra global health context.
+            return _result(payload, include_capture_health=False)
 
     @server.tool(description=(
         "Validate a host-declared judgment, decision, metric, or counterexample draft against exactly one "
@@ -335,7 +356,8 @@ def build_server(
     return server
 
 
-def serve_stdio(*, parent_pid: int | None = None) -> None:
+def serve_stdio(*, parent_pid: int | None = None, experimental_event_preview: bool = False) -> None:
     from penpal.mcp.transport import serve_stdio as run_stdio
 
-    run_stdio(build_server(), parent_pid=parent_pid)
+    server = build_server(experimental_event_preview=True) if experimental_event_preview else build_server()
+    run_stdio(server, parent_pid=parent_pid)

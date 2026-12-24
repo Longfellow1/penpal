@@ -695,6 +695,7 @@ def scoped_evidence(
     buckets: list[str],
     event_type: "str | Iterable[str]" = "semantic_event",
     conn=None,
+    preview: bool = False,
 ) -> Optional[dict]:
     """One evidence row joined to its event, only if the event is inside the scope (same WHERE
     rules as search). Out-of-scope and nonexistent ids both return None."""
@@ -707,11 +708,43 @@ def scoped_evidence(
     if sources is not None:
         where.append("e.source IN (%s)" % ",".join("?" * len(sources)))
         params.extend(sources)
+    # The preview is captured-only. Avoid materializing arbitrary-sized source
+    # text/labels or metadata; oversize text is omitted, never partially redacted.
+    # The default evidence path retains its legacy projection exactly.
+    if preview:
+        def bounded(column: str, maximum: int) -> str:
+            return f"CASE WHEN length(CAST({column} AS BLOB)) <= {maximum} THEN {column} END"
+        safe_meta = "(CASE WHEN length(CAST(e.metadata_json AS BLOB))<=65536 AND json_valid(e.metadata_json) THEN e.metadata_json END)"
+        locator = bounded("ev.locator", 4096)
+        content = bounded("e.content_text", 65536)
+        window = bounded("e.window_title", 2048)
+        app = bounded("e.app_name", 2048)
+        session = bounded("e.session_id", 1024)
+        source, occurred, bucket = bounded("e.source", 128), bounded("e.ts_start", 128), bounded("e.bucket", 32)
+        event_kind, ts_end = bounded("e.event_type", 64), bounded("e.ts_end", 128)
+        external, evidence_hash = bounded("e.external_id", 1024), bounded("ev.content_hash", 128)
+        provenance = bounded("e.provenance_observation_json", 256)
+        extra = (f", CASE WHEN length(CAST(e.content_text AS BLOB))>65536 THEN 1 ELSE 0 END AS oversized,"
+                 f"CASE WHEN json_type({safe_meta}, '$.thread_id')='text' THEN "
+                 f"CASE WHEN length(CAST(json_extract({safe_meta}, '$.thread_id') AS BLOB))<=1024 "
+                 f"THEN json_extract({safe_meta}, '$.thread_id') END END AS native_thread,"
+                 f"CASE WHEN e.metadata_json IS NULL OR ({safe_meta} IS NOT NULL AND "
+                 f"(json_type({safe_meta}, '$.thread_id') IS NULL OR json_type({safe_meta}, '$.thread_id')='null' OR "
+                 f"(json_type({safe_meta}, '$.thread_id')='text' AND "
+                 f"length(CAST(json_extract({safe_meta}, '$.thread_id') AS BLOB))<=1024))) "
+                 f"THEN 1 ELSE 0 END AS metadata_bounded")
+    else:
+        locator, content, window, app, session = "ev.locator", "e.content_text", "e.window_title", "e.app_name", SESSION_SQL
+        source, occurred, bucket = "e.source", "e.ts_start", "e.bucket"
+        event_kind, ts_end, external, evidence_hash = "e.event_type", "e.ts_end", "e.external_id", "ev.content_hash"
+        provenance = "e.provenance_observation_json"
+        extra = ""
     row = (conn if conn is not None else get_conn()).execute(
         f"""
-        SELECT ev.id AS evidence_id, ev.event_id, ev.locator, ev.offset_or_line AS line, ev.available AS stored_available,
-               e.source, e.ts_start AS occurred_at, e.bucket, e.content_text, e.window_title, e.app_name,
-               e.event_type, e.ts_end, e.source_id, e.external_id, ev.content_hash AS evidence_hash, e.provenance_observation_json, {SESSION_SQL} AS session_id
+        SELECT ev.id AS evidence_id, ev.event_id, {locator} AS locator, ev.offset_or_line AS line, ev.available AS stored_available,
+               {source} AS source, {occurred} AS occurred_at, {bucket} AS bucket, {content} AS content_text, {window} AS window_title, {app} AS app_name,
+               {event_kind} AS event_type, {ts_end} AS ts_end, e.source_id, {external} AS external_id, {evidence_hash} AS evidence_hash,
+               {provenance} AS provenance_observation_json, {session} AS session_id{extra}
         FROM evidence ev JOIN raw_events e ON e.id = ev.event_id
         WHERE {' AND '.join(where)}
         """,
@@ -789,6 +822,60 @@ def session_neighbours(
     for row in out:
         row["text"] = display_text(row)
     return out
+
+
+def preview_context_evidence(row, *, sources, buckets, event_type, turns, conn):
+    """Scoped navigation candidates only; no task, relationship or author inference.
+
+    Explicit stored session identity uses the existing session index. No
+    approximate metadata-label join; unknown identity returns only the anchor.
+    """
+    if (row["event_type"] != "semantic_event" or not row["source_id"]
+            or type(row["session_id"]) is not str or not row["session_id"]
+            or type(row["locator"]) is not str or not row["locator"] or not turns
+            or type(row["source"]) is not str or type(row["occurred_at"]) is not str
+            or not row.get("metadata_bounded")):
+        return []
+    thread = row.get("native_thread")
+    if thread is not None and (type(thread) is not str or len(thread) > 1024):
+        return []
+    scope = _scope_clauses(since_ts=None, until_ts=None, sources=sources,
+                           buckets=buckets, event_type=event_type, include_penpal_echoes=False)
+    if scope is None:
+        return []
+    where, params = scope
+    where += ["e.source_id=?", "e.source=?", "e.session_id=?", "e.id!=?", "e.event_type='semantic_event'", "e.source_id IS NOT NULL", "e.session_id IS NOT NULL"]
+    params += [row["source_id"], row["source"], row["session_id"], row["event_id"]]
+    where.append("EXISTS (SELECT 1 FROM evidence ev WHERE ev.event_id=e.id AND ev.locator=?)")
+    params.append(row["locator"])
+    safe_meta = "(CASE WHEN length(CAST(e.metadata_json AS BLOB))<=65536 AND json_valid(e.metadata_json) THEN e.metadata_json END)"
+    where.append(f"(e.metadata_json IS NULL OR {safe_meta} IS NOT NULL)")
+    where.append(f"json_extract({safe_meta}, '$.thread_id') IS ?")
+    params.append(thread)
+    # No session-only fallback: denied rows would consume VM budget before ACL.
+    # Until schema provides this exact scope-leading index, anchor-only.
+    index_info = conn.execute("PRAGMA index_info('idx_raw_events_context_scope')").fetchall()
+    if [r[2] for r in index_info] != ["source", "bucket", "source_id", "session_id", "ts_start", "id"]:
+        return []
+    ids = []
+    for op, direction in (("<", "DESC"), (">", "ASC")):
+        found = []
+        # One equality-prefix scan for EACH permitted bucket; merging a bounded
+        # list in Python never consumes denied rows or computes hidden counts.
+        for bucket in sorted(set(buckets)):
+            found.extend(conn.execute(
+                f"""SELECT (SELECT MIN(ev.id) FROM evidence ev WHERE ev.event_id=e.id AND ev.locator=?),
+                            e.ts_start, e.id
+                     FROM raw_events e INDEXED BY idx_raw_events_context_scope WHERE {' AND '.join(where)}
+                     AND e.bucket=? AND (e.ts_start,e.id) {op} (?,?)
+                     ORDER BY e.ts_start {direction}, e.id {direction} LIMIT ?""",
+                (row["locator"], *params, bucket, row["occurred_at"], row["event_id"], turns),
+            ).fetchall())
+        nearest = sorted(found, key=lambda r: (r[1], r[2]), reverse=direction == "DESC")[:turns]
+        ids.extend(r[0] for r in (reversed(nearest) if direction == "DESC" else nearest))
+    return [candidate for ident in ids
+            if (candidate := scoped_evidence(ident, sources=sources, buckets=buckets,
+                                             event_type=event_type, conn=conn, preview=True)) is not None]
 
 
 def source_coverage(

@@ -24,10 +24,11 @@ from penpal.store.migration_v38 import migrate_v38
 from penpal.store.migration_v39 import migrate_v39
 from penpal.store.migration_v40 import migrate_v40
 from penpal.store.migration_v41 import migrate_v41
+from penpal.store.migration_v42 import migrate_v42
 
 LOGGER = logging.getLogger("penpal.store.migrations")
 
-SCHEMA_VERSION = 41
+SCHEMA_VERSION = 42
 
 MIGRATIONS = [
     # v1
@@ -270,6 +271,8 @@ MIGRATIONS = [
     migrate_v40,
     # v41 — nullable independent observation, historical records stay unknown.
     migrate_v41,
+    # v42 — scoped context lane index; no historical data enrichment.
+    migrate_v42,
 ]
 
 

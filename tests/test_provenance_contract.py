@@ -24,7 +24,8 @@ def grant(tmp_path, monkeypatch):
     close()
     init_db(home / ".penpal" / "penpal.db")
     conn = get_conn()
-    assert conn.execute("SELECT MAX(version) FROM _schema_version").fetchone()[0] == 41
+    from penpal.store.migrations import SCHEMA_VERSION
+    assert conn.execute("SELECT MAX(version) FROM _schema_version").fetchone()[0] == SCHEMA_VERSION
     yield auth.create_grant("host", buckets=["Work"])
     close()
 
@@ -195,9 +196,9 @@ def test_migration_v40_backup_upgrade_and_v40_rollback_compatibility(tmp_path, m
     target = tmp_path / "legacy.sqlite"
     conn = sqlite3.connect(target)
     original = migrations.MIGRATIONS
-    monkeypatch.setattr(migrations,"MIGRATIONS",original[:-1])
+    monkeypatch.setattr(migrations,"MIGRATIONS",original[:40])
     migrations.run_migrations(conn)
-    monkeypatch.setattr(migrations,"MIGRATIONS",original)
+    monkeypatch.setattr(migrations,"MIGRATIONS",original[:41])
     assert conn.execute("SELECT MAX(version) FROM _schema_version").fetchone()[0] == 40
     legacy = json.dumps({"actor":"user","provenance_observation_json":{"version":1,"channel":"keyboard_event_stream"}})
     event = conn.execute("INSERT INTO raw_events(source,event_type,ts_start,created_at,content_text,metadata_json,bucket)"
@@ -259,9 +260,9 @@ def test_migration_fails_closed_on_preexisting_column_and_atomic_version(tmp_pat
     target = tmp_path / "conflict.sqlite"
     conn = sqlite3.connect(target)
     original = migrations.MIGRATIONS
-    monkeypatch.setattr(migrations,"MIGRATIONS",original[:-1])
+    monkeypatch.setattr(migrations,"MIGRATIONS",original[:40])
     migrations.run_migrations(conn)
-    monkeypatch.setattr(migrations,"MIGRATIONS",original)
+    monkeypatch.setattr(migrations,"MIGRATIONS",original[:41])
     conn.execute(f"ALTER TABLE raw_events ADD COLUMN {COL} TEXT")
     conn.commit()
     with pytest.raises(sqlite3.OperationalError,match="duplicate column"):
@@ -377,17 +378,18 @@ def test_canonical_direct_sql_is_within_trusted_db_boundary_not_attestation(gran
     assert view["author_identity"] == view["input_action"] == "unknown"
 
 
-def test_trusted_own_v41_backup_preserves_observations(grant,tmp_path):
+def test_trusted_own_current_backup_preserves_observations(grant,tmp_path):
     import sqlite3
     from penpal.store.backups import write_pre_migration_backup
     ident,event = stash(normalize_keyboard_chunk_event(TEXT,ts_start=TS))
     conn = get_conn()
     expected = conn.execute(f"SELECT {COL} FROM raw_events WHERE id=?",(event,)).fetchone()[0]
-    backup = write_pre_migration_backup(conn,41)
+    from penpal.store.migrations import SCHEMA_VERSION
+    backup = write_pre_migration_backup(conn,SCHEMA_VERSION)
     restored = tmp_path / "trusted-own-restore.sqlite"
     with sqlite3.connect(backup) as original, sqlite3.connect(restored) as dst:
         original.backup(dst)
-        assert dst.execute("SELECT MAX(version) FROM _schema_version").fetchone()[0] == 41
+        assert dst.execute("SELECT MAX(version) FROM _schema_version").fetchone()[0] == SCHEMA_VERSION
         assert dst.execute(f"SELECT {COL} FROM raw_events WHERE id=?",(event,)).fetchone()[0] == expected
         assert dst.execute("SELECT id FROM evidence WHERE event_id=?",(event,)).fetchone()[0] == int(ident[4:])
     # This is a known, own backup with no intervening foreign writers. Not authentication of arbitrary DBs.
