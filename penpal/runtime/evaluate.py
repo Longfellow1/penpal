@@ -30,6 +30,7 @@ from penpal.foundation.runtime_record import (
 )
 from penpal.i18n import T
 from penpal.store.db import read_schema_version
+from penpal.utils.paths import DatabasePathConflict
 from penpal.store.migrations import SCHEMA_VERSION
 
 HUNG_AFTER_SEC = RECORD_WRITE_INTERVAL_SEC * 3
@@ -52,6 +53,7 @@ class RuntimeState(str, Enum):
     OUTDATED = "outdated"
     PAUSED = "paused"
     SCHEMA_TOO_NEW = "schema_too_new"
+    DB_PATH_CONFLICT = "db_path_conflict"
 
 
 STATE_COPY: dict[RuntimeState, tuple[str, str, str, str, str]] = {
@@ -62,10 +64,11 @@ STATE_COPY: dict[RuntimeState, tuple[str, str, str, str, str]] = {
     RuntimeState.HUNG: ("后台无响应", "not responding", "后台服务核心循环没有推进。", "The daemon core loop has stopped making progress.", "penpal restart"),
     RuntimeState.OUTDATED: ("后台代码已过期", "daemon code is outdated", "后台服务仍在运行旧版本代码。", "The daemon is running outdated code.", "penpal restart"),
     RuntimeState.PAUSED: ("已暂停", "paused", "采集已暂停。", "Capture is paused.", "penpal resume"),
+    RuntimeState.DB_PATH_CONFLICT: ("数据库身份冲突，请备份后人工确认", "database identity conflict; back up and reconcile manually", "数据库身份冲突，已停止访问；请备份后人工确认。", "Database identity conflict; access stopped. Back up and reconcile manually.", ""),
     RuntimeState.SCHEMA_TOO_NEW: ("数据库版本过新", "database schema is too new", "数据库由更新版本的 Penpal 创建，当前版本不支持，请升级 Penpal。", "Database was created by a newer version of Penpal and is not supported by this version; please upgrade Penpal.", "brew upgrade longfellow1/penpal/penpal"),
 }
 _FAILED_STATES = frozenset({
-    RuntimeState.NOT_INSTALLED, RuntimeState.NOT_RUNNING, RuntimeState.HUNG, RuntimeState.OUTDATED, RuntimeState.SCHEMA_TOO_NEW,
+    RuntimeState.NOT_INSTALLED, RuntimeState.NOT_RUNNING, RuntimeState.HUNG, RuntimeState.OUTDATED, RuntimeState.SCHEMA_TOO_NEW, RuntimeState.DB_PATH_CONFLICT,
 })
 
 
@@ -488,6 +491,12 @@ def _memory_issues(record: RuntimeRecord, now: datetime) -> tuple[Issue, ...]:
     return tuple(issues)
 
 
+def database_path_conflict_status() -> RuntimeStatus:
+    state = RuntimeState.DB_PATH_CONFLICT
+    issue = _state_issue(state)
+    return RuntimeStatus(state, (issue,) if issue else ())
+
+
 def evaluate(
     now: datetime | None = None,
     *,
@@ -501,7 +510,10 @@ def evaluate(
 ) -> RuntimeStatus:
     """Evaluate installed code and daemon progress; idle event streams are healthy."""
     now = now or datetime.now(timezone.utc)
-    identity = identity_reader()
+    try:
+        identity = identity_reader()
+    except DatabasePathConflict:
+        return database_path_conflict_status()
     if installed_fingerprint is not None:
         identity = RuntimeIdentity(
             code_fingerprint=installed_fingerprint(),
@@ -560,9 +572,17 @@ def evaluate(
 
     if record.code_fingerprint != identity.code_fingerprint or record.version != identity.package_version:
         state = RuntimeState.OUTDATED
-    elif paused_reader():
-        state = RuntimeState.PAUSED
     else:
+        try:
+            paused = paused_reader()
+        except DatabasePathConflict:
+            return database_path_conflict_status()
+        if paused:
+            return _attach_hud(RuntimeStatus(
+                RuntimeState.PAUSED,
+                tuple(filter(None, (_state_issue(RuntimeState.PAUSED),))) + _component_issues(record.components) + _memory_issues(record, now),
+                record.components, record.progress, record.pid, record.generation, loaded,
+            ), hud_status, hud_issues)
         age = _last_progress_age(
             record.progress.get(CORE_LOOP_NAME).last_done_at if CORE_LOOP_NAME in record.progress else None,
             last_wake,

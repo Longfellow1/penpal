@@ -151,7 +151,13 @@ def serve_command() -> None:
 
     cfg = Config.load()
     tools.configure(mask_emails=cfg.privacy.redact_emails, mask_phones=cfg.privacy.redact_phones)
-    older = _older_daemon_holds_database(cfg.db_path_expanded)
+    from penpal.utils.paths import DatabasePathConflict
+    try:
+        db_path = cfg.db_path_expanded
+        older = _older_daemon_holds_database(db_path)
+    except DatabasePathConflict as exc:
+        click.echo(f"DB_PATH_CONFLICT: {exc}", err=True)
+        raise click.exceptions.Exit(1) from exc
     if older is not None:
         click.echo(
             T(
@@ -166,7 +172,10 @@ def serve_command() -> None:
         )
         raise click.exceptions.Exit(1)
     try:
-        init_db(cfg.db_path_expanded)
+        init_db(db_path)
+    except DatabasePathConflict as exc:
+        click.echo(f"DB_PATH_CONFLICT: {exc}", err=True)
+        raise click.exceptions.Exit(1) from exc
     except DatabaseSchemaTooNewError as exc:
         click.echo(
             T(

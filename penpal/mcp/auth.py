@@ -193,19 +193,19 @@ def is_whitelisted(client_id: str) -> bool:
     ).fetchone() is not None
 
 
-def list_grants() -> list[dict]:
-    rows = get_conn().execute(
+def list_grants(*, conn=None) -> list[dict]:
+    rows = (conn if conn is not None else get_conn()).execute(
         "SELECT id, client_id, created_at, revoked_at, rotated_at, buckets, sources, operations, purpose, expires_at"
         " FROM access_grants ORDER BY id"
     ).fetchall()
     return [dict(r) for r in rows]
 
 
-def active_grants() -> list[dict]:
+def active_grants(*, conn=None) -> list[dict]:
     """Grants that can still serve calls (not revoked, not expired), with the scope parsed into tuples.
     A malformed scope column reads as an empty scope, like the serving path (fails closed)."""
     out: list[dict] = []
-    for row in list_grants():
+    for row in list_grants(conn=conn):
         if row["revoked_at"] or _expired(row["expires_at"]):
             continue
         try:

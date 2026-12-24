@@ -269,7 +269,7 @@ def alerts(snap: Snapshot) -> list[tuple[str, dict]]:
         out.append(("red", row(T("无法读取数据库", "Cannot read database"), dot="red", sub=T("运行 penpal doctor 查看详情", "Run penpal doctor for details"), sub_tone="red")))
     if status is not None and status.state in {
         RuntimeState.NOT_INSTALLED, RuntimeState.NOT_RUNNING, RuntimeState.HUNG, RuntimeState.OUTDATED,
-        RuntimeState.SCHEMA_TOO_NEW,
+        RuntimeState.SCHEMA_TOO_NEW, RuntimeState.DB_PATH_CONFLICT,
     }:
         code = f"daemon.{status.state.value}"
         fixable = is_fixable_in_hud(code)

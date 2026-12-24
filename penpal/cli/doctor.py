@@ -150,7 +150,7 @@ def doctor(plain, json_output, fix):
         if runtime_status.hud.supervisor_summary_zh:
             hud_detail += f"；{runtime_status.hud.supervisor_summary_zh}"
         check_details["菜单栏 HUD"] = hud_detail
-    if runtime_status.state == RuntimeState.SCHEMA_TOO_NEW:
+    if runtime_status.state in {RuntimeState.SCHEMA_TOO_NEW, RuntimeState.DB_PATH_CONFLICT}:
         if json_output:
             click.echo(json.dumps({
                 "checks": {name: {"status": "ok" if passed else "fail", "detail": check_details.get(name, "")}
@@ -161,10 +161,10 @@ def doctor(plain, json_output, fix):
         elif plain:
             for name, passed in checks.items():
                 print(f"{name}: {'OK' if passed else 'FAIL'} {check_details.get(name, '')}")
-            print(T("其他检查已跳过；请先升级 Penpal。", "Other checks skipped; please upgrade Penpal first."))
+            print(state_message(runtime_status))
         else:
             console.print(runtime_detail, markup=False)
-            console.print(T("其他检查已跳过；请先升级 Penpal。", "Other checks skipped; please upgrade Penpal first."), markup=False)
+            console.print(state_message(runtime_status), markup=False)
         return
     cfg = get_config()
     require_db(cfg)
