@@ -44,6 +44,9 @@ def _isolated_home(tmp_path, monkeypatch):
 G1_COVERED_TOOLS = {
     "search_context": {"keywords", "time_range", "sources", "limit", "include_penpal_echoes", "authority", "max_chars", "session_id", "verbose"},
     "get_evidence": {"evidence_id", "full", "context_turns"},
+    # Bounded same-owner revision/hidden/missing/revocation tests: test_judgment_lineage.py.
+    "validate_judgment_draft": {"evidence_id", "kind", "declared_payload", "projection_sha256", "start", "end", "quote"},
+    "get_judgment_lineage": {"memory_ids"},
     "get_timeline": {"start", "end", "sources", "limit", "cursor", "include_penpal_echoes"},
     # M2-3: its G1 tests (unseen / other-bucket ids, differential) live in tests/test_feedback.py
     "rate_result": {"result_id", "verdict", "note", "query"},
@@ -51,9 +54,19 @@ G1_COVERED_TOOLS = {
     "update_memory": {"memory_id", "action", "item"},
     "propose_source_recipe": {"recipe_toml"},
     "get_project_brief": {"project"},
+    "get_event_stats": {"start", "end", "group_by", "sources"},
 }
 G1_COVERED_RESPONSE_FIELDS = {
     "status", "reason_code", "message", "next_action", "content_notice",
+    "evidence.projection_sha256", "evidence.projection_version",
+    "draft", "draft.kind", "draft.declared_payload", "draft.assertion_status", "draft.anchor_status",
+    "draft.author", "draft.input_modality", "draft.policy_revision", "draft.persisted", "draft.anchor",
+    "draft.anchor.evidence_id", "draft.anchor.event_id", "draft.anchor.source", "draft.anchor.occurred_at",
+    "draft.anchor.projection_version", "draft.anchor.projection_sha256", "draft.anchor.start", "draft.anchor.end", "draft.anchor.quote",
+    "relation", "semantic_membership", "cross_source", "revisions",
+    "revisions[].id", "revisions[].content", "revisions[].authority", "revisions[].created_at",
+    "revisions[].evidence", "revisions[].evidence[].evidence_id", "revisions[].evidence[].event_id",
+    "revisions[].evidence[].source", "revisions[].evidence[].occurred_at",
     "results", "results[].id", "results[].snippet", "results[].occurred_at", "results[].source",
     "results[].bucket", "results[].evidence_id", "results[].evidence_available", "results[].match", "results[].match_reason",
     "results[].occurrences", "results[].first_seen", "results[].last_seen",
@@ -69,6 +82,7 @@ G1_COVERED_RESPONSE_FIELDS = {
     "truncated",
     "coverage", "coverage.partial", "coverage.note", "coverage.time_range",
     "coverage.time_range.start", "coverage.time_range.end", "coverage.buckets", "coverage.sources",
+    "coverage.capture_completeness", "coverage.by_source_basis", "coverage.source_health_scope",
     # M2-2: per-source span inside the grant (names / times of in-scope sources only; NO excluded counts)
     "recorded",  # rate_result: {"status": "ok", "recorded": true}
     # issue #22: in-grant sources that could not be read (fixed reason enum; names inside the grant only)
@@ -80,9 +94,10 @@ G1_COVERED_RESPONSE_FIELDS = {
     "keywords", "keywords[].index", "keywords[].in_scope", "keywords[].in_results", "hint",
     # get_timeline (results[].* above are shared)
     "has_more", "next_cursor",
+    "count", "character_count", "group_by", "groups", "groups[].key", "groups[].count",
     # get_evidence
     "evidence", "evidence.id", "evidence.event_id", "evidence.source", "evidence.bucket", "evidence.occurred_at",
-    "evidence.excerpt", "evidence.available", "evidence.locator", "evidence.locator.type", "evidence.locator.path",
+    "evidence.excerpt", "evidence.available", "evidence.captured_state", "evidence.original_state", "evidence.locator", "evidence.locator.type", "evidence.locator.path",
     "evidence.locator.line", "evidence.locator.repo", "evidence.locator.commit",
     # capture events (D26): locator {"type": "penpal", "event_id": ...}
     "evidence.locator.event_id",
@@ -367,6 +382,12 @@ def _run_timeline(token, q: dict, client: str = "host") -> dict:
     return tools.get_timeline(token, q.pop("start"), q.pop("end"), client=client, **q)
 
 
+def _stats_battery(token):
+    for by in (None, *tools.EVENT_STATS_GROUPS, "bad"):
+        for sources in (None, [], ["claude_code"], OUT_SOURCES, [CANARIES[0]]):
+            yield tools.get_event_stats(token, "2026-03-01", "2026-03-31", by, sources, client="host")
+
+
 def _brief_projects() -> list:
     return [PROJECT, PROJECT.upper(), f" {PROJECT} ", "no-such-project", "", *CANARIES[:3], "x" * 201, 7]
 
@@ -389,6 +410,8 @@ def test_g1_canary_scan_get_evidence_and_get_timeline(canary_db) -> None:
             resp = brief.get_project_brief(token, name, client="host")
             _assert_no_canary(json.dumps(resp, ensure_ascii=False), f"get_project_brief {name!r}", scope_name)
             assert resp["status"] in {"ok", "not_found", "invalid_argument"}, resp
+        for stats in _stats_battery(token):
+            _assert_no_canary(json.dumps(stats, ensure_ascii=False), "get_event_stats", scope_name)
         for q in _timeline_battery():
             resp = _run_timeline(token, q)
             _assert_no_canary(json.dumps(resp, ensure_ascii=False), f"get_timeline {str(q)[:80]}", scope_name)
@@ -547,6 +570,7 @@ def _responses_for(db: Path, with_out_of_scope: bool, scope_name: str) -> list[b
     out += [dump(tools.get_evidence(token, f"evd_{i}", client="host")) for i in range(0, in_scope_rows + 80)]
     out += [dump(tools.get_evidence(token, f"evd_{i}", True, 10, client="host")) for i in range(0, in_scope_rows + 80)]
     out += [dump(tools.get_evidence(token, e, client="host")) for e in _evidence_junk()]
+    out += [dump(resp) for resp in _stats_battery(token)]
     out += [dump(_run_timeline(token, q)) for q in _timeline_battery(with_id_cursors=False)]
     out += [dump(brief.get_project_brief(token, p, client="host")) for p in _brief_projects()]
     out.append(dump(brief.get_project_brief("kp_nope", PROJECT, client="host")))
@@ -681,8 +705,34 @@ def _observed_response_fields(monkeypatch=None) -> set[str]:
         search(token, [SHARED_WORD], time_range={"start": "bad"}),    # invalid_argument
         search("kp_nope", [SHARED_WORD]),                               # permission_denied
     ]
+    from penpal.mcp import judgment_lineage, memory_tools
+    writer = auth.create_grant("lineage-guard", buckets=["Work"], sources=["claude_code"], operations=["read", "write"])
+    item = memory_tools.commit_memory(writer, [{"type": "decision", "scope": "global",
+                                      "content": "synthetic lineage guard", "evidence_ids": [evd(file_event)]}],
+                                      client="lineage-guard")["items"][0]["id"]
+    responses.extend([
+        judgment_lineage.get_judgment_lineage(writer, [item], client="lineage-guard"),
+        judgment_lineage.get_judgment_lineage(writer, ["mem_999999"], client="lineage-guard"),
+        judgment_lineage.get_judgment_lineage("kp_nope", [item], client="lineage-guard"),
+    ])
+    assert responses[-3]["status"] == "ok"
+    projected = tools.get_evidence(token, evd(file_event), full=True, client="guard")
+    ev = projected["evidence"]
+    draft = dict(evidence_id=ev["id"], kind="judgment", declared_payload="synthetic draft guard",
+                 projection_sha256=ev["projection_sha256"], start=0, end=len(SHARED_WORD), quote=SHARED_WORD)
+    responses.append(projected)
+    result = tools.validate_judgment_draft(token, **draft, client="guard")
+    assert result["status"] == "ok"
+    responses.extend([result, tools.validate_judgment_draft(token, **{**draft, "projection_sha256": "0"*64}, client="guard"),
+                      tools.validate_judgment_draft("kp_nope", **draft, client="guard")])
     fields: set[str] = set()
     for r in responses:
+        if "evidence" in r:
+            evidence = r["evidence"]
+            assert evidence["captured_state"] in {"present", "empty"}
+            assert evidence["original_state"] in {
+                "captured_only", "source_unavailable", "locator_unverified", "live_read_unverified", "unknown",
+            }
         fields |= _field_paths(r)
     return fields
 

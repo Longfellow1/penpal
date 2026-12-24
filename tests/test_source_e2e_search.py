@@ -134,4 +134,4 @@ def test_missing_original_is_reported_unavailable_not_raised(home, monkeypatch, 
     assert result["status"] in ("no_results", "ok")
     unavailable = {row["source"]: row["reason"] for row in result["coverage"]["unavailable_sources"]}
     assert unavailable.get(name) == "file_missing"
-    assert "NOT searched" in result["coverage"]["note"]
+    assert "historical indexed records can still be searched" in result["coverage"]["note"]

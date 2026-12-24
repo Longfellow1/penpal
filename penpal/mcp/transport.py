@@ -6,6 +6,7 @@ import os
 import secrets
 import sys
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from io import TextIOWrapper
 from pathlib import Path
@@ -18,7 +19,7 @@ from mcp.shared.message import SessionMessage
 from mcp.types import JSONRPCError, JSONRPCMessage, JSONRPCRequest, JSONRPCResponse
 
 from penpal.config import Config
-from penpal.foundation.process_memory import MemoryGuard, restarted_recently
+from penpal.foundation.process_memory import MemoryGuard
 from penpal.foundation.runtime_identity import IdentityWatcher, RuntimeIdentity
 from penpal.runtime.evaluate import current_identity, loaded_identity
 from penpal.runtime.process import current_exec_command, exec_self
@@ -28,9 +29,47 @@ _HANDOFF_ENV = "PENPAL_MCP_SESSION_HANDOFF"
 
 class _RequestTracker:
     def __init__(self) -> None:
-        self.in_flight: set[str | int] = set()
+        # A zero-capacity SDK stream is a rendezvous, not an acknowledgement
+        # that its receiver has run. Count frames from raw acceptance until
+        # downstream admission; count requests until the response actually flushes.
+        self.pending_frames = 0
+        self.pending_writes = 0
+        self.replaying_handoff = False
+        self.in_flight: Counter[str | int] = Counter()
         self.initialize_params: dict[str, Any] | None = None
         self.synthetic_initialize_id: str | None = None
+
+    @property
+    def quiescent(self) -> bool:
+        return not (self.pending_frames or self.pending_writes or self.in_flight or self.replaying_handoff)
+
+    def accept_frame(self) -> None:
+        self.pending_frames += 1
+
+    def consume_frame(self) -> None:
+        if self.pending_frames <= 0:
+            raise RuntimeError("MCP ingress frame accounting underflow")
+        self.pending_frames -= 1
+
+    def admit_request(self, request_id: str | int) -> None:
+        # Keep counts even for repeated host IDs: one flushed reply cannot
+        # discharge another accepted request. The SDK owns protocol validation.
+        self.in_flight[request_id] += 1
+
+    def flush_write(self, payload: Any) -> None:
+        if self.pending_writes <= 0:
+            raise RuntimeError("MCP egress frame accounting underflow")
+        self.pending_writes -= 1
+        # An outbound request can have the same id as an inbound request.
+        # Only an actual JSON-RPC response/error releases an inbound request.
+        if (not isinstance(payload, dict) or "method" in payload
+                or not ("result" in payload or "error" in payload)):
+            return
+        request_id = payload.get("id")
+        if isinstance(request_id, (str, int)) and self.in_flight.get(request_id, 0):
+            self.in_flight[request_id] -= 1
+            if not self.in_flight[request_id]:
+                del self.in_flight[request_id]
 
 
 class _IdentityAwareStdin:
@@ -57,11 +96,13 @@ class _IdentityAwareStdin:
             if newline >= 0:
                 line = bytes(self.buffer[: newline + 1])
                 del self.buffer[: newline + 1]
+                self.tracker.accept_frame()
                 return line.decode("utf-8", errors="replace")
             if self.eof:
                 if self.buffer:
                     line = bytes(self.buffer)
                     self.buffer.clear()
+                    self.tracker.accept_frame()
                     return line.decode("utf-8", errors="replace")
                 raise StopAsyncIteration
 
@@ -79,7 +120,7 @@ class _IdentityAwareStdin:
                     # Identity reads are retried on the next cadence; a transient config read must
                     # not make a connected host lose its MCP process.
                     self.reload_requested = False
-            if self.reload_requested and not self.tracker.in_flight and not self.buffer:
+            if self.reload_requested and self.tracker.quiescent and not self.buffer:
                 self._exec_with_handoff()
 
             timeout = min(1.0, max(0.05, self.watcher.seconds_until_check()))
@@ -157,16 +198,26 @@ class _ReadStream:
                     "jsonrpc": "2.0", "method": "notifications/tools/list_changed",
                 })))
 
+        self.tracker.replaying_handoff = False
+
         async for message in self.upstream:
-            if not isinstance(message, SessionMessage):
-                yield message
-                continue
-            root = message.message.root
+            root = message.message.root if isinstance(message, SessionMessage) else None
             if isinstance(root, JSONRPCRequest):
                 if root.method == "initialize" and isinstance(root.params, dict):
                     self.tracker.initialize_params = root.params
-                self.tracker.in_flight.add(root.id)
-            yield message
+                # Transfer ownership synchronously before yielding, so neither
+                # the accepted frame nor the admitted request can fall in a gap.
+                self.tracker.admit_request(root.id)
+                self.tracker.consume_frame()
+                yield message
+            else:
+                # Invalid JSON is delivered by the SDK as an Exception.
+                # Notifications, errors and responses have no inbound reply ID;
+                # retain the frame barrier until the downstream iterator resumes.
+                try:
+                    yield message
+                finally:
+                    self.tracker.consume_frame()
 
 
 class _WriteStream:
@@ -189,6 +240,9 @@ class _WriteStream:
         request_id = root.id if isinstance(root, (JSONRPCResponse, JSONRPCError)) else None
         if request_id is not None and request_id == self.tracker.synthetic_initialize_id:
             return
+        # Register before handing to the SDK's outbound zero-buffer stream.
+        # If the send is interrupted, leave the barrier up rather than claim flush.
+        self.tracker.pending_writes += 1
         await self.upstream.send(message)
 
 
@@ -211,8 +265,7 @@ class _FlushAwareStdout:
             payload = json.loads(self._last_write)
         except (TypeError, json.JSONDecodeError):
             payload = None
-        if isinstance(payload, dict) and isinstance(payload.get("id"), (str, int)):
-            self.tracker.in_flight.discard(payload["id"])
+        self.tracker.flush_write(payload)
 
 
 async def _serve_async(
@@ -228,6 +281,7 @@ async def _serve_async(
     if isinstance(init_params, dict):
         synthetic_id = f"penpal-handoff-{secrets.token_hex(8)}"
         tracker.synthetic_initialize_id = synthetic_id
+        tracker.replaying_handoff = True
         # Carry the host's initialize forward: the next exec must hand it over again.
         tracker.initialize_params = init_params
 
@@ -249,12 +303,12 @@ async def _serve_async(
     handoff["tool_signature"] = current_signature
     stdin = _IdentityAwareStdin(
         IdentityWatcher(start_identity, lambda: current_identity(config)), tracker, handoff,
-        memory_guard=MemoryGuard(restarted_recently=restarted_recently(handoff.get("memory_restarted_at"))),
+        memory_guard=MemoryGuard(restarted_at=handoff.get("memory_restarted_at")),
     )
     stdout = _FlushAwareStdout(tracker)
     async with stdio_server(stdin=stdin, stdout=stdout) as (read_stream, write_stream):
-        wrapped_read = _ReadStream(read_stream, tracker, write_stream, init_params, synthetic_id, notify_tools_changed)
         wrapped_write = _WriteStream(write_stream, tracker)
+        wrapped_read = _ReadStream(read_stream, tracker, wrapped_write, init_params, synthetic_id, notify_tools_changed)
         initialization_options = server._mcp_server.create_initialization_options(
             notification_options=NotificationOptions(tools_changed=True)
         )

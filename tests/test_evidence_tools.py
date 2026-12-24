@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 from datetime import datetime, timedelta, timezone
 
@@ -112,6 +113,7 @@ def test_at21_source_deleted_event_still_found_but_evidence_marked_unavailable(e
         assert resp["status"] == "source_unavailable"
         assert UNAVAILABLE_ZH in resp["message"] and "no longer accessible" in resp["message"]
         ev = resp["evidence"]
+        assert ev["original_state"] == "source_unavailable" and ev["captured_state"] == "present"
         assert ev["available"] is False and "narwhalquux" in ev["excerpt"]      # stored excerpt kept
         assert ev["locator"] is None                                            # nothing openable
         assert str(env.tmp) not in json.dumps(resp)                             # no path leaks either
@@ -322,3 +324,57 @@ def test_tool_descriptions_state_the_contract() -> None:
     assert "get_evidence" in INSTRUCTIONS and "get_timeline" in INSTRUCTIONS
     # AT13 (contract level): history is presented as the user's record, not as a current rule
     assert "not current rules" in INSTRUCTIONS and "your history shows" in INSTRUCTIONS
+
+
+@pytest.mark.parametrize(("change", "expected"), [
+    ("revoke", "permission_denied"),
+    ("replace_locator", "not_found"),
+    ("rebucket_neighbor", "not_found"),
+    ("unchanged", "ok"),
+])
+def test_evidence_publication_revalidates_after_original_read(db, monkeypatch, change, expected):
+    original = db / "before.txt"
+    original.write_text("original\n")
+    target = _event("spotlight", "Work", "captured", "2026-03-01T09:00:00+00:00", str(original.resolve()), line=None)
+    neighbour = _event("spotlight", "Work", "neighbor", "2026-03-01T09:01:00+00:00")
+    conn = get_conn()
+    conn.execute("UPDATE raw_events SET metadata_json = ? WHERE id IN (?,?)",
+                 ('{"session_id":"synthetic"}', target, neighbour))
+    conn.commit()
+    token = auth.create_grant("host", buckets=["Work"], sources=["spotlight"])
+    handle = _evd(target)
+    reached = []
+
+    def read_original(source, locator, **kwargs):
+        assert (source, locator) == ("spotlight", str(original.resolve()))
+        assert not get_conn().in_transaction
+        reached.append(True)
+        with sqlite3.connect(db / "t.db") as writer:
+            if change == "revoke":
+                writer.execute("UPDATE access_grants SET revoked_at = 'test' WHERE client_id = 'host'")
+            elif change == "replace_locator":
+                writer.execute("UPDATE evidence SET locator = 'replacement' WHERE event_id = ?", (target,))
+            elif change == "rebucket_neighbor":
+                writer.execute("UPDATE raw_events SET bucket = 'Personal' WHERE id = ?", (neighbour,))
+        if change == "revoke":
+            auth.create_grant("host", buckets=["Work"], sources=["spotlight"])
+        return None if change == "replace_locator" else {
+            "kind": "file", "exists": True, "size_bytes": 9,
+            "modified_at": "2026-03-01T09:00:00+00:00", "text": "synthetic live text",
+        }
+
+    monkeypatch.setattr(tools, "read_original", read_original)
+    result = tools.get_evidence(token, handle, context_turns=1, client="host")
+    assert reached == [True]
+    assert result["status"] == expected
+    assert ("evidence" in result) == (expected == "ok")
+    if expected == "permission_denied":
+        assert result == tools.permission_denied()
+    elif expected == "not_found":
+        assert result == tools.EVIDENCE_NOT_FOUND
+    else:
+        ev = result["evidence"]
+        assert ev["captured_state"] == "present" and ev["original_state"] == "live_read_unverified"
+        assert ev["original"]["kind"] == "file" and len(ev["context"]) == 1
+    if change == "replace_locator":
+        assert conn.execute("SELECT available FROM evidence WHERE event_id = ?", (target,)).fetchone()[0] == 1

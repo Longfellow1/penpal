@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import re
+import sqlite3
+from time import monotonic
 from datetime import datetime, timedelta, timezone
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 
 from penpal.capture.watchers.browser import DEFAULT_SUPPORTED_BROWSERS
 from penpal.search.backends import resolve_search_backend
@@ -10,7 +12,7 @@ from penpal.search.deliverables import extract_deliverables
 from penpal.search.synonyms import expand
 from penpal.store.capture_events import CAPTURE_SEARCHABLE_EVENT_TYPES
 from penpal.store.context_label import CONTEXT_LABEL_SOURCES
-from penpal.store.db import get_conn
+from penpal.store.db import get_conn, initialized_db_path
 
 
 def search(
@@ -545,6 +547,86 @@ TIMELINE_DEFAULT_LIMIT = 50
 TIMELINE_MAX_LIMIT = 200
 
 
+class EventStatsTimeLimit(Exception):
+    """Statistics query exceeded its isolated execution budget."""
+
+
+class EventStatsScopeChanged(Exception):
+    """The scan connection cannot authorize the grant used to scope the query."""
+
+
+def _event_stats_utc(ts: str) -> str | None:
+    try:
+        value = datetime.fromisoformat(ts.strip().replace("Z", "+00:00"))
+        if value.tzinfo is None or value.utcoffset() is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc).isoformat(timespec="microseconds")
+    except (AttributeError, ValueError, OverflowError):
+        return None
+
+
+def scoped_event_texts(
+    *,
+    since: str,
+    until: str,
+    sources: Optional[list[str]],
+    buckets: list[str],
+    event_type: "str | Iterable[str]",
+    row_cap: int,
+    max_row_bytes: int,
+    deadline: float,
+    authorize_snapshot: Callable[[sqlite3.Connection], bool],
+) -> Iterable:
+    """Yield bounded read-only inputs using search visibility with UTC-normalized bounds."""
+    scope = _scope_clauses(since_ts=None, until_ts=None, sources=sources, buckets=buckets,
+                           event_type=event_type, include_penpal_echoes=False)
+    if scope is None:
+        return
+    where, params = scope
+    path = initialized_db_path()
+    if path is None:
+        raise sqlite3.OperationalError("statistics database is not initialized")
+    # Dedicated read-only handle: the VM interrupt and busy timeout must never
+    # alter the connection used for search, persistence or MCP audit.
+    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.1)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.set_progress_handler(lambda: int(monotonic() >= deadline), 1_000)
+        # Authenticate on the exact read-only snapshot from which rows are read.
+        # This closes an authorization/data split across connections even when
+        # a grant in another open database is still valid.
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("BEGIN")
+        try:
+            allowed = authorize_snapshot(conn)
+        except sqlite3.Error:
+            raise EventStatsScopeChanged() from None
+        if not allowed:
+            raise EventStatsScopeChanged()
+        conn.create_function("event_stats_utc", 1, _event_stats_utc, deterministic=True)
+        where.append("event_stats_utc(e.ts_start) BETWEEN ? AND ?")
+        params.extend((_event_stats_utc(since), _event_stats_utc(until)))
+        cursor = conn.execute(
+            "SELECT e.source, e.event_type, event_stats_utc(e.ts_start) AS ts_start, "
+            "CASE WHEN length(CAST(e.content_text AS BLOB)) > ? THEN 1 ELSE 0 END AS oversized, "
+            "CASE WHEN length(CAST(e.content_text AS BLOB)) <= ? THEN e.content_text END AS content_text "
+            f"FROM raw_events e WHERE {' AND '.join(where)} LIMIT ?",
+            [max_row_bytes, max_row_bytes, *params, row_cap + 1],
+        )
+        for row in cursor:
+            if monotonic() >= deadline:
+                raise EventStatsTimeLimit()
+            yield row
+        if monotonic() >= deadline:
+            raise EventStatsTimeLimit()
+    except sqlite3.Error:
+        if monotonic() >= deadline:
+            raise EventStatsTimeLimit() from None
+        raise
+    finally:
+        conn.close()
+
+
 def timeline_events(
     *,
     since: Optional[str],
@@ -610,6 +692,7 @@ def scoped_evidence(
     sources: Optional[list[str]],
     buckets: list[str],
     event_type: "str | Iterable[str]" = "semantic_event",
+    conn=None,
 ) -> Optional[dict]:
     """One evidence row joined to its event, only if the event is inside the scope (same WHERE
     rules as search). Out-of-scope and nonexistent ids both return None."""
@@ -622,11 +705,11 @@ def scoped_evidence(
     if sources is not None:
         where.append("e.source IN (%s)" % ",".join("?" * len(sources)))
         params.extend(sources)
-    row = get_conn().execute(
+    row = (conn if conn is not None else get_conn()).execute(
         f"""
         SELECT ev.id AS evidence_id, ev.event_id, ev.locator, ev.offset_or_line AS line, ev.available AS stored_available,
                e.source, e.ts_start AS occurred_at, e.bucket, e.content_text, e.window_title, e.app_name,
-               e.event_type, e.ts_end, {SESSION_SQL} AS session_id
+               e.event_type, e.ts_end, e.source_id, e.external_id, ev.content_hash AS evidence_hash, {SESSION_SQL} AS session_id
         FROM evidence ev JOIN raw_events e ON e.id = ev.event_id
         WHERE {' AND '.join(where)}
         """,
@@ -678,6 +761,7 @@ def session_neighbours(
     sources: Optional[list[str]],
     buckets: list[str],
     event_type: "str | Iterable[str]" = "semantic_event",
+    conn=None,
 ) -> list[dict]:
     """Up to `turns` rows before and after an event in the same AI conversation (same source and
     session), oldest first, each with its offset (-turns..turns, the event itself left out). Only rows
@@ -691,7 +775,7 @@ def session_neighbours(
     cols = (f"e.id, e.ts_start AS occurred_at, e.content_text, e.window_title, e.app_name, e.event_type, e.ts_end, "
             f"{_ROLE_SQL} AS role")
     params = [*scope_params, source, session_id, event_id, occurred_at, occurred_at, event_id, turns]
-    conn = get_conn()
+    conn = conn if conn is not None else get_conn()
     before = conn.execute(
         f"SELECT {cols} FROM raw_events e WHERE {base} AND (e.ts_start < ? OR (e.ts_start = ? AND e.id < ?)) "
         "ORDER BY e.ts_start DESC, e.id DESC LIMIT ?", params).fetchall()

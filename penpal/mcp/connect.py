@@ -991,8 +991,10 @@ def list_tools(
     *,
     catalog_dir: Path | None = None,
     env: Mapping[str, str] | None = None,
+    active_client_ids: set[str] | None = None,
 ) -> list[ToolStatus]:
     """List connection and installation status for all catalog tools."""
+    has_grant_for = _has_active_grant if active_client_ids is None else active_client_ids.__contains__
     recipes = load_catalog(catalog_dir)
     states = _load_all_states()
     statuses: list[ToolStatus] = []
@@ -1069,7 +1071,7 @@ def list_tools(
                 continue
 
             has_penpal = _check_file_has_penpal(config_expanded, tool.mcp.style)
-            has_grant = _has_active_grant(tool.id)
+            has_grant = has_grant_for(tool.id)
             state_rec = states.get(tool.id)
 
             if has_penpal and has_grant:
@@ -1094,7 +1096,7 @@ def list_tools(
                     )
                 )
         else:
-            if tool.id in states and _has_active_grant(tool.id):
+            if tool.id in states and has_grant_for(tool.id):
                 statuses.append(
                     ToolStatus(
                         tool_id=tool.id,

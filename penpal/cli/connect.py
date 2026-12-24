@@ -1,11 +1,18 @@
 """CLI commands for Penpal connect and disconnect (issue #173)."""
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
+
 import click
 from rich.table import Table
 
 from penpal.cli import main
 from penpal.cli._shared import console
+from penpal.config import Config
+from penpal.mcp.auth import active_grants
+from penpal.store.db import init_db
+from penpal.utils.paths import DatabasePathConflict
 from penpal.mcp.connect import auto_connect, disconnect_all, disconnect_tool, list_tools
 
 
@@ -17,7 +24,7 @@ from penpal.mcp.connect import auto_connect, disconnect_all, disconnect_tool, li
     "--allow-write",
     is_flag=True,
     default=False,
-    help="同时允许这些 AI 写入记忆（commit_memory 等）；默认只读",
+    help="允许所有检测到的接入 AI 写入记忆（commit_memory 等）；新接入默认只读",
 )
 def connect_cmd(auto: bool, list_mode: bool, dry_run: bool, allow_write: bool) -> None:
     """Connect AI tools to Penpal MCP or list statuses."""
@@ -27,7 +34,16 @@ def connect_cmd(auto: bool, list_mode: bool, dry_run: bool, allow_write: bool) -
         return
 
     if list_mode:
-        statuses = list_tools()
+        try:
+            path = Config.load(rewrite_legacy=False).db_path_expanded.absolute()
+            active_client_ids = _existing_active_clients(path)
+        except DatabasePathConflict as exc:
+            raise click.ClickException(f"DB_PATH_CONFLICT: {exc}") from exc
+        except sqlite3.Error as exc:
+            raise click.ClickException("Cannot read Penpal database; no database was initialized.") from exc
+        if active_client_ids is None:
+            console.print("Penpal database not initialized; no authorization status to read.")
+        statuses = list_tools(active_client_ids=active_client_ids or set())
         table = Table(title="Penpal AI 工具 MCP 接入状态", show_header=True, header_style="bold cyan")
         table.add_column("工具 ID", style="bold")
         table.add_column("名称")
@@ -50,7 +66,12 @@ def connect_cmd(auto: bool, list_mode: bool, dry_run: bool, allow_write: bool) -
         return
 
     if auto:
-        results = auto_connect(dry_run=dry_run, allow_write=allow_write)
+        try:
+            if not dry_run:
+                init_db(Config.load().db_path_expanded)
+            results = auto_connect(dry_run=dry_run, allow_write=allow_write)
+        except DatabasePathConflict as exc:
+            raise click.ClickException(f"DB_PATH_CONFLICT: {exc}") from exc
         if not results:
             console.print("未检测到任何已安装的 AI 工具。")
             return
@@ -79,7 +100,7 @@ def connect_cmd(auto: bool, list_mode: bool, dry_run: bool, allow_write: bool) -
             console.print(WRITE_HINT)
 
 
-WRITE_HINT = "只读的 AI 能查记忆但不能写；要让它们也能记东西，运行 `penpal connect --auto --allow-write`。"
+WRITE_HINT = "只读的 AI 能查记忆但不能写。若你明确希望所有检测到的接入 AI 获得写权限，可自行运行 `penpal connect --auto --allow-write`；不要仅为一个 AI 的权限拒绝而批量放开。"
 
 
 def permission_label(operations) -> str:
@@ -93,6 +114,13 @@ def disconnect_cmd(tool: str | None, all_tools: bool) -> None:
     """Disconnect AI tools from Penpal MCP."""
     if not tool and not all_tools:
         raise click.ClickException("请指定要断开的工具 ID（例如: penpal disconnect claude_code），或使用 --all 断开全部。")
+
+    try:
+        path = Config.load().db_path_expanded
+        if path.is_file():
+            init_db(path)
+    except DatabasePathConflict as exc:
+        raise click.ClickException(f"DB_PATH_CONFLICT: {exc}") from exc
 
     if all_tools:
         results = disconnect_all()
@@ -109,3 +137,10 @@ def disconnect_cmd(tool: str | None, all_tools: bool) -> None:
             console.print(f"[yellow]·[/yellow] {result.message}")
         else:
             console.print(f"[green]✓[/green] {result.message}")
+
+def _existing_active_clients(path) -> set[str] | None:
+    if not path.is_file():
+        return None
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+        conn.row_factory = sqlite3.Row
+        return {row["client_id"] for row in active_grants(conn=conn)}

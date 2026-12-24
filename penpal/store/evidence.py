@@ -70,7 +70,7 @@ def locator_exists(locator: str, line: Optional[int] = None, *, deep: bool = Tru
     return True
 
 
-def refresh_availability(rows: Iterable[tuple[int, str, Optional[int], int]], *, deep: bool) -> dict[int, bool]:
+def refresh_availability(rows: Iterable[tuple[int, str, Optional[int], int]], *, deep: bool, persist: bool = True) -> dict[int, bool]:
     """rows: (evidence_id, locator, line, stored_available). Checks each distinct (locator, line)
     once per call and lazily writes back any change to evidence.available."""
     cache: dict[tuple[str, Optional[int]], bool] = {}
@@ -88,7 +88,7 @@ def refresh_availability(rows: Iterable[tuple[int, str, Optional[int], int]], *,
         result[evidence_id] = found
         if int(found) != int(stored):
             changed.append((int(found), evidence_id))
-    if changed:
+    if changed and persist:
         conn = get_conn()
         conn.executemany("UPDATE evidence SET available = ? WHERE id = ?", changed)
         conn.commit()

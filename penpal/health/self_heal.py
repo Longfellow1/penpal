@@ -86,7 +86,7 @@ def run_watchdog(
         return {
             "state": runtime_status.code,
             "action": "report_only",
-            "reason": "not_managed_by_launchd" if unmanaged and runtime_status.state in RESTART_STATES else "runtime_healthy_or_paused",
+            "reason": "db_path_conflict" if runtime_status.state == RuntimeState.DB_PATH_CONFLICT else "not_managed_by_launchd" if unmanaged and runtime_status.state in RESTART_STATES else "runtime_healthy_or_paused",
             "consecutive_failures": 0,
             "restarts_in_window": len(restart_times),
             "budget_exhausted": False,

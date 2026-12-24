@@ -2,22 +2,27 @@
 from __future__ import annotations
 
 import sqlite3
+import hashlib
 import json
+import re
+from contextlib import closing
 from dataclasses import replace
-from typing import Any, Optional
+from time import monotonic
+from typing import Any, Callable, Optional
 
 from penpal.mcp import audit
 from penpal.mcp.auth import Grant, check_access
 from penpal.foundation.desensitizer import mask_emails, redact_documents, redact_personal, redact_secrets
 from penpal.search.engine import (
-    MAX_CONTEXT_TURNS, TIMELINE_DEFAULT_LIMIT, TIMELINE_MAX_LIMIT, keyword_in_scope, normalize_keywords,
-    parse_time_bound, scoped_evidence, search_events, session_neighbours, source_coverage, timeline_events,
+    EventStatsScopeChanged, EventStatsTimeLimit, MAX_CONTEXT_TURNS, TIMELINE_DEFAULT_LIMIT, TIMELINE_MAX_LIMIT, keyword_in_scope, normalize_keywords,
+    parse_time_bound, scoped_event_texts, scoped_evidence, search_events, session_neighbours, source_coverage, timeline_events,
 )
 from penpal.foundation.sqlite_rules import is_blocked_sqlite
 from penpal.sources.cleaning.path_filter import is_excluded_path
-from penpal.sources.registry import unavailable_sources
+from penpal.sources.registry import get_source, unavailable_sources
 from penpal.store import feedback
-from penpal.store.db import get_conn
+from penpal.store.db import database_authority_stamp, get_conn
+from penpal.utils.paths import DatabasePathConflict
 from penpal.store.capture_events import CAPTURE_SEARCHABLE_EVENT_TYPES, is_penpal_locator
 from penpal.store.evidence import (
     is_unresolvable_locator, refresh_availability, split_browser_locator, split_git_locator, unresolvable_source,
@@ -36,6 +41,12 @@ MAX_KEYWORD_CJK_CHARS = 12
 MAX_KEYWORD_WORDS = 6
 TOOL_SEARCH_CONTEXT = "search_context"
 TOOL_GET_EVIDENCE = "get_evidence"
+TOOL_VALIDATE_JUDGMENT_DRAFT = "validate_judgment_draft"
+JUDGMENT_TYPES = ("judgment", "decision", "metric", "counterexample")
+JUDGMENT_EVIDENCE_TYPES = ("semantic_event", "keyboard_chunk", "clipboard_copy", "ax_text_capture")
+JUDGMENT_PROJECTION = "redacted_stored_text_v1"
+JUDGMENT_QUOTE_MAX = 512
+JUDGMENT_PAYLOAD_MAX = 1000
 TOOL_GET_TIMELINE = "get_timeline"
 TOOL_RATE_RESULT = "rate_result"
 TOOL_COMMIT_MEMORY = "commit_memory"
@@ -150,6 +161,11 @@ def configure(*, mask_emails: bool, mask_phones: bool = True) -> None:
     _mask_phones_at_query = bool(mask_phones)
 
 
+def _publication_policy_stamp() -> tuple[bool, bool]:
+    """Current process-level redaction settings, not a persisted policy revision."""
+    return _mask_emails_at_query, _mask_phones_at_query
+
+
 def _redact_text(text: str) -> str:
     text = redact_personal(redact_documents(redact_secrets(text)), phones=_mask_phones_at_query)
     return mask_emails(text) if _mask_emails_at_query else text
@@ -226,7 +242,10 @@ def _coverage(grant: Grant, start: Optional[str], end: Optional[str]) -> dict[st
     events excluded by the grant: it would reveal that out-of-grant data exists (breaks G1)."""
     coverage: dict[str, Any] = {
         "partial": False,
-        "note": "Searched indexed history (source plugins and Penpal capture) within this client's granted scope.",
+        "capture_completeness": "unknown",
+        "by_source_basis": "grant_observed_index",
+        "source_health_scope": "unknown",
+        "note": "Searched indexed history within the granted scope and query filters. Per-source spans describe the grant-wide observed index, not complete capture or live access.",
         "time_range": {"start": start, "end": end},
         "buckets": list(grant.buckets),
         "sources": list(grant.sources) if grant.sources is not None else None,
@@ -239,24 +258,28 @@ def _coverage(grant: Grant, start: Optional[str], end: Optional[str]) -> dict[st
         )
     except sqlite3.Error:
         coverage["by_source"] = None  # unknown; never an error text
+        coverage["partial"] = True
         return coverage
+    observed = {s["source"] for s in spans}
     if grant.sources is not None:
-        seen = {s["source"] for s in spans}
+        seen = observed
         spans += [{"source": n, "earliest": None, "latest": None, "has_events_in_range": False}
                   for n in grant.sources if n not in seen]
         spans.sort(key=lambda s: s["source"])
     coverage["by_source"] = spans
-    # Sources inside the grant that could not be read right now (issue #22): they were NOT searched.
-    # Only names + fixed reason codes; sources outside the grant are never probed into the response.
+    # Probe only registered cheap sources with at least one row visible to the grant.
+    # An explicitly named source with no visible rows still does not authorize live inspection.
+    probe_names = sorted(n for n in observed if (plugin := get_source(n)) is not None and plugin.cheap_probe)
     try:
-        unavailable_now = unavailable_sources(list(grant.sources) if grant.sources is not None else None)
+        unavailable_now = unavailable_sources(probe_names) if probe_names else []
+        coverage["source_health_scope"] = "observed_sources_only" if probe_names else "not_probed"
     except Exception:  # pragma: no cover - defensive: availability must never break a search
         unavailable_now = None
     coverage["unavailable_sources"] = unavailable_now
     if unavailable_now:
         coverage["note"] += (
-            " Sources listed in unavailable_sources could not be read (reason given) and were NOT searched: "
-            "say that instead of claiming nothing exists in them."
+            " Sources listed in unavailable_sources could not be probed for current source access. "
+            "Their historical indexed records can still be searched; do not claim absence or complete capture."
         )
     return coverage
 
@@ -346,7 +369,8 @@ def _compact(payload: dict[str, Any]) -> dict[str, Any]:
     out["results"] = [_compact_result(r) for r in payload.get("results") or []]
     cov = payload.get("coverage")
     if isinstance(cov, dict):
-        lean = {"partial": cov.get("partial", False)}
+        lean = {"partial": cov.get("partial", False), "capture_completeness": cov.get("capture_completeness", "unknown"),
+                "source_health_scope": cov.get("source_health_scope", "unknown")}
         if cov.get("unavailable_sources"):
             lean["unavailable_sources"] = cov["unavailable_sources"]
         out["coverage"] = lean
@@ -573,6 +597,20 @@ def _gate(token: Optional[str], client: Optional[str], tool: str):
     return decision, None
 
 
+def _late_publication_denial(decision, tool: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Correct a tentative allow audit when the final gate rejects publication.
+
+    One bounded correction, no retry loop. If the authoritative store is gone it
+    cannot safely accept even the correction.
+    """
+    try:
+        audit.record(client=decision.client, tool=tool, allowed=False,
+                     reason_code="publication_changed", scope=decision.scope)
+    except DatabasePathConflict:
+        pass
+    return payload
+
+
 def _parse_evidence_id(raw: str) -> Optional[int]:
     body = raw[4:]
     if raw.startswith("evd_") and body.isascii() and body.isdigit() and len(body) < 19:
@@ -588,20 +626,90 @@ def _scope_sources(grant: Grant, sources: Optional[list[str]]) -> Optional[list[
 
 def get_evidence(token: Optional[str], evidence_id: Any, full: Any = False, context_turns: Any = 0, *,
                  client: Optional[str] = None) -> dict[str, Any]:
+    try:
+        stamp = database_authority_stamp()
+        return _get_evidence_authorized(token, evidence_id, full, context_turns, client=client, stamp=stamp)
+    except DatabasePathConflict:
+        return permission_denied()
+
+
+def _get_evidence_authorized(token, evidence_id, full, context_turns, *, client, stamp):
     decision, denied = _gate(token, client, TOOL_GET_EVIDENCE)
     if denied is not None:
         return denied
-    payload = _redact_payload(_notice_captured_content(_get_evidence(decision.grant, evidence_id, full, context_turns)))
+    policy = _publication_policy_stamp()
+    selected: dict[str, Any] = {"stamp": stamp}
+    payload = _redact_payload(_notice_captured_content(
+        _get_evidence(decision.grant, evidence_id, full, context_turns, selected=selected)))
+    if "evidence" in payload:
+        if full is True and selected["row"]["event_type"] in JUDGMENT_EVIDENCE_TYPES:
+            ev = payload["evidence"]
+            ev["projection_version"] = JUDGMENT_PROJECTION
+            ev["projection_sha256"] = _judgment_projection_hash(selected["row"], ev["text"])
+        verified = _publish_evidence(token, client, decision.grant, selected)
+        if verified == "denied":
+            audit.record(client=decision.client, tool=TOOL_GET_EVIDENCE, allowed=False,
+                         reason_code="publication_denied", scope=decision.scope)
+            return permission_denied()
+        if verified != "ok":
+            payload = dict(EVIDENCE_NOT_FOUND)
     if payload.get("status") in ("ok", "source_unavailable", "not_resolvable") and "evidence" in payload:
         ev = payload["evidence"]
         _record_returned(decision.grant, {"results": [{"id": ev.get("event_id"), "evidence_id": ev.get("id")}]}, None)
     audit.record(client=decision.client, tool=TOOL_GET_EVIDENCE, allowed=True,
                  reason_code=payload.get("status", "error"), scope=decision.scope,
                  result_count=1 if "evidence" in payload else 0)
+    if "evidence" in payload:
+        selected["row"] = {**selected["row"], "stored_available": int(selected["available"])}
+        verified = _publish_evidence(token, client, decision.grant, selected, persist_availability=False)
+        if verified == "denied":
+            return _late_publication_denial(decision, TOOL_GET_EVIDENCE, permission_denied())
+        if verified != "ok":
+            return _late_publication_denial(decision, TOOL_GET_EVIDENCE, dict(EVIDENCE_NOT_FOUND))
+        if _publication_policy_stamp() != policy:
+            return _late_publication_denial(decision, TOOL_GET_EVIDENCE, redaction_failed())
+    database_authority_stamp(expected=stamp)
     return payload
 
 
-def _get_evidence(grant: Grant, evidence_id: Any, full: Any = False, context_turns: Any = 0) -> dict[str, Any]:
+def _publish_evidence(token, client, grant, selected, *, persist_availability=True) -> str:
+    """Authorize this exact payload in one snapshot, after external reads/redaction."""
+    conn = get_conn()
+    database_authority_stamp(conn, expected=selected["stamp"])
+    if conn is not selected.get("conn") or conn.in_transaction:
+        return "not_found"
+    initial = selected["row"]
+    scope = dict(sources=_scope_sources(grant, None), buckets=list(grant.buckets),
+                 event_type=SEARCHABLE_EVENT_TYPES, conn=conn)
+    try:
+        conn.execute("BEGIN")
+        try:
+            if check_access(token, client, "read", conn=conn).grant != grant:
+                return "denied"
+            fresh = scoped_evidence(initial["evidence_id"], **scope)
+            if fresh != initial:
+                return "not_found"
+            if selected.get("turns") and initial["session_id"]:
+                neighbours = session_neighbours(initial["event_id"], session_id=initial["session_id"],
+                                                source=initial["source"], occurred_at=initial["occurred_at"],
+                                                turns=selected["turns"], **scope)
+                if neighbours != selected["neighbours"]:
+                    return "not_found"
+            if persist_availability and selected["available"] != bool(initial["stored_available"]):
+                conn.execute("UPDATE evidence SET available = ? WHERE id = ?",
+                             (int(selected["available"]), initial["evidence_id"]))
+            database_authority_stamp(conn, expected=selected["stamp"])
+            conn.commit()
+            database_authority_stamp(conn, expected=selected["stamp"])
+            return "ok"
+        finally:
+            if conn.in_transaction:
+                conn.rollback()
+    except sqlite3.Error:
+        return "not_found"
+
+
+def _get_evidence(grant: Grant, evidence_id: Any, full: Any = False, context_turns: Any = 0, *, selected: dict) -> dict[str, Any]:
     if not isinstance(evidence_id, str):
         return {"status": "invalid_argument", "message": "evidence_id must be a string such as evd_123"}
     if not isinstance(full, bool):
@@ -613,15 +721,19 @@ def _get_evidence(grant: Grant, evidence_id: Any, full: Any = False, context_tur
     if numeric is None:
         return dict(EVIDENCE_NOT_FOUND)
     try:
+        conn = get_conn()
+        database_authority_stamp(conn, expected=selected["stamp"])
         row = scoped_evidence(numeric, sources=_scope_sources(grant, None), buckets=list(grant.buckets),
-                              event_type=SEARCHABLE_EVENT_TYPES)
+                              event_type=SEARCHABLE_EVENT_TYPES, conn=conn)
     except sqlite3.Error:
         return {"status": "error", "message": "evidence lookup failed"}
     if row is None:
         return dict(EVIDENCE_NOT_FOUND)
+    selected.update(conn=conn, row=row, turns=context_turns)
     available = refresh_availability(
-        [(row["evidence_id"], row["locator"], row["line"], row["stored_available"])], deep=True
+        [(row["evidence_id"], row["locator"], row["line"], row["stored_available"])], deep=True, persist=False
     )[row["evidence_id"]]
+    selected["available"] = available
     evidence: dict[str, Any] = {
         "id": f"evd_{row['evidence_id']}",
         "event_id": f"evt_{row['event_id']}",
@@ -631,24 +743,29 @@ def _get_evidence(grant: Grant, evidence_id: Any, full: Any = False, context_tur
         # The stored excerpt and any original both pass the response redaction backstop.
         "excerpt": " ".join((row["excerpt_text"] or "").split())[:EXCERPT_CHARS],
         "available": available,
+        "captured_state": "present" if (row["excerpt_text"] or "").strip() else "empty",
+        "original_state": "unknown",
         "locator": None,
     }
     # Penpal's own stored copy: available whether or not the original file still exists.
     if full:
         evidence["text"] = (row["excerpt_text"] or "")[:FULL_TEXT_CHARS]
     if context_turns and row["session_id"]:
+        neighbours = session_neighbours(row["event_id"], session_id=row["session_id"], source=row["source"],
+                                        occurred_at=row["occurred_at"], turns=context_turns,
+                                        sources=_scope_sources(grant, None), buckets=list(grant.buckets),
+                                        event_type=SEARCHABLE_EVENT_TYPES, conn=conn)
+        selected["neighbours"] = neighbours
         evidence["context"] = [
             {"id": f"evt_{n['id']}", "offset": n["offset"], "occurred_at": n["occurred_at"],
              **({"role": n["role"]} if n["role"] in ("user", "assistant") else {}),
              "text": n["text"] if full else _cut(" ".join(n["text"].split()), EXCERPT_CHARS)}
-            for n in session_neighbours(row["event_id"], session_id=row["session_id"], source=row["source"],
-                                        occurred_at=row["occurred_at"], turns=context_turns,
-                                        sources=_scope_sources(grant, None), buckets=list(grant.buckets),
-                                        event_type=SEARCHABLE_EVENT_TYPES)
+            for n in neighbours
         ]
     elif context_turns:
         evidence["context"] = []
     if is_unresolvable_locator(row["locator"]):
+        evidence["original_state"] = "captured_only"
         reason = NOT_RESOLVABLE_MESSAGES.get(unresolvable_source(row["locator"]), NOT_RESOLVABLE_DEFAULT)
         return {"status": "not_resolvable", "message": reason, "evidence": evidence}
     original = None
@@ -661,13 +778,15 @@ def _get_evidence(grant: Grant, evidence_id: Any, full: Any = False, context_tur
         )
         if original is None:  # the file / visit row is gone although the file path still exists
             available = evidence["available"] = False
-            _store_unavailable(row["evidence_id"])
+            selected["available"] = False
     if not available:
+        evidence["original_state"] = "source_unavailable"
         # AT21: keep the stored excerpt, give no path / commit that could look openable.
         return {"status": "source_unavailable", "message": SOURCE_UNAVAILABLE_MESSAGE, "evidence": evidence}
     parsed = split_git_locator(row["locator"])
     if is_penpal_locator(row["locator"]):
         # Penpal is the original record: point at the event itself, always available.
+        evidence["original_state"] = "captured_only"
         evidence["locator"] = {"type": "penpal", "event_id": f"evt_{row['event_id']}"}
     elif parsed is not None:
         evidence["locator"] = {"type": "git", "repo": parsed[0], "commit": parsed[1]}
@@ -676,18 +795,107 @@ def _get_evidence(grant: Grant, evidence_id: Any, full: Any = False, context_tur
         evidence["locator"] = {"type": "browser_visit", "db": db_path, "visit_id": visit_id}
     else:
         evidence["locator"] = {"type": "file", "path": row["locator"], "line": row["line"]}
+    if not is_penpal_locator(row["locator"]):
+        evidence["original_state"] = "live_read_unverified" if original is not None else "locator_unverified"
     if original is not None:
         evidence["original"] = original
     return {"status": "ok", "evidence": evidence}
 
 
-def _store_unavailable(evidence_id: int) -> None:
+def _judgment_projection_hash(row, visible_text: str) -> str:
+    """Hash only the versioned *visible* projection and its visible identity, never raw data.
+
+    A content comparison, not a signed receipt, durable store revision, or policy revision.
+    """
+    value = [JUDGMENT_PROJECTION, f"evd_{row['evidence_id']}", f"evt_{row['event_id']}",
+             row["source"], row["occurred_at"], visible_text]
+    return hashlib.sha256(json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def validate_judgment_draft(token: Optional[str], evidence_id: Any, kind: Any, declared_payload: Any,
+                            projection_sha256: Any, start: Any, end: Any, quote: Any, *,
+                            client: Optional[str] = None) -> dict[str, Any]:
+    """Validate an exact visible anchor, never the interpretation or the speaker's identity."""
     try:
+        stamp = database_authority_stamp()
+        policy = _publication_policy_stamp()
+        decision, denied = _gate(token, client, TOOL_VALIDATE_JUDGMENT_DRAFT)
+        if denied is not None:
+            return denied
+        if (not isinstance(evidence_id, str) or not isinstance(kind, str) or kind not in JUDGMENT_TYPES
+                or not isinstance(declared_payload, str) or not 0 < len(declared_payload) <= JUDGMENT_PAYLOAD_MAX
+                or not declared_payload.strip() or not isinstance(projection_sha256, str)
+                or re.fullmatch(r"[0-9a-f]{64}", projection_sha256) is None
+                or type(start) is not int or type(end) is not int
+                or not 0 <= start < end or not 0 < end - start <= JUDGMENT_QUOTE_MAX
+                or not isinstance(quote, str) or not quote.strip() or len(quote) != end - start
+                or any(0xD800 <= ord(ch) <= 0xDFFF for ch in declared_payload + quote)):
+            return {"status": "invalid_argument", "message": "Supply a supported kind, bounded declared payload, "
+                    "full-evidence projection hash, and exact nonempty Unicode span (end exclusive)."}
+        numeric = _parse_evidence_id(evidence_id)
+        if numeric is None:
+            return dict(EVIDENCE_NOT_FOUND)
+        grant = decision.grant
         conn = get_conn()
-        conn.execute("UPDATE evidence SET available = 0 WHERE id = ?", (evidence_id,))
-        conn.commit()
+        database_authority_stamp(conn, expected=stamp)
+        raw = scoped_evidence(numeric, sources=_scope_sources(grant, None), buckets=list(grant.buckets),
+                              event_type=JUDGMENT_EVIDENCE_TYPES, conn=conn)
+        if raw is None:
+            return dict(EVIDENCE_NOT_FOUND)
+        selected = {"stamp": stamp, "conn": conn, "row": raw}
+        try:
+            visible = _redact_text((raw["excerpt_text"] or "")[:FULL_TEXT_CHARS])
+            current_hash = _judgment_projection_hash(raw, visible)
+            clean_payload = _redact_text(declared_payload)
+        except Exception:
+            return redaction_failed()
+        # Publication is required even for a stale or mismatched anchor: no existence oracle.
+        verified = _publish_evidence(token, client, grant, selected, persist_availability=False)
+        if verified == "denied":
+            return permission_denied()
+        if verified != "ok":
+            return dict(EVIDENCE_NOT_FOUND)
+        # Query-time policy is fixed at MCP process startup, but fail closed on in-process drift.
+        try:
+            if _redact_text((raw["excerpt_text"] or "")[:FULL_TEXT_CHARS]) != visible:
+                return redaction_failed()
+            if _redact_text(declared_payload) != clean_payload:
+                return redaction_failed()
+        except Exception:
+            return redaction_failed()
+        if current_hash != projection_sha256:
+            result = {"status": "stale", "message": "Read full evidence again; the visible projection differs."}
+        elif end > len(visible) or visible[start:end] != quote:
+            result = {"status": "invalid_anchor", "message": "The quote does not equal the specified visible span."}
+        elif len(clean_payload) > JUDGMENT_PAYLOAD_MAX:
+            result = {"status": "invalid_argument", "message": "The redacted declared payload exceeds the limit."}
+        else:
+            result = {"status": "ok", "draft": {
+                "kind": kind, "declared_payload": clean_payload, "assertion_status": "unverified_host_interpretation",
+                "anchor_status": "verified_projection_span", "author": "unknown", "input_modality": "unknown",
+                "policy_revision": "unknown", "persisted": False,
+                "anchor": {"evidence_id": f"evd_{raw['evidence_id']}", "event_id": f"evt_{raw['event_id']}",
+                           "source": raw["source"], "occurred_at": raw["occurred_at"],
+                           "projection_version": JUDGMENT_PROJECTION, "projection_sha256": current_hash,
+                           "start": start, "end": end, "quote": visible[start:end]}
+            }, "content_notice": CONTENT_NOTICE}
+        audit.record(client=decision.client, tool=TOOL_VALIDATE_JUDGMENT_DRAFT, allowed=True,
+                     reason_code=result["status"], scope=decision.scope, result_count=int(result["status"] == "ok"))
+        # Reuse the same exact-row/same-grant snapshot after audit. The audit
+        # write is not proof that the response still has authorization.
+        verified = _publish_evidence(token, client, grant, selected, persist_availability=False)
+        if verified == "denied":
+            return _late_publication_denial(decision, TOOL_VALIDATE_JUDGMENT_DRAFT, permission_denied())
+        if verified != "ok":
+            return _late_publication_denial(decision, TOOL_VALIDATE_JUDGMENT_DRAFT, dict(EVIDENCE_NOT_FOUND))
+        if _publication_policy_stamp() != policy:
+            return _late_publication_denial(decision, TOOL_VALIDATE_JUDGMENT_DRAFT, redaction_failed())
+        database_authority_stamp(expected=stamp)
+        return result
+    except DatabasePathConflict:
+        return permission_denied()
     except sqlite3.Error:
-        pass
+        return dict(EVIDENCE_NOT_FOUND)
 
 
 def _parse_cursor(raw: Any) -> tuple[str, int]:
@@ -700,6 +908,127 @@ def _parse_cursor(raw: Any) -> tuple[str, int]:
     if parsed is None:
         raise ValueError("cursor")
     return ts, int(ident)  # raw: it was issued by us from a stored occurred_at
+
+
+TOOL_GET_EVENT_STATS = "get_event_stats"
+EVENT_STATS_ROW_CAP = 20_000
+EVENT_STATS_CHAR_CAP = 4_000_000
+EVENT_STATS_ROW_BYTE_CAP = 256_000
+EVENT_STATS_TIMEOUT_SECONDS = 2.0
+EVENT_STATS_GROUPS = ("source", "event_type", "day", "length")
+_EVENT_STATS_SCOPE = "searchable_stored_events_only"
+_EVENT_STATS_RANGE = {"status": "invalid_argument", "message": "start and end must be valid inclusive ISO bounds"}
+_EVENT_STATS_TOO_BROAD = {
+    "status": "range_too_broad", "message": "Narrow the time range or sources; no partial totals returned.",
+}
+
+
+def _stats_group(row, group_by: str, chars: int) -> str:
+    if group_by == "length":
+        return "0" if chars == 0 else "1–99" if chars < 100 else "100–999" if chars < 1000 else "1000+"
+    if group_by == "day":
+        return row["ts_start"][:10]
+    return _redact_text(row[group_by])
+
+
+def get_event_stats(token: Optional[str], start: Any, end: Any, group_by: Any = None,
+                    sources: Any = None, *, client: Optional[str] = None) -> dict[str, Any]:
+    try:
+        stamp = database_authority_stamp()
+        return _get_event_stats_authorized(token, start, end, group_by, sources, client=client, stamp=stamp)
+    except DatabasePathConflict:
+        return permission_denied()
+
+
+def _get_event_stats_authorized(token, start, end, group_by, sources, *, client, stamp):
+    decision, denied = _gate(token, client, TOOL_GET_EVENT_STATS)
+    if denied is not None:
+        return denied
+    def authorize_snapshot(conn):
+        try:
+            database_authority_stamp(conn, expected=stamp)
+        except DatabasePathConflict:
+            return False
+        return check_access(token, client, "read", conn=conn).grant == decision.grant
+
+    payload = _get_event_stats(
+        decision.grant, start, end, group_by, sources,
+        authorize_snapshot=authorize_snapshot,
+    )
+    # The final authorization read is the publication boundary for this tool:
+    # no result from an older grant may cross it, even if the scan succeeded.
+    # Revocations committed after this check cannot recall a published reply.
+    try:
+        database_authority_stamp(expected=stamp)
+        current = check_access(token, client, "read")
+        database_authority_stamp(expected=stamp)
+    except sqlite3.Error:
+        return permission_denied()
+    same_grant = (payload.get("status") != "permission_denied"
+                  and current.grant is not None and current.grant == decision.grant)
+    audit.record(client=current.client, tool=TOOL_GET_EVENT_STATS, allowed=same_grant,
+                 reason_code=payload["status"] if same_grant else
+                 ("scope_changed" if current.grant is not None else current.reason), scope=current.scope,
+                 result_count=len(payload.get("groups", [])) if same_grant else None)
+    if not same_grant:
+        return permission_denied()
+    database_authority_stamp(expected=stamp)
+    return payload
+
+
+def _get_event_stats(grant: Grant, start: Any, end: Any, group_by: Any, sources: Any, *,
+                     authorize_snapshot: Callable[[sqlite3.Connection], bool]) -> dict[str, Any]:
+    if group_by is not None and (not isinstance(group_by, str) or group_by not in EVENT_STATS_GROUPS):
+        return {"status": "invalid_argument", "message": "group_by must be source, event_type, day or length"}
+    if sources is not None and not (isinstance(sources, list) and len(sources) <= 100
+                                    and all(isinstance(x, str) and 0 < len(x) <= 200 for x in sources)):
+        return {"status": "invalid_argument", "message": "sources must be a list of at most 100 source names"}
+    if not all(isinstance(bound, str) and len(bound) <= 64 and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[Tt ]\S+)?", bound.strip())
+               for bound in (start, end)):
+        return _EVENT_STATS_RANGE
+    try:
+        since, until = _parse_time_range({"start": start, "end": end})
+    except (ValueError, TypeError, OverflowError):
+        return _EVENT_STATS_RANGE
+    if since is None or until is None or since > until:
+        return _EVENT_STATS_RANGE
+    groups: dict[str, int] = {}
+    count = char_count = scanned_chars = 0
+    try:
+        with closing(scoped_event_texts(
+            since=since, until=until, sources=_scope_sources(grant, sources),
+            buckets=list(grant.buckets), event_type=SEARCHABLE_EVENT_TYPES, row_cap=EVENT_STATS_ROW_CAP,
+            max_row_bytes=EVENT_STATS_ROW_BYTE_CAP, deadline=monotonic() + EVENT_STATS_TIMEOUT_SECONDS,
+            authorize_snapshot=authorize_snapshot,
+        )) as rows:
+            for row in rows:
+                if row["oversized"]:
+                    return _EVENT_STATS_TOO_BROAD
+                text = row["content_text"] or ""
+                scanned_chars += len(text)
+                if count >= EVENT_STATS_ROW_CAP or scanned_chars > EVENT_STATS_CHAR_CAP:
+                    return _EVENT_STATS_TOO_BROAD
+                try:
+                    chars = len(_redact_text(text)) if text else 0
+                    key = _stats_group(row, group_by, chars) if group_by is not None else None
+                except Exception:
+                    return redaction_failed()
+                char_count += chars
+                count += 1
+                if key is not None:
+                    groups[key] = groups.get(key, 0) + 1
+    except EventStatsScopeChanged:
+        return permission_denied()
+    except EventStatsTimeLimit:
+        return {"status": "error", "reason_code": "STATS_BUDGET_EXCEEDED",
+                "message": "Penpal could not complete this request within the processing budget."}
+    except sqlite3.Error:
+        return {"status": "error", "message": "event stats failed"}
+    return {
+        "status": "ok", "count": count, "character_count": char_count,
+        "group_by": group_by, "groups": [{"key": key, "count": value} for key, value in sorted(groups.items())],
+        "coverage": _EVENT_STATS_SCOPE,
+    }
 
 
 def get_timeline(
