@@ -142,6 +142,7 @@ def build_server(
     client_provider: Callable[[], Optional[str]] = _default_client,
     *,
     experimental_event_preview: bool = False,
+    experimental_judgment_assets: bool = False,
 ) -> FastMCP:
     """Token and client id are read at call time and checked against the DB on every call, so a
     revoked / rotated token takes effect immediately. The client id comes from env PENPAL_CLIENT
@@ -240,6 +241,32 @@ def build_server(
         return _result(tools.validate_judgment_draft(
             token_provider(), evidence_id, kind, declared_payload, projection_sha256, start, end, quote,
             client=client_provider()))
+
+    if experimental_judgment_assets:
+        @server.tool(description="Explicitly save one host-declared judgment asset from an exact authorized projection. Requires read and write grant. Never confirms interpretation or identity; no automatic creation.")
+        def create_judgment_asset(
+            evidence_id: Annotated[Any, Field(json_schema_extra={"type": "string"})],
+            kind: Annotated[Any, Field(json_schema_extra={"type": "string", "enum": list(tools.JUDGMENT_TYPES)})],
+            declared_payload: Annotated[Any, Field(json_schema_extra={"type": "string", "maxLength": tools.JUDGMENT_PAYLOAD_MAX})],
+            projection_sha256: Annotated[Any, Field(json_schema_extra={"type": "string", "pattern": "^[0-9a-f]{64}$"})],
+            start: Annotated[Any, Field(json_schema_extra={"type": "integer", "minimum": 0})],
+            end: Annotated[Any, Field(json_schema_extra={"type": "integer", "minimum": 1})],
+            quote: Annotated[Any, Field(json_schema_extra={"type": "string", "maxLength": tools.JUDGMENT_QUOTE_MAX})],
+        ) -> CallToolResult:
+            from penpal.mcp.judgment_assets import create_judgment_asset as create_asset
+            return _result(create_asset(token_provider(), evidence_id, kind, declared_payload, projection_sha256,
+                                        start, end, quote, client=client_provider()), include_capture_health=False)
+
+        @server.tool(description="List this host's explicitly saved, unreviewed judgment assets with authorized evidence only. Filter by kind and asset creation time. Defaults to last 30 days; at most 366 days and 10 assets. A matching anchor does not establish author or truth.")
+        def list_judgment_assets(
+            kind: Annotated[Any, Field(json_schema_extra={"anyOf": [{"type": "string", "enum": list(tools.JUDGMENT_TYPES)}, {"type": "null"}]})] = None,
+            start: Annotated[Any, Field(json_schema_extra={"anyOf": [{"type": "string"}, {"type": "null"}]})] = None,
+            end: Annotated[Any, Field(json_schema_extra={"anyOf": [{"type": "string"}, {"type": "null"}]})] = None,
+            limit: Annotated[Any, Field(json_schema_extra={"type": "integer", "minimum": 1, "maximum": 10})] = 10,
+        ) -> CallToolResult:
+            from penpal.mcp.judgment_assets import list_judgment_assets as list_assets
+            return _result(list_assets(token_provider(), kind, start, end, limit, client=client_provider()),
+                           include_capture_health=False)
 
     @server.tool(description=(
         "Read a host-owned decision's explicitly declared evidence group or revision chain. "
@@ -356,8 +383,14 @@ def build_server(
     return server
 
 
-def serve_stdio(*, parent_pid: int | None = None, experimental_event_preview: bool = False) -> None:
+def serve_stdio(*, parent_pid: int | None = None, experimental_event_preview: bool = False,
+                experimental_judgment_assets: bool = False) -> None:
     from penpal.mcp.transport import serve_stdio as run_stdio
 
-    server = build_server(experimental_event_preview=True) if experimental_event_preview else build_server()
+    opts = {}
+    if experimental_event_preview:
+        opts["experimental_event_preview"] = True
+    if experimental_judgment_assets:
+        opts["experimental_judgment_assets"] = True
+    server = build_server(**opts)
     run_stdio(server, parent_pid=parent_pid)

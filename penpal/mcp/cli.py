@@ -146,7 +146,9 @@ def _older_daemon_holds_database(db_path) -> int | None:
 @mcp_group.command("serve", help="Run the MCP server over stdio (env PENPAL_TOKEN + PENPAL_CLIENT).")
 @click.option("--experimental-event-preview", is_flag=True, default=False,
               help="Opt in to the captured evidence navigator prototype (read-only, not verified event grouping).")
-def serve_command(experimental_event_preview: bool = False) -> None:
+@click.option("--experimental-judgment-assets", is_flag=True, default=False,
+              help="Opt in to explicit unreviewed judgment asset creation and listing.")
+def serve_command(experimental_event_preview: bool = False, experimental_judgment_assets: bool = False) -> None:
     parent_pid = os.getppid()
     from penpal.mcp import tools
     from penpal.mcp.server import serve_stdio
@@ -187,10 +189,12 @@ def serve_command(experimental_event_preview: bool = False) -> None:
             err=True,
         )
         raise click.exceptions.Exit(1) from exc
+    opts = {}
     if experimental_event_preview:
-        serve_stdio(parent_pid=parent_pid, experimental_event_preview=True)
-    else:
-        serve_stdio(parent_pid=parent_pid)
+        opts["experimental_event_preview"] = True
+    if experimental_judgment_assets:
+        opts["experimental_judgment_assets"] = True
+    serve_stdio(parent_pid=parent_pid, **opts)
 
 
 @mcp_group.command("grant", help="Authorize an AI client: creates a token (shown once) and prints connection config.")

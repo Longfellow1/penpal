@@ -127,7 +127,7 @@ def test_v42_migration_backup_and_restore_preserves_v41_evidence_and_scope(tmp_p
         before = _snapshot(conn)
         migrations.run_migrations(conn)
         migrations.run_migrations(conn)
-        assert _schema(conn) == 42 and _snapshot(conn) == before
+        assert _schema(conn) == migrations.SCHEMA_VERSION and _snapshot(conn) == before
         assert tuple(r[2] for r in conn.execute(f"PRAGMA index_info({INDEX})")) == COLUMNS
         assert next(row for row in conn.execute('PRAGMA index_list(raw_events)') if row[1] == INDEX)[4] == 1
         assert conn.execute("SELECT COUNT(*) FROM _schema_version WHERE version=42").fetchone()[0] == 1

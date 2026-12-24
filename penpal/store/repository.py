@@ -294,6 +294,9 @@ def purge_raw_events(
         }
         counts = {name: conn.execute(count_sql).fetchone()[0] for name, (count_sql, _) in targets.items()}
         counts["memories"] = len(selected_memories)
+        counts["judgment_assets"] = conn.execute(
+            "SELECT COUNT(*) FROM judgment_assets WHERE event_id IN (SELECT id FROM purge_event_ids)"
+        ).fetchone()[0]
         if dry_run:
             conn.execute("ROLLBACK")
             return counts

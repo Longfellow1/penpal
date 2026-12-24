@@ -61,7 +61,9 @@ def _seed(
 @pytest.fixture
 def case():
     # This combined candidate uses the actual migrated v42 index, not a test-only index.
-    assert get_conn().execute("SELECT max(version) FROM _schema_version").fetchone()[0] == 42
+    from penpal.store.migrations import SCHEMA_VERSION
+
+    assert get_conn().execute("SELECT max(version) FROM _schema_version").fetchone()[0] == SCHEMA_VERSION
     index = get_conn().execute("PRAGMA index_info('idx_raw_events_context_scope')").fetchall()
     assert [r[2] for r in index] == ["source", "bucket", "source_id", "session_id", "ts_start", "id"]
     token = auth.create_grant("preview-host", buckets=["Work"], sources=["codex_cli"])
