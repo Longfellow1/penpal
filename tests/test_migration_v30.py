@@ -3,6 +3,8 @@ Synthetic fixtures use tmp dirs and an in-memory approval record."""
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -146,12 +148,20 @@ def test_v30_rerun_is_a_no_op(db, monkeypatch):
     assert _evidence_of(rid) is not None
 
 
-def test_v30_is_registered_as_schema_version_30(db):
-    conn = get_conn()
+def test_v30_is_registered_as_schema_version_30(tmp_path, monkeypatch):
+    from migration_helpers import create_schema_through
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.chdir(tmp_path)
     assert SCHEMA_VERSION == len(MIGRATIONS)
-    conn.execute("DELETE FROM _schema_version WHERE version >= 30")  # re-run v30 and v31 on top
-    conn.commit()
-    run_migrations(conn)
-    run_migrations(conn)
-    assert conn.execute("SELECT COUNT(*) FROM _schema_version WHERE version = 30").fetchone()[0] == 1
-    assert conn.execute("SELECT MAX(version) FROM _schema_version").fetchone()[0] == SCHEMA_VERSION
+    assert MIGRATIONS[29] is migrate_v30
+    with closing(sqlite3.connect(tmp_path / "v29.db")) as conn:
+        create_schema_through(conn, 29, monkeypatch)
+        assert "provenance_observation_json" not in {r[1] for r in conn.execute("PRAGMA table_info(raw_events)")}
+        run_migrations(conn)
+        run_migrations(conn)
+        assert conn.execute("SELECT COUNT(*) FROM _schema_version WHERE version = 30").fetchone()[0] == 1
+        assert conn.execute("SELECT MAX(version) FROM _schema_version").fetchone()[0] == SCHEMA_VERSION
