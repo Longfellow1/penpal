@@ -85,7 +85,7 @@ def test_server_over_the_limit_execs_with_its_session(pipe, exec_calls):
 def test_server_waits_for_in_flight_requests_before_restarting(pipe, exec_calls):
     read_fd, write_fd = pipe
     stdin, tracker = _stdin(read_fd, [pm.MEMORY_RESTART_MB + 100])
-    tracker.in_flight.add(7)
+    tracker.admit_request(7)
     os.write(write_fd, b'{"jsonrpc":"2.0","id":8,"method":"ping"}\n')
     assert anyio.run(_next_line, stdin).startswith('{"jsonrpc"')
     assert exec_calls == []
