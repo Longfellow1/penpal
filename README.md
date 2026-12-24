@@ -96,7 +96,7 @@ daemon 单独写入轮转的 `penpal.log`（5 MiB，最多 3 个备份）。laun
 | `get_evidence` | 打开某条结果的原始出处 |
 | `rate_result` | 对结果打分，用来改进排序 |
 
-只读：AI 不能写入或修改记忆（`rate_result` 只在本机记一条评分）。查到的内容会进入该 AI 的对话，可能发送到它的云端服务。授权时按分类（Work / Personal / Private / Financial）限定，`penpal mcp audit` 能看到谁在什么时候查过、结果有几条，不记录查询内容。
+默认只读：自动接入不授予记忆写入权限；只有用户明确允许写入的授权（如 `penpal connect --auto --allow-write`）才能使用 `commit_memory` / `update_memory`。`rate_result` 在本机记评分。Penpal 数据库保存在 Mac 本机，获准返回的内容会进入 AI Host 的对话，可能发送至该 Host 的云端模型服务。授权按分类（Work / Personal / Private / Financial）限定；`penpal mcp audit` 记录查询主体、时间和结果条数，不记录查询内容。
 
 注意：Work 包含 Claude Code / Codex 里的全部对话，也可能包含私人项目。查看已导入的项目和当前分桶用 `penpal rules projects`；要把项目归到 Personal，按项目目录名执行 `penpal rules add --scope project --value <项目目录名> --bucket Personal`，再运行 `penpal rules rebucket` 更新已有记录。
 
@@ -138,7 +138,7 @@ daemon 单独写入轮转的 `penpal.log`（5 MiB，最多 3 个备份）。laun
 
 ## 现在做到哪
 
-- **召回准确率**：作者在本机真实数据上建了 50 题评测集，其中约三分之一只给部分线索。由独立模型作答、自动判分，三轮平均答对 46.7 题（93%），越权返回 0 次。评测集含个人数据，不公开。
+- **召回评测**：真实数据评测仍用于版本回归；不将历史私有数据集的成绩作为当前版本的召回保证。
 - **已可用**：采集、导入、首次使用引导、脱敏、分类授权、排除名单、搜索、出处、删除、暂停与来源开关、无界面故障提醒；可选的菜单栏 App（`penpal app install`）。
 - **还没做到**：
   - 键盘片段目前只可靠覆盖英文，中文输入法上屏文字的采集还在试验。

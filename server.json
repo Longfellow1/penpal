@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.Longfellow1/penpal",
   "title": "Penpal",
-  "description": "Local-first memory of your Mac activity for AI agents; the database never leaves your Mac.",
+  "description": "Local-first activity memory for AI agents on macOS; requires the local Penpal daemon.",
   "version": "0.5.0",
   "websiteUrl": "https://github.com/Longfellow1/penpal",
   "repository": {
