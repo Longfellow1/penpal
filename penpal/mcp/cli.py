@@ -148,7 +148,10 @@ def _older_daemon_holds_database(db_path) -> int | None:
               help="Opt in to the captured evidence navigator prototype (read-only, not verified event grouping).")
 @click.option("--experimental-judgment-assets", is_flag=True, default=False,
               help="Opt in to explicit unreviewed judgment asset creation and listing.")
-def serve_command(experimental_event_preview: bool = False, experimental_judgment_assets: bool = False) -> None:
+@click.option("--experimental-trace-rollup", is_flag=True, default=False,
+              help="Opt in to read-only anchored stored trace aggregation.")
+def serve_command(experimental_event_preview: bool = False, experimental_judgment_assets: bool = False,
+                  experimental_trace_rollup: bool = False) -> None:
     parent_pid = os.getppid()
     from penpal.mcp import tools
     from penpal.mcp.server import serve_stdio
@@ -194,6 +197,8 @@ def serve_command(experimental_event_preview: bool = False, experimental_judgmen
         opts["experimental_event_preview"] = True
     if experimental_judgment_assets:
         opts["experimental_judgment_assets"] = True
+    if experimental_trace_rollup:
+        opts["experimental_trace_rollup"] = True
     serve_stdio(parent_pid=parent_pid, **opts)
 
 

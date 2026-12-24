@@ -143,6 +143,7 @@ def build_server(
     *,
     experimental_event_preview: bool = False,
     experimental_judgment_assets: bool = False,
+    experimental_trace_rollup: bool = False,
 ) -> FastMCP:
     """Token and client id are read at call time and checked against the DB on every call, so a
     revoked / rotated token takes effect immediately. The client id comes from env PENPAL_CLIENT
@@ -344,6 +345,15 @@ def build_server(
         return _result(tools.get_event_stats(token_provider(), start, end, group_by, sources, client=client_provider(),
             observation_channels=observation_channels, source_declared_roles=source_declared_roles))
 
+    if experimental_trace_rollup:
+        from penpal.mcp.trace_rollup import get_rollup
+
+        @server.tool(description="Experimental bounded source×declared-role×UTC-day×redacted-length aggregate of anchored stored semantic source records only. Not all traces or verified human typing. Requires explicit source names; incomplete means no totals.")
+        def get_anchored_trace_rollup(start: Any, end: Any, sources: Any,
+                                      source_declared_roles: Any = None) -> CallToolResult:
+            return _result(get_rollup(token_provider(), start, end, sources,
+                                      source_declared_roles, client=client_provider()), include_capture_health=False)
+
     @server.tool(description=RATE_DESCRIPTION)
     def rate_result(
         verdict: Annotated[Any, Field(json_schema_extra={
@@ -390,7 +400,7 @@ def build_server(
 
 
 def serve_stdio(*, parent_pid: int | None = None, experimental_event_preview: bool = False,
-                experimental_judgment_assets: bool = False) -> None:
+                experimental_judgment_assets: bool = False, experimental_trace_rollup: bool = False) -> None:
     from penpal.mcp.transport import serve_stdio as run_stdio
 
     opts = {}
@@ -398,5 +408,7 @@ def serve_stdio(*, parent_pid: int | None = None, experimental_event_preview: bo
         opts["experimental_event_preview"] = True
     if experimental_judgment_assets:
         opts["experimental_judgment_assets"] = True
+    if experimental_trace_rollup:
+        opts["experimental_trace_rollup"] = True
     server = build_server(**opts)
     run_stdio(server, parent_pid=parent_pid)
