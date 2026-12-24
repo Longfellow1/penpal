@@ -291,32 +291,57 @@ def test_quit_hud_schedules_confirm_quit_via_call_after(shell, monkeypatch):
     assert calls == [(shell.confirmQuit_, (None,))]
 
 
+def test_hud_poll_refreshes_model_without_candidate_discovery(shell, monkeypatch):
+    ticks = []
+    scans = []
+    shell._scan = types.SimpleNamespace(run=lambda *args: scans.append(args))
+    monkeypatch.setattr(hud_app.PenpalHUDApp, "_record_main_thread_tick", lambda self: ticks.append(True))
+
+    shell.pollSignals_(None)
+    shell.pollSignals_(None)
+
+    assert ticks == [True, True]
+    assert shell._worker.refreshes == [True, True]
+    assert scans == []
 
 
-class _Scan:
-    def __init__(self):
-        self.runs = []
+def test_candidate_approval_opens_without_a_count_or_preflight_scan(shell, monkeypatch):
+    opened = []
+    runs = []
+    window = types.SimpleNamespace(showWindow_=lambda sender: opened.append(sender))
+    monkeypatch.setattr(
+        hud_app,
+        "ApprovalWindowController",
+        types.SimpleNamespace(alloc=lambda: types.SimpleNamespace(initWithStore_=lambda store: window)),
+    )
+    shell.approval_window = None
+    shell._scan = types.SimpleNamespace(run=lambda *args: runs.append(args))
 
-    def run(self, key, task, callback):
-        self.runs.append((key, task, callback))
-        return True
+    shell.openApprovalWindow_(None)
+
+    assert shell.approval_window is window
+    assert window.run_scan == shell._scan.run
+    assert opened == [None]
+    assert runs == []  # The window, not the menu, owns the actual discovery call.
 
 
-def test_pending_count_runs_on_the_scan_lane_every_ten_minutes(shell, monkeypatch):
-    # The count walks the home directory; on the model worker it froze the panel once a minute.
-    shell._scan = _Scan()
-    shell._pending_count_last_sync = 0.0
-    now = [10_000.0]
-    monkeypatch.setattr(hud_app.time, "monotonic", lambda: now[0])
+def test_approval_window_open_and_refresh_use_the_same_scan_lane(monkeypatch):
+    from penpal.hud.approval_window import ApprovalWindowController
 
-    shell._sync_pending_count()
-    assert [key for key, _, _ in shell._scan.runs] == ["pending_count"]
-    assert shell._worker.tasks == []
+    runs = []
+    opened = []
+    window = ApprovalWindowController.alloc().initWithStore_(object())
+    window.window = types.SimpleNamespace(makeKeyAndOrderFront_=opened.append)
+    window.run_scan = lambda key, task, done: runs.append((key, task, done))
+    from penpal.hud import approval_window
 
-    now[0] += hud_app.PENDING_COUNT_SEC - 1
-    shell._sync_pending_count()
-    assert len(shell._scan.runs) == 1
-    now[0] += 1
-    shell._sync_pending_count()
-    assert len(shell._scan.runs) == 2
-    assert hud_app.PENDING_COUNT_SEC >= 600
+    monkeypatch.setattr(
+        approval_window, "AppKit",
+        types.SimpleNamespace(NSApp=types.SimpleNamespace(activateIgnoringOtherApps_=lambda _: None)),
+    )
+    window.showWindow_(None)
+    window.reloadRows_(None)
+
+    assert opened == [None]
+    assert [key for key, _, _ in runs] == ["approval_rows", "approval_rows"]
+    assert all(task == window.data.load for _, task, _ in runs)

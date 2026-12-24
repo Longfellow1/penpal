@@ -162,7 +162,7 @@ def test_guard_forgets_a_spike_that_went_away():
 
 def test_guard_does_not_restart_again_soon_after_a_memory_restart():
     limit = pm.MEMORY_RESTART_MB
-    guard = _guard([limit + 10] * 4, interval_sec=1, restarted_recently=True)
+    guard = _guard([limit + 10] * 4, interval_sec=1, restarted_at=NOW.isoformat(), wall_now=NOW, monotonic_now=0)
     assert [guard.check(t) for t in range(4)] == [None] * 4
 
 
@@ -286,3 +286,53 @@ def test_daemon_records_mcp_memory(monkeypatch):
     manager = type("M", (), {"set_mcp_memory": lambda self, n, mb: setattr(self, "got", (n, mb))})()
     app._sample_mcp_memory(manager, pm.MemoryGuard(sampler=lambda: 100))
     assert manager.got == (3, 450)
+
+
+def test_guard_rearms_after_restart_cooldown():
+    limit = pm.MEMORY_RESTART_MB
+    previous = NOW - timedelta(minutes=50)
+    guard = _guard([limit + 10] * 4, interval_sec=1, restarted_at=previous.isoformat(),
+                   wall_now=NOW, monotonic_now=100)
+    assert guard.check(100) is None
+    assert guard.check(699) is None
+    assert guard.check(700) is None
+    assert guard.check(701) == limit + 10
+
+
+def test_daemon_identity_reload_preserves_memory_restart_cooldown():
+    from penpal.capture import manager_runtime
+
+    restart_at = NOW - timedelta(minutes=50)
+    pm.write_restart_note(1700, at=restart_at)
+
+    class Manager:
+        _runtime_identity = RuntimeIdentity("code", __version__, "config", SCHEMA_VERSION, SCHEMA_VERSION)
+
+        def __init__(self):
+            self._runtime_progress = {}
+
+        def _write_runtime_record(self, force=False):
+            write_record(self._runtime_record)
+
+    first = Manager()
+    manager_runtime.initialize_runtime_record(first, restart_at.isoformat())
+    assert not pm.restart_note_path().exists()  # the original memory restart note was consumed
+
+    reloaded = Manager()
+    manager_runtime.initialize_runtime_record(reloaded, NOW.isoformat())
+    record = reloaded._runtime_record
+    assert record.generation != first._runtime_record.generation
+    assert (record.memory_restarted_at, record.memory_restarted_mb) == (restart_at.isoformat(), 1700)
+    guard = _guard([1700] * 4, interval_sec=1, restarted_at=record.memory_restarted_at,
+                   wall_now=NOW, monotonic_now=100)
+    assert [guard.check(t) for t in (100, 699, 700, 701)] == [None, None, None, 1700]
+
+
+    # A later memory restart still takes precedence over the saved runtime record.
+    second_restart_at = NOW + timedelta(minutes=15)
+    pm.write_restart_note(1800, at=second_restart_at)
+    latest = Manager()
+    manager_runtime.initialize_runtime_record(latest, second_restart_at.isoformat())
+    assert (latest._runtime_record.memory_restarted_at, latest._runtime_record.memory_restarted_mb) == (
+        second_restart_at.isoformat(), 1800,
+    )
