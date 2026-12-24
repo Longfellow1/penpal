@@ -50,6 +50,8 @@ _ALLOWED_HISTORY_KEYS = {
     "cursor",
     "keep_roles",
     "min_parse_rate",
+    "declared_role_field",
+    "declared_role_record_type",
 }
 _ALLOWED_FIELDS_KEYS = {
     "message_id",
@@ -60,6 +62,7 @@ _ALLOWED_FIELDS_KEYS = {
     "workspace",
 }
 _REQUIRED_FIELDS = {"role", "content", "created_at"}
+DECLARED_ROLE_FIELDS = frozenset({"role", "speaker", "message.role", "message.speaker"})
 _VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 
 
@@ -88,6 +91,8 @@ class HistoryRecipe:
     cursor: str = "file_offset"
     keep_roles: list[str] = field(default_factory=lambda: ["user", "assistant"])
     min_parse_rate: float = 0.9
+    declared_role_field: str = ""
+    declared_role_record_type: str = ""
 
 
 @dataclass
@@ -108,6 +113,8 @@ class ToolRecipe:
     history: list[HistoryRecipe] = field(default_factory=list)
     mcp: McpConfig | None = None
     user_recipe: bool = False
+    # Internal loader attestation; parser input cannot set this.
+    _role_attestations: tuple = field(default=(), init=False, repr=False, compare=False)
     enabled: bool = True
 
 
@@ -254,6 +261,19 @@ def parse_recipe_dict(data: dict[str, Any], origin: str = "<memory>") -> ToolRec
 
             # Drop empty string optional field values at load time
             cleaned_fields = {k: str(v) for k, v in fields.items() if str(v).strip() != ""}
+            declared_role_field = h.get("declared_role_field", "")
+            if (not isinstance(declared_role_field, str) or
+                    (declared_role_field and (
+                        fmt not in {"json", "jsonl"}
+                        or declared_role_field not in DECLARED_ROLE_FIELDS
+                        or declared_role_field != cleaned_fields.get("role")
+                        or declared_role_field == cleaned_fields.get("content")))):
+                raise ValueError(f"{origin}: history[{idx}].declared_role_field must name an explicit file role field")
+            declared_role_record_type = h.get("declared_role_record_type", "")
+            if (not isinstance(declared_role_record_type, str)
+                    or (declared_role_record_type and (
+                        not declared_role_field or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", declared_role_record_type)))):
+                raise ValueError(f"{origin}: history[{idx}].declared_role_record_type requires a literal file role schema")
 
             role_map = h.get("role_map", {})
             if not isinstance(role_map, dict):
@@ -288,6 +308,8 @@ def parse_recipe_dict(data: dict[str, Any], origin: str = "<memory>") -> ToolRec
                     cursor=cursor,
                     keep_roles=[str(r) for r in keep_roles],
                     min_parse_rate=min_parse_rate,
+                    declared_role_field=declared_role_field,
+                    declared_role_record_type=declared_role_record_type,
                 )
             )
 
@@ -333,8 +355,31 @@ def get_default_catalog_dir() -> Path:
     return Path(__file__).resolve().parent.parent / "catalog"
 
 
+def _role_schema_snapshot(tool: ToolRecipe, history: HistoryRecipe) -> tuple:
+    # Binding includes the actual history object and all interpretation-affecting fields.
+    return (
+        tool.id, tool.adapter, bool(tool.readable), history.format, history.glob,
+        history.compression, history.records_path, history.query,
+        tuple(sorted(history.fields.items())), tuple(sorted(history.role_map.items())),
+        history.timestamp, history.cursor, tuple(history.keep_roles), history.min_parse_rate,
+        history.declared_role_field, history.declared_role_record_type,
+    )
+
+
+def has_bundled_role_schema(tool: ToolRecipe, history: HistoryRecipe) -> bool:
+    if tool.user_recipe or not any(h is history for h in tool.history):
+        return False
+    try:
+        return any(h is history and snapshot == _role_schema_snapshot(tool, history)
+                   for h, snapshot in tool._role_attestations)
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
 def load_catalog(catalog_dir: Path | None = None) -> list[ToolRecipe]:
-    target_dir = catalog_dir or get_default_catalog_dir()
+    package_dir = get_default_catalog_dir().resolve()
+    target_dir = catalog_dir or package_dir
+    bundled_catalog = target_dir.resolve() == package_dir
     if not target_dir.is_dir():
         return []
     recipes: list[ToolRecipe] = []
@@ -344,6 +389,11 @@ def load_catalog(catalog_dir: Path | None = None) -> list[ToolRecipe]:
         if recipe.id in seen_ids:
             raise ValueError(f"Duplicate tool id {recipe.id!r} in {toml_file} and {seen_ids[recipe.id]}")
         seen_ids[recipe.id] = toml_file
+        if (bundled_catalog and toml_file.resolve() == package_dir / toml_file.name
+                and toml_file.stem == recipe.id):
+            recipe._role_attestations = tuple(
+                (h, _role_schema_snapshot(recipe, h)) for h in recipe.history if h.declared_role_field
+            )
         recipes.append(recipe)
     return recipes
 

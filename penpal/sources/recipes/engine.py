@@ -16,11 +16,60 @@ from typing import Any, Iterator, Mapping
 
 from penpal.foundation.project import normalize_project
 from penpal.foundation.sqlite_rules import is_blocked_sqlite
-from penpal.sources.recipes.catalog import HistoryRecipe, ToolRecipe, expand_vars_and_tilde
+from penpal.sources.recipes.catalog import (
+    DECLARED_ROLE_FIELDS, HistoryRecipe, ToolRecipe, expand_vars_and_tilde, has_bundled_role_schema,
+)
 from penpal.sources.types import MAX_INTENT_CHARS, SemanticEvent
+from penpal.store.provenance import ROLES
 from penpal.utils.logging import get_logger
 
 LOGGER = get_logger("sources.recipes.engine")
+
+
+class _RoleObservedRecord(dict):
+    def __init__(self, value: dict[str, Any], unambiguous: bool):
+        super().__init__(value)
+        self.unambiguous = unambiguous
+
+
+def _parse_observed_json(text: str, observe_role: bool) -> tuple[Any, bool | None]:
+    if not observe_role:
+        return json.loads(text), None
+    unambiguous = "\ufffd" not in text
+
+    def object_hook(pairs: list[tuple[str, Any]]) -> dict:
+        nonlocal unambiguous
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                unambiguous = False
+            result[key] = value
+        return result
+
+    def constant(value: str):
+        nonlocal unambiguous
+        unambiguous = False
+        return float(value)
+
+    return json.loads(text, object_pairs_hook=object_hook, parse_constant=constant), unambiguous
+
+
+def _file_role_claim(tool: ToolRecipe, history: HistoryRecipe, record: dict, role: str) -> str | None:
+    path = history.declared_role_field
+    if (not has_bundled_role_schema(tool, history) or history.format not in {"json", "jsonl"}
+            or path not in DECLARED_ROLE_FIELDS or path != history.fields.get("role")
+            or path == history.fields.get("content")
+            or not isinstance(record, _RoleObservedRecord) or not record.unambiguous):
+        return None
+    if history.declared_role_record_type and record.get("type") != history.declared_role_record_type:
+        return None
+    parent = record if "." not in path else get_dot_path(record, "message")
+    raw = get_dot_path(record, path)
+    if type(raw) is not str or raw not in ROLES or role != raw or not isinstance(parent, dict):
+        return None
+    if any(key in obj and obj[key] != raw for obj in (record, parent) for key in ("role", "speaker")):
+        return None
+    return raw
 
 
 def get_dot_path(obj: Any, dot_path: str) -> Any:
@@ -366,7 +415,10 @@ class RecipeEngine:
                 }
 
             # Scan items in this file
-            file_items = self._read_file_items(history, file_path, state, use_record_index)
+            file_items = self._read_file_items(
+                history, file_path, state, use_record_index,
+                observe_role=has_bundled_role_schema(tool, history),
+            )
             prior_rec_idx = int(state.get("record_index", 0)) if use_record_index else 0
             max_consumed_line = int(state.get("line", 0))
 
@@ -407,17 +459,21 @@ class RecipeEngine:
         file_path: Path,
         state: dict[str, Any],
         use_record_index: bool,
+        *,
+        observe_role: bool = False,
     ) -> Iterator[tuple[int, int, dict[str, Any]]]:
         if history.format == "jsonl":
-            yield from self._stream_jsonl(file_path, state, use_record_index)
+            yield from self._stream_jsonl(file_path, state, use_record_index, observe_role=observe_role)
         elif history.format == "json":
-            yield from self._load_json(file_path, history.records_path, state)
+            yield from self._load_json(file_path, history.records_path, state, observe_role=observe_role)
 
     def _stream_jsonl(
         self,
         file_path: Path,
         state: dict[str, Any],
         use_record_index: bool,
+        *,
+        observe_role: bool = False,
     ) -> Iterator[tuple[int, int, dict[str, Any]]]:
         is_zst = file_path.name.endswith(".zst")
         offset = int(state.get("offset", 0))
@@ -440,11 +496,11 @@ class RecipeEngine:
                         if not stripped:
                             continue
                         try:
-                            item = json.loads(stripped.decode("utf-8", errors="replace"))
+                            item, unambiguous = _parse_observed_json(stripped.decode("utf-8", errors="replace"), observe_role)
                         except Exception:
                             item = None
                         if isinstance(item, dict):
-                            yield (current_rec, line_no, item)
+                            yield (current_rec, line_no, _RoleObservedRecord(item, unambiguous) if unambiguous is not None else item)
         else:
             with file_path.open("rb") as handle:
                 handle.seek(offset)
@@ -454,7 +510,7 @@ class RecipeEngine:
                     item = None
                     if text:
                         try:
-                            item = json.loads(text)
+                            item, unambiguous = _parse_observed_json(text, observe_role)
                         except Exception:
                             item = None
                     if not complete and item is None:
@@ -466,13 +522,15 @@ class RecipeEngine:
                     state["offset"] = offset
                     state["line"] = line_no
                     if isinstance(item, dict):
-                        yield (current_rec, line_no, item)
+                        yield (current_rec, line_no, _RoleObservedRecord(item, unambiguous) if unambiguous is not None else item)
 
     def _load_json(
         self,
         file_path: Path,
         records_path: str,
         state: dict[str, Any],
+        *,
+        observe_role: bool = False,
     ) -> Iterator[tuple[int, int, dict[str, Any]]]:
         is_zst = file_path.name.endswith(".zst")
         if is_zst:
@@ -486,7 +544,7 @@ class RecipeEngine:
             text = file_path.read_text(encoding="utf-8", errors="replace")
 
         try:
-            data = json.loads(text)
+            data, unambiguous = _parse_observed_json(text, observe_role)
         except Exception:
             return
 
@@ -497,7 +555,7 @@ class RecipeEngine:
         state["line"] = len(array_obj)
         for idx, item in enumerate(array_obj):
             if isinstance(item, dict):
-                yield (idx, 0, item)
+                yield (idx, 0, _RoleObservedRecord(item, unambiguous) if unambiguous is not None else item)
 
     # ── SQLite format ────────────────────────────────────────────────────────
 
@@ -799,5 +857,6 @@ class RecipeEngine:
             evidence_locator=str(file_path.resolve()),
             evidence_line=record_idx_or_line,
             kind="message",
+            source_declared_role=_file_role_claim(tool, history, record, role),
         )
         return event, is_recognized, False, True
