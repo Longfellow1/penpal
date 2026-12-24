@@ -164,8 +164,45 @@ def _check_memory(guard: MemoryGuard, manager, now_monotonic: float) -> int | No
 _MEMORY_LOG_EVERY = 60  # samples, so about once an hour
 
 
+def _sample_registered_mcp(manager, guard: MemoryGuard) -> None:
+    from penpal.foundation.mcp_census import append_census_sample, sample_registered_mcp
+
+    census = sample_registered_mcp(prune_stale=True)
+    measured = census["measured_footprint_count"]
+    subtotal = census["measured_footprint_bytes"]
+    peak = getattr(manager, "_registered_mcp_peak_bytes", None)
+    if measured:
+        peak = subtotal if peak is None else max(peak, subtotal)
+    manager._registered_mcp_peak_bytes = peak
+    attempts = getattr(manager, "_registered_mcp_sample_attempts", 0) + 1
+    manager._registered_mcp_sample_attempts = attempts
+    census.update({
+        "sample_format_version": 1,
+        "sampled_at_ns": time.time_ns(),
+        "daemon_pid": os.getpid(),
+        "daemon_reported_mb": guard.last_mb,
+        "sample_attempts_since_daemon_start": attempts,
+        "measured_footprint_subtotal_peak_bytes_since_daemon_start": peak,
+        "known_subtotal_margin_to_aggregate_warning_mb": (
+            MCP_MEMORY_WARN_MB - round(subtotal / (1024 * 1024)) if measured else None
+        ),
+    })
+    if not append_census_sample(census):
+        logger.warning("MCP registered census history write unavailable")
+    if attempts % _MEMORY_LOG_EVERY == 1 or (measured and subtotal >= MCP_MEMORY_WARN_MB * 1024 * 1024):
+        logger.info(
+            "MCP census: measured footprint %d/%d, subtotal bytes %s, RSS-only %d, unknown %d, samples %d, peak bytes %s; not all MCP",
+            measured, census["registered_identity_count"], subtotal if measured else "unknown",
+            census["measured_rss_count"], census["unknown_count"], attempts, peak,
+        )
+
+
 def _sample_mcp_memory(manager, guard: MemoryGuard) -> None:
-    """Record how much the `penpal mcp serve` processes hold, and log both figures hourly."""
+    """Record the legacy heuristic and separately sample positively registered MCP leaves."""
+    try:
+        _sample_registered_mcp(manager, guard)
+    except Exception as exc:
+        logger.warning("registered MCP census unavailable: %s", type(exc).__name__)
     try:
         processes, total_mb = mcp_memory()
     except Exception as exc:

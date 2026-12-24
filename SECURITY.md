@@ -20,7 +20,7 @@
 请通过以下方式私密报告：
 
 1. **邮件报告**（推荐）
-   - 发送至：Harland5588@outlook.com
+   - 发送至：harland5588@gmail.com
    - 主题：[Security] Penpal 安全漏洞报告
    
 2. **GitHub Security Advisory**

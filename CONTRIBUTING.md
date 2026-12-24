@@ -200,7 +200,7 @@ sqlite3 ~/.penpal/data.db
 
 - GitHub Issues: 技术问题和 Bug 报告
 - GitHub Discussions: 功能讨论和想法交流
-- Email: Harland5588@outlook.com
+- Email: harland5588@gmail.com
 
 ## 📄 贡献者许可协议（CLA）
 

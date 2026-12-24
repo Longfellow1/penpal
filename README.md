@@ -154,4 +154,4 @@ Apache 2.0，见 [LICENSE](LICENSE)。贡献代码前请阅读 [CLA.md](CLA.md)�
 
 ## 作者
 
-**Harland**，AI Native 产品经理。邮箱：Harland5588@outlook.com
+**Harland**，AI Native 产品经理。邮箱：harland5588@gmail.com
