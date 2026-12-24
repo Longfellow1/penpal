@@ -10,11 +10,12 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+from pathlib import Path
 from dataclasses import dataclass
 from typing import Callable
 
 from penpal.sources.recipes.catalog import (
-    NativeRecipe, NativeStructureRecipe, ToolRecipe, has_bundled_relation_schema, has_bundled_status_schema,
+    HistoryRecipe, NativeRecipe, NativeStructureRecipe, ToolRecipe, has_bundled_relation_schema, has_bundled_status_schema,
 )
 from penpal.sources.recipes.native_status import (
     NativeTerminalStatus,
@@ -25,6 +26,7 @@ from penpal.sources.recipes.native_witness import (
     NativeWitness,
     observe_native_header,
     observe_native_witness,
+    _strict_record,
 )
 
 _MAX_RECORD_BYTES = 262_144
@@ -326,6 +328,66 @@ class NativeSnapshotReader:
         except (OSError, UnicodeError, NativeSnapshotUnknown) as exc:
             self.close()
             raise NativeSnapshotUnknown("unavailable native status snapshot") from exc
+
+
+    def parent_materials(self, path: Path, root: Path):
+        """Conservative whole-file parent view from this actual descriptor.
+
+        All non-header rows must be unique supported parent references with a
+        retained normal material projection. Unsupported rows may hide IDs, so
+        this slice abstains rather than guessing. No tool body collection is added.
+        The trusted caller still owns source approval and capture policy.
+        """
+        from penpal.sources.recipes.engine import RecipeEngine, _RoleObservedRecord
+        try:
+            publication=self.publish()
+            if (type(self._history) is not HistoryRecipe or not has_bundled_relation_schema(self._tool,self._history) or self._witness_header is None
+                    or self._stamp[2]>_MAX_BATCH_BYTES or not self._history.fields.get("message_id")):
+                raise NativeSnapshotUnknown("unsupported parent material snapshot")
+            path=path.resolve();root=root.resolve()
+            if not path.is_relative_to(root):raise NativeSnapshotUnknown("outside source root")
+            st=path.stat()
+            if (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns,st.st_nlink)!=self._stamp:
+                raise NativeSnapshotUnknown("locator is not reader descriptor")
+            witnessed={line.record_number:line.witness for line in publication.witnesses}
+            engine=RecipeEngine();offset=self._header_end;number=1;records={};parents={}
+            while offset<self._stamp[2]:
+                if len(records)>=_MAX_BATCH_RECORDS:raise NativeSnapshotUnknown("parent snapshot exceeds record budget")
+                raw,offset=self._line(offset);number+=1;text=raw.decode("utf-8","strict")
+                w=observe_native_witness(self._tool,self._history,text,header=self._witness_header,file_generation=self._generation)
+                record=_strict_record(text)
+                published=witnessed.get(number)
+                if not published or not w or (published.kind,published.native_record_id,published.declared_link_id)!=(w.kind,w.native_record_id,w.declared_link_id):raise NativeSnapshotUnknown("publication witness mismatch")
+                if w is None or w.kind!="parent_reference" or record is None or w.native_record_id in records:
+                    raise NativeSnapshotUnknown("unknown or ambiguous native parent row")
+                if w.declared_link_id is not None and w.declared_link_id not in records:
+                    raise NativeSnapshotUnknown("unresolved or non-prior parent")
+                # Actual existing recipe normalizer, not supplied arbitrary material.
+                field=self._history.fields["message_id"]
+                from penpal.sources.recipes.native_witness import _path
+                if _path(record,field)!=w.native_record_id:raise NativeSnapshotUnknown("message identity not mapped")
+                ev,_,_,_=engine._evaluate_record(self._tool,self._history,_RoleObservedRecord(record,True),str(path.relative_to(root)),root,path,number)
+                if ev is None or not ev.external_id or ev.evidence_line!=number or ev.evidence_locator!=str(path):
+                    raise NativeSnapshotUnknown("native row not retained as exact material")
+                records[w.native_record_id]=ev
+                if w.declared_link_id is not None:parents[w.native_record_id]=w.declared_link_id
+            self._check_scope()
+            if not has_bundled_relation_schema(self._tool,self._history):raise NativeSnapshotUnknown("schema changed")
+            return records,parents
+        except (OSError,UnicodeError,NativeSnapshotUnknown,ValueError,TypeError,RecursionError) as exc:
+            self.close();raise NativeSnapshotUnknown("unavailable parent material snapshot") from exc
+
+    def current_parent_authority(self,path: Path):
+        """Revalidate descriptor/path/schema; source acquisition authorization remains caller-owned."""
+        if self._authority is None or not self.is_current() or not has_bundled_relation_schema(self._tool,self._history):return None
+        try:
+            st=path.resolve().stat()
+            if (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns,st.st_nlink)!=self._stamp:return None
+        except OSError:return None
+        from penpal.store.native_relations import digest
+        from penpal.sources.recipes.catalog import _role_schema_snapshot
+        return digest([self._stamp,self._header_hash.hex()]),digest(_role_schema_snapshot(self._tool,self._history)),self._scope
+
 
 
 def publish_native_structure(
