@@ -156,4 +156,4 @@ Apache 2.0, see [LICENSE](https://github.com/Longfellow1/penpal/blob/main/LICENS
 
 ## Author
 
-**Harland**, AI-native product manager. Email: Harland5588@outlook.com
+**Harland**, AI-native product manager. Email: harland5588@gmail.com

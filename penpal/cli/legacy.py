@@ -114,6 +114,20 @@ def find_legacy_artifacts(
                 "fix_command": "penpal maintenance clean-legacy",
             })
 
+    # The old root path is not covered by the current logs/ launchd cap. Finding
+    # a file is not proof that no old process still has it open: never auto-delete.
+    old_healthcheck = data_dir / "healthcheck.log"
+    if not data_dir.is_symlink() and not old_healthcheck.is_symlink() and old_healthcheck.is_file():
+        artifacts.append({
+            "kind": "legacy_healthcheck_log",
+            "path": str(old_healthcheck),
+            "why": _why(
+                "旧路径健康检查日志仍存在；当前模板使用 logs/healthcheck.log。请确认未被旧进程使用后归档。",
+                "A healthcheck log remains at the old path; the current template uses logs/healthcheck.log. Verify it is not in use before archiving.",
+            ),
+            "fix_command": f"open {shlex.quote(str(data_dir))}",
+        })
+
     legacy_dir = home / ".keypulse"
     # The marker Penpal leaves after migrating is intentional, not clutter.
     if (legacy_dir.exists() or legacy_dir.is_symlink()) and not _only_migration_marker(legacy_dir):

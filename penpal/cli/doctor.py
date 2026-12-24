@@ -395,12 +395,31 @@ def doctor(plain, json_output, fix):
 
 @main.command(help=T("运行健康检查，写入 ~/.penpal/health.json。", "Run healthcheck and write ~/.penpal/health.json."))
 @click.option("--config", "config_path", default=None)
-def healthcheck(config_path):
+@click.option("--scheduled", is_flag=True, default=False, help="Emit a compact scheduled-run summary.")
+def healthcheck(config_path, scheduled):
     """Run healthcheck."""
     from penpal.health import run_healthcheck
 
     result = run_healthcheck(config_path=config_path)
-    click.echo(json.dumps(result, indent=2, ensure_ascii=False))
+    if scheduled:
+        alerts = result["alerts"]
+        # Alert codes and counts are enough for the periodic launchd transcript;
+        # the complete health report remains the source of detail.
+        codes = sorted({str(alert["code"]) for alert in alerts if "code" in alert})
+        watchdog = result.get("watchdog") or {}
+        summary = {
+            "checked_at": result["checked_at"],
+            "overall": result["overall"],
+            "daemon_state": result["daemon"]["state"],
+            "alerts": len(alerts),
+            "errors": sum(alert["severity"] == "error" for alert in alerts),
+            "alert_codes": codes[:16],
+            "alert_codes_truncated": len(codes) > 16,
+            "watchdog_action": watchdog.get("action"),
+        }
+        click.echo(json.dumps(summary, ensure_ascii=False, separators=(",", ":")))
+    else:
+        click.echo(json.dumps(result, indent=2, ensure_ascii=False))
     if result["overall"] == "alert" and any(alert["severity"] == "error" for alert in result["alerts"]):
         raise SystemExit(1)
 
