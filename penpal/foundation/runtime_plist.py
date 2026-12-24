@@ -75,7 +75,7 @@ def launchd_jobs(
         },
         "com.penpal.healthcheck": {
             "Label": "com.penpal.healthcheck",
-            "ProgramArguments": [str(executable), "healthcheck"],
+            "ProgramArguments": [str(executable), "healthcheck", "--scheduled"],
             "StartInterval": 600,
             "RunAtLoad": True,
             "StandardOutPath": str(logs / HEALTHCHECK_STDOUT_NAME),
