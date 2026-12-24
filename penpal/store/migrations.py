@@ -26,10 +26,11 @@ from penpal.store.migration_v40 import migrate_v40
 from penpal.store.migration_v41 import migrate_v41
 from penpal.store.migration_v42 import migrate_v42
 from penpal.store.migration_v43 import migrate_v43
+from penpal.store.migration_v44 import migrate_v44
 
 LOGGER = logging.getLogger("penpal.store.migrations")
 
-SCHEMA_VERSION = 43
+SCHEMA_VERSION = 44
 
 MIGRATIONS = [
     # v1
@@ -275,6 +276,8 @@ MIGRATIONS = [
     # v42 — scoped context lane index; no historical data enrichment.
     migrate_v42,
     migrate_v43,
+    # v44 — empty native structural relation store and transactional lifecycle invalidation.
+    migrate_v44,
 ]
 
 

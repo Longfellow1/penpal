@@ -165,7 +165,7 @@ def test_v42_backup_restore(tmp_path, monkeypatch):
         conn.commit()
         before = conn.execute("SELECT * FROM raw_events").fetchall()
         migrations.run_migrations(conn)
-        assert conn.execute("SELECT MAX(version) FROM _schema_version").fetchone()[0] == 43
+        assert conn.execute("SELECT MAX(version) FROM _schema_version").fetchone()[0] == migrations.SCHEMA_VERSION
         assert conn.execute("SELECT * FROM raw_events").fetchall() == before
         assert conn.execute("SELECT COUNT(*) FROM judgment_assets").fetchone()[0] == 0
     backups = list_backups(path)
@@ -178,7 +178,7 @@ def test_v42_backup_restore(tmp_path, monkeypatch):
             old.backup(restored)
             assert restored.execute("SELECT MAX(version) FROM _schema_version").fetchone()[0] == 42
             assert restored.execute("SELECT * FROM raw_events").fetchall() == before
-    assert read_schema_version(path) == 43
+    assert read_schema_version(path) == migrations.SCHEMA_VERSION
 
 
 def test_real_stdio_opt_in_create_list(token):

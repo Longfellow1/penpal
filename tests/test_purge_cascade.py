@@ -145,6 +145,9 @@ def test_app_delete_removes_raw_text_fts_evidence_ledgers_docs_and_sessions(seed
         "sessions": 1,  # sess-notes only; sess-mixed still has a Cursor event
         "memories": 0,
         "judgment_assets": 0,
+        "native_relation_partition": 0,
+        "native_relation_member": 0,
+        "native_relation_edge": 0,
     }
     for term in ("zebracorn", "zebraclip", "zebramanual", "zebrawindow"):
         assert _raw_text(term) == 0, term

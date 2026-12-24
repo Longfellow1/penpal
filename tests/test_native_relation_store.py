@@ -8,7 +8,7 @@ from penpal.sources.native_relation_ingest import persist_native_parent_snapshot
 from penpal.sources.sink import persist_semantic_event
 from penpal.store.db import get_conn
 from penpal.store.sync_repo import ensure_source
-from penpal.store.native_relations import create_native_relation_tables,invalidate_relation_evidence
+from penpal.store.native_relations import invalidate_relation_evidence
 from test_native_witness import PI
 pytestmark=pytest.mark.usefixtures('own_db')
 
@@ -17,7 +17,7 @@ def bundle(tmp_path,monkeypatch):
     packaged=tmp_path/'packaged';packaged.mkdir();(packaged/'pi_fixture.toml').write_text(PI.replace('created_at="timestamp"','created_at="timestamp",message_id="id"'))
     monkeypatch.setattr(catalog,'get_default_catalog_dir',lambda:packaged)
     tool=catalog.load_catalog()[0];assert catalog.has_bundled_relation_schema(tool,tool.history[0])
-    root=tmp_path/'native';root.mkdir();c=get_conn();create_native_relation_tables(c);c.commit()
+    root=tmp_path/'native';root.mkdir();c=get_conn();assert counts(c)[-3:]==(0,0,0)
     return tool,root
 
 def make(root,rows=None):
@@ -123,12 +123,12 @@ def test_scoped_current_identity_and_structural_status(bundle):
     assert links(c,child,sources=('git_log',))==links(c,999999,sources=('git_log',))==()
     assert links(c,child,generation='restored')==() and links(c,child,epoch='new-policy')==()
     c.execute("UPDATE raw_events SET content_text='changed without hash update' WHERE id=(SELECT event_id FROM evidence WHERE id=?)",(parent,));c.commit()
-    assert all(x.evidence_id!=parent for x in links(c,child))
+    assert links(c,child)==() and counts(c)[-3:]==(0,0,0)
 
 
 def test_rebucket_hook_and_hidden_endpoint_do_not_resurrect(bundle):
     c=get_conn();assert run(bundle);child,parent=c.execute('select child_id,parent_id from native_relation_edge order by child_id limit 1').fetchone();event=c.execute('select event_id from evidence where id=?',(parent,)).fetchone()[0]
-    c.execute("UPDATE raw_events SET bucket='Private' WHERE id=?",(event,));c.commit();assert all(x.evidence_id!=parent for x in links(c,child));assert links(c,parent)==links(c,999999)==()
+    c.execute("UPDATE raw_events SET bucket='Private' WHERE id=?",(event,));c.commit();assert links(c,child)==() and counts(c)[-3:]==(0,0,0);assert links(c,parent)==links(c,999999)==()
     c.execute('BEGIN IMMEDIATE');invalidate_relation_evidence(c,event_ids=(event,));c.execute("UPDATE raw_events SET bucket='Work' WHERE id=?",(event,));c.commit();assert links(c,child)==() and counts(c)[-3:]==(0,0,0)
 
 
@@ -209,3 +209,84 @@ def test_private_storage_defense_rejects_forged_cycle(bundle):
     with pytest.raises(ValueError,match="non-prior"):
         store._store_parent_partition(c,source_id=p["source_id"],file_digest="forged",snapshot_digest="fake",capability_digest="fake",source_partition_digest="fake",recovery_generation="restore-1",policy_epoch="policy-1",bucket="Work",members=members,parents={"a":"b","b":"a"})
     assert counts(c)==pre;c.rollback()
+
+
+@pytest.mark.parametrize("mutation",[
+    "DELETE FROM evidence WHERE id=:eid",
+    "DELETE FROM raw_events WHERE id=:rid",
+    "DELETE FROM sources WHERE id=:sid",
+    "UPDATE raw_events SET bucket='Private' WHERE id=:rid",
+    "UPDATE raw_events SET source_id=NULL WHERE id=:rid",
+    "UPDATE raw_events SET source='git_log' WHERE id=:rid",
+    "UPDATE raw_events SET external_id='new' WHERE id=:rid",
+    "UPDATE raw_events SET content_hash='new' WHERE id=:rid",
+    "UPDATE raw_events SET session_id='other' WHERE id=:rid",
+    "UPDATE evidence SET event_id=:other WHERE id=:eid",
+    "UPDATE evidence SET locator='synthetic://new' WHERE id=:eid",
+    "UPDATE evidence SET offset_or_line=999 WHERE id=:eid",
+    "UPDATE evidence SET available=0 WHERE id=:eid",
+    "UPDATE sources SET locator='synthetic://new' WHERE id=:sid",
+    "UPDATE sources SET enabled=0 WHERE id=:sid",
+])
+def test_migrated_direct_lifecycle_triggers_fk_off_atomic(bundle,mutation):
+    c=get_conn();assert run(bundle);before=counts(c)
+    c.execute("PRAGMA foreign_keys=OFF");c.execute("PRAGMA recursive_triggers=OFF")
+    assert c.execute("PRAGMA foreign_keys").fetchone()[0]==c.execute("PRAGMA recursive_triggers").fetchone()[0]==0
+    rid,eid=c.execute("select event_id,evidence_id from native_relation_member order by event_id limit 1").fetchone()
+    other=c.execute("select event_id from native_relation_member where event_id!=? limit 1",(rid,)).fetchone()[0]
+    sid=c.execute("select source_id from native_relation_partition").fetchone()[0]
+    values=dict(eid=eid,rid=rid,sid=sid,other=other)
+    c.execute("BEGIN IMMEDIATE");c.execute(mutation,values);assert counts(c)[-3:]==(0,0,0);c.rollback();assert counts(c)==before
+    c.execute("BEGIN IMMEDIATE");c.execute(mutation,values);c.commit();assert counts(c)[-3:]==(0,0,0)
+
+
+@pytest.mark.parametrize("table,id_column",[("sources","source_id"),("evidence","evidence_id")])
+def test_explicit_id_replace_does_not_depend_on_recursive_delete(bundle,table,id_column):
+    c=get_conn();assert run(bundle);c.execute("PRAGMA foreign_keys=OFF");c.execute("PRAGMA recursive_triggers=OFF")
+    relation="native_relation_partition" if table=="sources" else "native_relation_member"
+    ident=c.execute(f"select {id_column} from {relation} limit 1").fetchone()[0]
+    row=c.execute(f"select * from {table} where id=?",(ident,)).fetchone()
+    columns=','.join(row.keys());params=','.join('?' for _ in row)
+    c.execute(f"insert or replace into {table} ({columns}) values ({params})",tuple(row));c.commit()
+    assert counts(c)[-3:]==(0,0,0)
+
+
+def test_noop_and_ordinary_source_revisit_preserve_proof(bundle):
+    c=get_conn();assert run(bundle);before=counts(c)
+    sid=c.execute("select source_id from native_relation_partition").fetchone()[0]
+    assert ensure_source('ai_tools',str(bundle[1].resolve()))==sid
+    c.execute("update raw_events set bucket=bucket, content_text=content_text")
+    c.execute("update evidence set available=available")
+    c.execute("update sources set last_sync='changed',health='ok'");c.commit()
+    assert counts(c)==before
+
+
+def test_purge_partial_partition_dry_run_counts_and_preserves_other_partition(bundle):
+    from penpal.store.repository import purge_raw_events
+    c=get_conn();root=bundle[1]
+    rows=[msg('a',None),msg('b','a'),msg('c','b')];rows[0]['timestamp']='2020-01-02T00:00:00Z'
+    p=make(root,rows);first=run(bundle,p);assert first
+    second_file=root/'second.jsonl';second_file.write_text(''.join(json.dumps(x)+'\n' for x in [{"type":"session","id":"s2"},msg('d',None),msg('e','d')]))
+    second=run(bundle,second_file);assert second and first!=second
+    before=counts(c);source='ai_tools';ts=c.execute("SELECT ts_start FROM raw_events WHERE content_text='synthetic a'").fetchone()[0]
+    c.execute('PRAGMA foreign_keys=OFF');c.execute('PRAGMA recursive_triggers=OFF')
+    kwargs=dict(since=ts,until=ts,source=source)
+    dry=purge_raw_events(**kwargs,dry_run=True)
+    assert (dry['raw_events'],dry['native_relation_partition'],dry['native_relation_member'],dry['native_relation_edge'])==(1,1,3,2)
+    assert counts(c)==before
+    actual=purge_raw_events(**kwargs);assert actual==dry
+    assert counts(c)[-3:]==(1,2,1) and c.execute('select partition_id from native_relation_partition').fetchone()[0]==second
+
+
+def test_real_cli_purge_cleans_relation_partition(bundle,tmp_path):
+    c=get_conn();rows=[msg('a',None),msg('b','a')];rows=[{**x,'timestamp':'2020-01-02T00:00:00Z'} for x in rows]
+    assert run(bundle,make(bundle[1],rows));home=tmp_path/'cli-home';home.mkdir();data=home/'.penpal';data.mkdir();db=data/'penpal.db'
+    with sqlite3.connect(db) as dest:c.backup(dest)
+    env={**os.environ,'HOME':str(home),'PENPAL_ISOLATED':'1','PYTHONPATH':str(Path(__file__).resolve().parents[1])}
+    command=[sys.executable,'-c','from penpal.cli import main; main()','purge','--source','ai_tools']
+    dry=subprocess.run(command+['--dry-run'],env=env,capture_output=True,text=True,timeout=20)
+    assert dry.returncode==0 and 'native_relation_partition: 1' in dry.stdout,dry.stderr+dry.stdout
+    with sqlite3.connect(db) as check:assert counts(check)[-3:]==(1,2,1)
+    actual=subprocess.run(command+['--confirm'],env=env,capture_output=True,text=True,timeout=20)
+    assert actual.returncode==0 and 'native_relation_partition: 1' in actual.stdout,actual.stderr+actual.stdout
+    with sqlite3.connect(db) as check:assert counts(check)[-3:]==(0,0,0)

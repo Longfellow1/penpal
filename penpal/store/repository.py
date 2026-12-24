@@ -251,6 +251,8 @@ def purge_raw_events(
       * mcp_returned_results  rows for a deleted event or evidence id
       * mcp_feedback          rows for a deleted event or evidence id (their note / query text goes too)
       * search_docs           clipboard / manual docs whose ref_id is a deleted event id
+      * native_relation_*      entire affected structural partition, even when other members survive
+                              (transactional triggers; no dangling or partially verified graph)
       * sessions              sessions whose events were all deleted are removed; a session that keeps
                               other events is rebuilt from what is left (count, title) and its summary
                               cleared, so no deleted text survives in it
@@ -329,6 +331,16 @@ def purge_raw_events(
         counts["judgment_assets"] = conn.execute(
             "SELECT COUNT(*) FROM judgment_assets WHERE event_id IN (SELECT id FROM purge_event_ids)"
         ).fetchone()[0]
+        # Scope is the whole affected proof, not just selected members. Report
+        # exactly what the mutation triggers will remove, including dry-runs.
+        affected_relations = ("SELECT partition_id FROM native_relation_member "
+                              "WHERE event_id IN (SELECT id FROM purge_event_ids) UNION "
+                              "SELECT partition_id FROM native_relation_member "
+                              "WHERE evidence_id IN (SELECT id FROM purge_evidence_ids)")
+        for relation_table in ("native_relation_partition", "native_relation_member", "native_relation_edge"):
+            counts[relation_table] = conn.execute(
+                f"SELECT COUNT(*) FROM {relation_table} WHERE partition_id IN ({affected_relations})"
+            ).fetchone()[0]
         if dry_run:
             conn.execute("ROLLBACK")
             return counts

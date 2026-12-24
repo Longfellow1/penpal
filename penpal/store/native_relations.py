@@ -1,4 +1,4 @@
-"""Dormant durable structural relation contract; no migration or runtime registration.
+"""Durable structural relation contract; no runtime registration or source opt-in.
 
 Only the trusted source ingestion transaction may call the private writer.
 No caller-facing material/edge admission API exists; Python privacy is an internal
@@ -32,7 +32,7 @@ class RelationMaterial:
 
 
 def create_native_relation_tables(conn: sqlite3.Connection) -> None:
-    """Proposed DDL, invoked only by isolated tests until a reviewed migration exists."""
+    """Create empty tables inside the callable version migration; no backfill."""
     statements = (
         "CREATE TABLE native_relation_partition(partition_id TEXT PRIMARY KEY,source_id INTEGER NOT NULL,file_digest TEXT NOT NULL,snapshot_digest TEXT NOT NULL,capability_digest TEXT NOT NULL,source_partition_digest TEXT NOT NULL,recovery_generation TEXT NOT NULL,policy_epoch TEXT NOT NULL,bucket TEXT NOT NULL)",
         "CREATE UNIQUE INDEX native_relation_current_file ON native_relation_partition(source_id,file_digest)",
