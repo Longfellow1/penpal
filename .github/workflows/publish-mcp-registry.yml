@@ -72,7 +72,7 @@ jobs:
           asset="mcp-publisher_linux_amd64.tar.gz"
           curl --fail --silent --show-error --location --retry 2 --max-time 90 "$base/$asset" -o "$asset"
           curl --fail --silent --show-error --location --retry 2 --max-time 90 "$base/$asset.sigstore.json" -o "$asset.sigstore.json"
-          printf '%s  %s\n' 19c312e8ca959461cdcd66dd64439a0cbfba0ad546faf9ab2b69d66955821 "$asset" | sha256sum -c -
+          printf '%s  %s\n' 19c312e8ca959461cdcd66dd64439a0cbfba0ba0ad546faf9ab2b69d66955821 "$asset" | sha256sum -c -
           cosign verify-blob --bundle "$asset.sigstore.json" \
             --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
             --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/v1.8.41" "$asset"
