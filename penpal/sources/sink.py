@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 import threading
 import time
 from concurrent.futures import ALL_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -75,37 +76,69 @@ class SourceWritesBlocked(RuntimeError):
     """The source was paused or switched off while its events were being stored (review M5)."""
 
 
-def persist_semantic_event(
-    event: SemanticEvent, *, async_named_entities: bool = True, raise_when_blocked: bool = False
-) -> int:
-    if not source_writes_allowed(event.source):  # paused or switched off (#28)
-        if raise_when_blocked:
-            # Scans and imports must not commit a cursor past events that were never stored.
-            raise SourceWritesBlocked(event.source)
-        return 0
+def _source_write_permitted(
+    event: SemanticEvent, raise_when_blocked: bool, *, conn: sqlite3.Connection | None = None
+) -> bool:
+    if source_writes_allowed(event.source, conn=conn):  # paused or switched off (#28)
+        return True
+    if raise_when_blocked:
+        # Scans and imports must not commit a cursor past events that were never stored.
+        raise SourceWritesBlocked(event.source)
+    return False
+
+
+def persist_semantic_event_material(
+    event: SemanticEvent, *, conn: sqlite3.Connection, raise_when_blocked: bool = False
+) -> tuple[int, SemanticEvent | None]:
+    """Persist source, event and evidence in an existing caller-owned transaction.
+
+    Returns the row ID and the redacted event for optional post-commit backfill.
+    Never commits, rolls back or dispatches backfill; the caller owns all three.
+    This is material persistence only, not source or relation attestation.
+    """
+    if not _source_write_permitted(event, raise_when_blocked, conn=conn):
+        return 0, None
+    if not conn.in_transaction:
+        raise RuntimeError("material persistence requires an active caller-owned transaction")
     event = redact_event(event)
     source_id = None
     if event.external_id or event.source_locator:
-        source_id = ensure_source(event.source, event.source_locator or event.source)
+        source_id = ensure_source(
+            event.source, event.source_locator or event.source, conn=conn, commit=False
+        )
     raw_event = semantic_event_to_raw_event(event, include_named_entities=False, source_id=source_id)
-    conn = get_conn()
-    try:
-        row_id = insert_raw_event(raw_event, conn=conn, commit=False)
-        if row_id > 0 and event.evidence_locator:
-            add_evidence(
-                row_id,
-                event.evidence_locator,
-                event.evidence_line,
-                hashlib.sha256((event.intent or "").encode("utf-8")).hexdigest(),
-                conn=conn,
-                commit=False,
-            )
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
+    row_id = insert_raw_event(raw_event, conn=conn, commit=False)
+    if row_id > 0 and event.evidence_locator:
+        add_evidence(
+            row_id,
+            event.evidence_locator,
+            event.evidence_line,
+            hashlib.sha256((event.intent or "").encode("utf-8")).hexdigest(),
+            conn=conn,
+            commit=False,
+        )
+    return row_id, event
 
-    if row_id > 0:
+
+def persist_semantic_event(
+    event: SemanticEvent, *, async_named_entities: bool = True, raise_when_blocked: bool = False
+) -> int:
+    # Preserve the blocked path even when no database is open. The material helper
+    # also checks the switch for callers who manage their own transaction.
+    if not _source_write_permitted(event, raise_when_blocked):
+        return 0
+    conn = get_conn()
+    if conn.in_transaction:
+        raise RuntimeError("persist_semantic_event cannot own an already-active transaction")
+    with conn:
+        # Reserve the writer before reading policy in the transaction: a deferred
+        # read-to-write upgrade can fail with SQLITE_BUSY_SNAPSHOT during backfill.
+        conn.execute("BEGIN IMMEDIATE")
+        row_id, event = persist_semantic_event_material(
+            event, conn=conn, raise_when_blocked=raise_when_blocked
+        )
+
+    if row_id > 0 and event is not None:
         if async_named_entities:
             _submit_named_entity_backfill(row_id, event)
         else:

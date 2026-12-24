@@ -343,11 +343,11 @@ def test_a_pause_in_the_middle_of_a_scan_fails_the_round_and_keeps_the_cursor(is
 
     def pausing_persist(event, **kwargs):
         if len(stored) == 2:
-            monkeypatch.setattr("penpal.sources.sink.source_writes_allowed", lambda name: False)
+            monkeypatch.setattr("penpal.sources.sink.source_writes_allowed", lambda name, **_kwargs: False)
         stored.append(1)
         return real_persist(event, **kwargs)
 
-    monkeypatch.setattr("penpal.sources.sink.source_writes_allowed", lambda name: True)
+    monkeypatch.setattr("penpal.sources.sink.source_writes_allowed", lambda name, **_kwargs: True)
     monkeypatch.setattr(registry, "source_writes_allowed", lambda name: True, raising=False)
     monkeypatch.setattr(registry, "persist_semantic_event", pausing_persist)
     failures: set[str] = set()
@@ -374,7 +374,7 @@ def test_an_import_that_cannot_read_its_database_reports_a_read_failure(isolated
 def test_persist_refuses_loudly_when_asked_while_writes_are_paused(monkeypatch) -> None:
     from penpal.sources import sink
 
-    monkeypatch.setattr("penpal.sources.sink.source_writes_allowed", lambda name: False)
+    monkeypatch.setattr("penpal.sources.sink.source_writes_allowed", lambda name, **_kwargs: False)
 
     assert sink.persist_semantic_event(_event("claude_code", 1)) == 0  # old callers unchanged
     with pytest.raises(sink.SourceWritesBlocked):
@@ -394,7 +394,7 @@ def _zsh(path: Path, *lines: bytes) -> None:
 def zsh_db(monkeypatch, tmp_path: Path):
     from penpal.store.db import init_db
 
-    monkeypatch.setattr("penpal.sources.sink.source_writes_allowed", lambda name: True)
+    monkeypatch.setattr("penpal.sources.sink.source_writes_allowed", lambda name, **_kwargs: True)
     init_db(tmp_path / "penpal.db")
 
 

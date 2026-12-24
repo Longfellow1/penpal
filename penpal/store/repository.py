@@ -463,8 +463,9 @@ def set_state(key: str, value: str):
     conn.commit()
 
 
-def get_state(key: str) -> Optional[str]:
-    conn = get_conn()
+def get_state(key: str, *, conn: Optional[sqlite3.Connection] = None) -> Optional[str]:
+    if conn is None:
+        conn = get_conn()
     row = conn.execute("SELECT value FROM app_state WHERE key=?", (key,)).fetchone()
     return row[0] if row else None
 
