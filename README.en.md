@@ -98,7 +98,7 @@ The daemon alone writes the rotating `penpal.log` (5 MiB with up to 3 backups). 
 | `get_evidence` | Open the original source of a result |
 | `rate_result` | Rate a result to improve ranking |
 
-Read-only: the AI can't write or change memory (`rate_result` only stores a rating locally). Whatever is returned enters that AI's conversation and may be sent to its cloud service. Grants are scoped by category (Work / Personal / Private / Financial). `penpal mcp audit` shows who queried when and how many results came back; query text is not logged.
+Read-only by default: automatic connections do not grant memory-write access. Only an explicit user-approved write grant (e.g. `penpal connect --auto --allow-write`) permits `commit_memory` and `update_memory`. `rate_result` stores a rating locally. Penpal keeps its database on the Mac; authorized returned content enters the AI host's conversation and may be sent to that host's cloud model provider. Grants are scoped by category (Work / Personal / Private / Financial). `penpal mcp audit` reports the client, query time and result count, not the query content.
 
 Note: Work includes every conversation in Claude Code and Codex, including private projects. Run `penpal rules projects` to see imported projects and their current buckets. To move a project to Personal, use its project folder name with `penpal rules add --scope project --value <project-folder> --bucket Personal`, then run `penpal rules rebucket` to update stored events.
 
@@ -140,7 +140,7 @@ Website blocking covers the host and its subdomains. After a change, run `penpal
 
 ## Where it stands
 
-- **Recall accuracy**: the author built a 50-question eval on real data from their own Mac; about a third of the questions give only partial clues. Answered by an independent model and graded automatically, it averaged 46.7 correct over three runs (93%), with 0 out-of-scope returns. The eval set contains personal data and is not published.
+- **Recall evaluation**: real-data evaluations are used for version regression; historical private-dataset scores are not a recall guarantee for this release.
 - **Works today**: capture, import, first-use onboarding, redaction, per-category grants, exclusion list, search, sources, deletion, pause and source toggles, failure alerts without a UI; plus an optional menu-bar app (`penpal app install`).
 - **Not there yet**:
   - Keyboard snippets are reliable only for English; capturing committed text from Chinese input methods is still experimental.
