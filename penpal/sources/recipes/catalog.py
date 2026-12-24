@@ -52,6 +52,7 @@ _ALLOWED_HISTORY_KEYS = {
     "min_parse_rate",
     "declared_role_field",
     "declared_role_record_type",
+    "native_witness_rules",
 }
 _ALLOWED_FIELDS_KEYS = {
     "message_id",
@@ -78,6 +79,61 @@ class DetectConfig:
     any: list[DetectRule] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class NativeWitnessRule:
+    """Declared native structure, not task identity or an execution receipt."""
+
+    kind: str
+    record_id_path: str
+    link_path: str
+    record_type_path: str
+    record_type: str
+    envelope_type: str
+    header_type: str
+    header_id_path: str
+
+
+def _parse_native_rules(value: Any) -> tuple[NativeWitnessRule, ...]:
+    if type(value) is not list or len(value) > 4:
+        raise ValueError("native_witness_rules must be a list of at most four explicit rules")
+    keys = {"kind", "record_id_path", "link_path", "record_type_path", "record_type",
+            "envelope_type", "header_type", "header_id_path"}
+    out = []
+    for rule in value:
+        if type(rule) is not dict or set(rule) != keys or any(type(v) is not str or len(v) > 128 for v in rule.values()):
+            raise ValueError("fixed rule shape required")
+        if rule["kind"] not in {"parent_reference", "call_endpoint", "result_endpoint"}:
+            raise ValueError("unsupported structural relation")
+        for field_name in ("record_id_path", "link_path", "header_id_path"):
+            parts = rule[field_name].split(".")
+            if not 1 <= len(parts) <= 3 or any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", p) for p in parts):
+                raise ValueError("bounded literal ID paths only")
+            if any(p in {"content", "text", "metadata", "arguments", "output", "actor", "role", "speaker"} for p in parts):
+                raise ValueError("non-structural fields")
+            if parts[-1] not in {"id", "parentId", "call_id", "toolCallId"}:
+                raise ValueError("unsupported structural ID field")
+        allowed_links = {"parentId"} if rule["kind"] == "parent_reference" else {"call_id", "toolCallId"}
+        if (rule["record_id_path"].split(".")[-1] != "id"
+                or rule["header_id_path"].split(".")[-1] != "id"
+                or rule["link_path"].split(".")[-1] not in allowed_links
+                or rule["record_id_path"] == rule["link_path"]
+                or rule["record_type_path"] not in {"type", "payload.type"}):
+            raise ValueError("record identity and relation key must differ")
+        if any(not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", rule[k]) for k in ("record_type", "header_type")):
+            raise ValueError("literal discriminator required")
+        if rule["envelope_type"] and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", rule["envelope_type"]):
+            raise ValueError("literal envelope discriminator required")
+        n = NativeWitnessRule(**rule)
+        if n in out:
+            raise ValueError("duplicate rule")
+        out.append(n)
+    if len({(r.header_type, r.header_id_path) for r in out}) > 1:
+        raise ValueError("all rules must use one native header schema")
+    if len({(r.envelope_type, r.record_type_path, r.record_type) for r in out}) != len(out):
+        raise ValueError("ambiguous structural discriminator")
+    return tuple(out)
+
+
 @dataclass
 class HistoryRecipe:
     format: str
@@ -93,6 +149,7 @@ class HistoryRecipe:
     min_parse_rate: float = 0.9
     declared_role_field: str = ""
     declared_role_record_type: str = ""
+    native_witness_rules: tuple[NativeWitnessRule, ...] = ()
 
 
 @dataclass
@@ -275,6 +332,9 @@ def parse_recipe_dict(data: dict[str, Any], origin: str = "<memory>") -> ToolRec
                         not declared_role_field or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", declared_role_record_type)))):
                 raise ValueError(f"{origin}: history[{idx}].declared_role_record_type requires a literal file role schema")
 
+            native_witness_rules = _parse_native_rules(h.get("native_witness_rules", []))
+            if native_witness_rules and fmt != "jsonl":
+                raise ValueError("native witness header requires a JSONL record stream")
             role_map = h.get("role_map", {})
             if not isinstance(role_map, dict):
                 raise ValueError(f"{origin}: history[{idx}].role_map must be a table")
@@ -310,6 +370,7 @@ def parse_recipe_dict(data: dict[str, Any], origin: str = "<memory>") -> ToolRec
                     min_parse_rate=min_parse_rate,
                     declared_role_field=declared_role_field,
                     declared_role_record_type=declared_role_record_type,
+                    native_witness_rules=native_witness_rules,
                 )
             )
 
@@ -363,10 +424,12 @@ def _role_schema_snapshot(tool: ToolRecipe, history: HistoryRecipe) -> tuple:
         tuple(sorted(history.fields.items())), tuple(sorted(history.role_map.items())),
         history.timestamp, history.cursor, tuple(history.keep_roles), history.min_parse_rate,
         history.declared_role_field, history.declared_role_record_type,
+        tuple((r.kind, r.record_id_path, r.link_path, r.record_type_path, r.record_type,
+               r.envelope_type, r.header_type, r.header_id_path) for r in history.native_witness_rules),
     )
 
 
-def has_bundled_role_schema(tool: ToolRecipe, history: HistoryRecipe) -> bool:
+def _has_bundled_schema(tool: ToolRecipe, history: HistoryRecipe) -> bool:
     if tool.user_recipe or not any(h is history for h in tool.history):
         return False
     try:
@@ -374,6 +437,14 @@ def has_bundled_role_schema(tool: ToolRecipe, history: HistoryRecipe) -> bool:
                    for h, snapshot in tool._role_attestations)
     except (AttributeError, TypeError, ValueError):
         return False
+
+
+def has_bundled_role_schema(tool: ToolRecipe, history: HistoryRecipe) -> bool:
+    return bool(history.declared_role_field) and _has_bundled_schema(tool, history)
+
+
+def has_bundled_relation_schema(tool: ToolRecipe, history: HistoryRecipe) -> bool:
+    return bool(history.native_witness_rules) and _has_bundled_schema(tool, history)
 
 
 def load_catalog(catalog_dir: Path | None = None) -> list[ToolRecipe]:
@@ -392,7 +463,7 @@ def load_catalog(catalog_dir: Path | None = None) -> list[ToolRecipe]:
         if (bundled_catalog and toml_file.resolve() == package_dir / toml_file.name
                 and toml_file.stem == recipe.id):
             recipe._role_attestations = tuple(
-                (h, _role_schema_snapshot(recipe, h)) for h in recipe.history if h.declared_role_field
+                (h, _role_schema_snapshot(recipe, h)) for h in recipe.history if h.declared_role_field or h.native_witness_rules
             )
         recipes.append(recipe)
     return recipes
