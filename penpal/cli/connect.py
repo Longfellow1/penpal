@@ -24,7 +24,7 @@ from penpal.mcp.connect import auto_connect, disconnect_all, disconnect_tool, li
     "--allow-write",
     is_flag=True,
     default=False,
-    help="同时允许这些 AI 写入记忆（commit_memory 等）；默认只读",
+    help="允许所有检测到的接入 AI 写入记忆（commit_memory 等）；新接入默认只读",
 )
 def connect_cmd(auto: bool, list_mode: bool, dry_run: bool, allow_write: bool) -> None:
     """Connect AI tools to Penpal MCP or list statuses."""
@@ -100,7 +100,7 @@ def connect_cmd(auto: bool, list_mode: bool, dry_run: bool, allow_write: bool) -
             console.print(WRITE_HINT)
 
 
-WRITE_HINT = "只读的 AI 能查记忆但不能写；要让它们也能记东西，运行 `penpal connect --auto --allow-write`。"
+WRITE_HINT = "只读的 AI 能查记忆但不能写。若你明确希望所有检测到的接入 AI 获得写权限，可自行运行 `penpal connect --auto --allow-write`；不要仅为一个 AI 的权限拒绝而批量放开。"
 
 
 def permission_label(operations) -> str:

@@ -5,7 +5,7 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [0.5.0] - 2026-12-15
+## [0.5.0] - Unreleased
 
 完整说明见 `docs/releases/v0.5.0.md`。
 
@@ -13,13 +13,16 @@
 
 - 采集：自动读取另外 8 个 AI 工具的本地对话（Antigravity、Cursor、WorkBuddy、Kiro、OpenCode、Hermes、Pi、Cline），也能读 Codex 压缩存档的旧会话；`penpal sources coverage` 按工具显示磁盘上和已入库的会话数（#167）。
 - 接入：安装时自动把 Penpal 接入本机已装、支持 MCP 的 AI 工具，`penpal disconnect --all` 一键撤销；同时写一份技能说明，教 AI 会话开始时取回要点、结束时写记忆（#178、#189）。
-- 记忆：AI 工具可以通过 `commit_memory` / `update_memory` 写入提炼后的记忆；`search_context` 先返回命中的记忆、再返回原始记录；`penpal memory list/delete/confirm` 管理记忆，`penpal purge` 删除记录时连带删除由它提炼的记忆（#177、#181、#183）。
+- 记忆：获得显式写入授权的 AI 工具可以通过 `commit_memory` / `update_memory` 写入提炼后的记忆；`search_context` 将命中的记忆与原始记录按关键词覆盖度排序，匹配的用户确认记忆保留首位；`penpal memory list/delete/confirm` 管理记忆，`penpal purge` 删除记录时连带删除由它提炼的记忆（#177、#181、#183）。
+- MCP：`get_event_stats` 按授权范围、时间和来源统计可搜索的已存储记录，可按来源、事件类型、UTC 日期或脱敏文本长度分组；超限不返回部分总数，并非采集完整性或本人输入统计（#230）。
+- MCP：`get_evidence` 区分已存储副本与当前出处状态；`search_context` / `get_timeline` 增加授权索引观测与来源探测状态，索引跨度不代表连续采集（#231）。
+- MCP：实验性 `validate_judgment_draft` 校验客户端提供的单条可见脱敏证据锚点，`get_judgment_lineage` 回读该客户端的已知决策记忆及显式声明证据组/修订关系（#236）；均不写记忆、不判断作者身份或解释真伪，不自动发现跨源事件或完整修订链，不宣称召回率提升（自动索引与聚合仍属 #225）。
 - 导入：`penpal import memmy` 只导入 Memmy 里已提炼过的记忆和技能，标题可读（#181、#184、#185、#186）。
 - 数据源：内置清单外的 AI 工具，AI 可以提交读取配方，用户用 `penpal sources approve` 确认后才启用（#179、#188）。
 - 菜单栏 HUD：崩溃或卡住时一分钟内自动重开；`penpal doctor --fix` 能修的直接修；面板支持中英文切换；被刘海挡住图标时给出提示（#166、#170、#190）。
 - 分区：用户批准读取的 App 数据库，记录按该 App 归入对应分区（工作、财务、私密或个人），默认授权就能读到（#203）。
-- 打包：`pip install penpal-mcp` / `uvx penpal-mcp` 有了 `penpal-mcp` 命令（等同 `penpal mcp serve`），MCP Registry 可以按包名启动。仓库新增 `server.json`，版本精确锁定到这次发布。
-- 打包：PyPI 页面有完整说明、Apache-2.0 许可和 macOS 分类；在 Mac 上直接 `pip install penpal-mcp` 就会带上采集需要的 pyobjc。
+- 打包：`pip install penpal-mcp` / `uvx penpal-mcp` 有了 `penpal-mcp` 命令（等同 `penpal mcp serve`），正式发布后 MCP Registry 可按包名启动。仓库新增 `server.json`，版本精确锁定到这次发布。
+- 打包：PyPI 包元数据已准备、Apache-2.0 许可和 macOS 分类；在 Mac 上直接 `pip install penpal-mcp` 就会带上采集需要的 pyobjc。
 - CI：每个 PR 都会构建 sdist/wheel、跑 `twine check --strict`、校验 `server.json`（顶层版本和 penpal-mcp 包版本都要等于代码版本），并用非可编辑方式安装后启动 `penpal-mcp --help`（#208）。
 - CI：升级演练加上"0.4.1 还用着 `~/.keypulse` 配置和 `keypulse.db`"的场景；发版后的干净安装会等 tap 更新到本次版本再核对装到的版本号（#208）。
 - CI：测试和导入检查只在 PR 和 main 上跑，分支推送不再重复跑一遍，同一个失败不会报两次（#210）。
@@ -29,7 +32,7 @@
 ### 安全
 
 - AI 写的"操作步骤"类记忆需要用户确认后，其他 AI 工具才看得到；每个 AI 只能修改、撤销自己写的记忆（#188）。
-- 从 AI 对话、git、笔记、浏览器导入的文字和实时采集一样打码；通过 MCP 返回的所有文字都经过打码，并标明是采集内容、不是指令（#189）。
+- 从 AI 对话、git、笔记、浏览器导入的文字和实时采集一样打码；MCP 返回内容经现有脱敏规则处理并标明采集内容、不是指令；本地保留数据库不意味着客户端不会将获准返回的内容发送给云端模型（#189）。
 - 数据目录 `~/.penpal` 只允许本人读写（700/600）；升级备份只保留最近 2 份，`penpal purge` 会一并删除（#187）。
 - 实时采集只打码私钥的第一行，私钥正文会入库。现在 PEM、OpenSSH、PGP 私钥整块打码；升级时已存的残留正文一并清掉。
 - 从密码管理器复制的密码会进剪贴板记录。现在带"隐藏"标记的复制一律不读；Apple「密码」、1Password、KeePassXC、Proton Pass 等密码管理器不论配置如何都不采集。
@@ -49,8 +52,7 @@
 
 - 数据库被短暂锁住时自动重试几次再写；重试后仍写不进去时，HUD、`penpal doctor` 和 MCP 都会显示"存储出错"和未保存条数；健康检查本身出错时显示"状态未知"而不是"一切正常"（#187）。
 - 多个进程不再同时升级数据库；遇到更新版本的数据库时提示升级 Penpal，不再反复重启（#187）。
-- KeyPulse 改名：几个进程在升级后同时启动时，可能在改名的瞬间新建一个空的 `keypulse.db`，之后的记录写进空库。现在新旧库名共用一把锁，旧名只按已存在的文件打开，绝不新建（#207）。
-- KeyPulse 改名：后台服务或 AI 工具里的 Penpal 开着时 `keypulse.db` 改不了名，每个命令都会打印"rename deferred"警告。现在把 `keypulse.db` 作为长期支持的文件名，不再警告，以后的版本也不删（#207）。
+- 数据库权威路径（#207、#234）：已有唯一的 `keypulse.db` 或 `penpal.db` 保留原名，不再自动迁移文件名。两种库名同时存在、符号链接或非普通文件时拒绝打开并显示冲突诊断，启动、后台服务、MCP、健康检查和 HUD 不自动挑选库。迁移锁内核验路径与文件身份，避免部分路径变化后误创建新库；不承诺识别同 inode 覆盖或所有外部并发变化。只有不存在两种库名的新安装才按默认名 `penpal.db` 初始化。
 - KeyPulse 改名：0.4 配置里 `db_path`/`log_path` 指向 `~/.keypulse` 的（单引号、双引号都算），会打开一个空库。现在读取时映射到 `~/.penpal`，并一次性改写配置、留 `config.toml.bak-pre-0.5` 备份（#207）。
 - KeyPulse 改名：`~/.keypulse` 里只有空文件时不再拦住全新安装；`install.sh` 也会在未搬迁时停下给出步骤；停下时的搬迁步骤补全（停掉全部 5 个旧服务、确认进程退出、先备份、重新安装服务）（#207）。
 - 旧名字的升级备份 `keypulse.db.v*.bak` 计入"只留 2 份"，`penpal purge` 一并删除（#207）。
@@ -74,10 +76,10 @@
 
 ### 升级须知
 
-- 数据库升级到 v40（打码规则 v38、按 App 分区 v39、KeyPulse 写法改名 v40）：已存的文字按新规则重新打码一次，数据量大时首次启动会多花几秒；升级前会自动留一份备份。升级后旧版本会停下等待，不会改动新数据库。
+- 数据库升级到 v40（打码规则 v38、按 App 分区 v39、KeyPulse 写法改名 v40）：已存的文字按新规则重新打码一次，数据量大时首次启动会多花几秒；升级前会自动留一份备份。当前版本遇到更新数据库会停止；回滚前先停止相关进程、恢复经核对的升级前备份，再用旧软件。不要使旧程序直接打开已迁移的 v40 数据库。
 - 升级后第一次扫描 zsh 会把整个历史文件重读一遍，已经入库的命令会跳过，不会重复。
 - zsh 记录的去重键从"行号"改为"时间 + 命令内容"，这样 zsh 整理历史文件、行号整体移动时不会再存第二份。代价是同一秒里把同一条命令执行两次，只记一条。
-- 删除 KeyPulse 过渡兼容：用过 0.4 的直接升级，`~/.penpal` 里的 `keypulse.log` 改名为 `penpal.log`；`keypulse.db` 在没有其他 Penpal 进程开着时改名为 `penpal.db`，否则继续使用，旧名长期支持（#207）；数据库升级到 v40，把旧记录里的 KeyPulse 写法改成 Penpal 写法。从没升级过的 KeyPulse 用户，启动时会停下并给出搬迁 `~/.keypulse` 的步骤，不再自动搬迁。`keypulse` 命令、`KEYPULSE_*` 环境变量、MCP 参数 `include_keypulse_echoes`、清洗配置键 `keypulse_server_names` 一并移除。
+- 删除 KeyPulse 过渡兼容：已经迁至 `~/.penpal` 的 0.4 用户先核对并备份当前权威库；唯一已有的旧库名或新库名保留，不自动改名。双库名冲突时停止打开，保留文件并通过 `penpal status` / `penpal doctor` 查看诊断后人工处理（#234）。日志仅在新名不存在时尝试迁移；数据库升级到 v40，把旧记录里的 KeyPulse 写法改成 Penpal 写法。从没升级过的 KeyPulse 用户，启动时会停下并给出搬迁 `~/.keypulse` 的步骤，不再自动搬迁。`keypulse` 命令、`KEYPULSE_*` 环境变量、MCP 参数 `include_keypulse_echoes`、清洗配置键 `keypulse_server_names` 一并移除。
 
 ## [0.4.1] - 2026-10-28
 
