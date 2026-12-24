@@ -52,7 +52,7 @@ def test_import_atomic_failure_injected_in_evidence_rolls_back_event_and_fts(
     def _fail_add_evidence(*args: Any, **kwargs: Any) -> None:
         raise RuntimeError("injected evidence write failure")
 
-    monkeypatch.setattr("penpal.sources.sink.add_evidence", _fail_add_evidence)
+    monkeypatch.setattr("penpal.sources.sink.add_evidence_with_disposition", _fail_add_evidence)
 
     intent_text = "atomic_rollback_canary_phrase"
     event = _make_event(intent_text, evidence_locator="/tmp/test_source_file.jsonl")
