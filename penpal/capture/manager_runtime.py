@@ -21,6 +21,7 @@ from penpal.foundation.runtime_record import (
     Component,
     Progress,
     RuntimeRecord,
+    read_record,
     utc_now,
     write_record,
 )
@@ -189,6 +190,11 @@ def initialize_runtime_record(manager, started_at: str) -> None:
     )
     manager._runtime_identity = identity
     restart_note = take_restart_note()
+    # A non-memory reload has no new note; keep the last restart recorded on disk.
+    if restart_note is None:
+        previous = read_record()
+        if previous and previous.memory_restarted_at and previous.memory_restarted_mb:
+            restart_note = (previous.memory_restarted_at, previous.memory_restarted_mb)
     manager._runtime_record = RuntimeRecord(
         generation=str(uuid.uuid4()),
         pid=os.getpid(),

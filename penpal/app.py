@@ -16,7 +16,7 @@ from penpal.config import Config
 from penpal.foundation.runtime_logs import LAUNCHD_LOG_CHECK_INTERVAL_SEC, cap_launchd_output_logs
 from penpal.foundation.process_memory import (
     MCP_MEMORY_WARN_MB, MEMORY_RESTART_MB, MEMORY_SAMPLE_INTERVAL_SEC, MemoryGuard, mcp_memory,
-    restarted_recently, write_restart_note,
+    write_restart_note,
 )
 from penpal.foundation.runtime_identity import IdentityWatcher, RELOAD_EXIT_CODE
 from penpal.i18n import T
@@ -334,9 +334,7 @@ def run(config: Optional[Config] = None, *, config_path: str | Path | None = Non
         next_log_cap = time.monotonic() + LAUNCHD_LOG_CHECK_INTERVAL_SEC
         next_hud_supervision = time.monotonic() + 60.0
         previous_record = manager._runtime_record
-        memory_guard = MemoryGuard(restarted_recently=restarted_recently(
-            previous_record.memory_restarted_at if previous_record else None,
-        ))
+        memory_guard = MemoryGuard(restarted_at=previous_record.memory_restarted_at if previous_record else None)
 
         next_mcp_sample = time.monotonic() + 5.0
         while True:
