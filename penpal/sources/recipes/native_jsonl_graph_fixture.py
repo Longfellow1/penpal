@@ -15,7 +15,7 @@ import sqlite3
 from typing import Callable
 
 from penpal.capture.capture_control import source_writes_allowed
-from penpal.sources.native_graph_capture import CaptureOutcome,ObservationEnvelope,Validation,commit_graph,invalidate_unknown,ticket,fixture_instance_pin,fixture_pin_matches
+from penpal.sources.native_graph_capture import CaptureOutcome,ObservationEnvelope,Validation,commit_graph,invalidate_unknown,ticket,fixture_instance_pin,fixture_pin_matches,qualify_material_event,MATERIAL_IDENTITY_MODES,check_no_legacy_material,MaterialIdentityProbeBudget
 from penpal.sources.recipes.catalog import has_bundled_relation_schema,_role_schema_snapshot
 from penpal.sources.recipes.native_reader import NativeSnapshotReader,NativeSnapshotUnknown,NativeSourceScope
 from penpal.sources.sink import redact_event,semantic_event_to_raw_event
@@ -36,6 +36,7 @@ class JsonlFixtureRequest:
     cursor_source_id: int
     generation: Callable[[],str]
     bucket: str="Work"
+    material_identity: str="legacy"
 
 
 class JsonlGraphFixtureSession:
@@ -50,7 +51,7 @@ class JsonlGraphFixtureSession:
         a=self._authority(c)
         if not a:raise ValueError("unavailable registration")
         self.authority=a
-        self.instance_pin=fixture_instance_pin(a,self.path,self.identity)
+        self.instance_pin=fixture_instance_pin(a,self.path,self.identity,request.material_identity)
         if not fixture_pin_matches(c,self.instance_pin,allow_new=True):raise ValueError("explicit instance adoption required")
 
     def _authority(self,c):
@@ -128,7 +129,7 @@ class JsonlGraphFixtureSession:
             if state is Validation.STALE:return invalidate_unknown(t,invalidate)
             if state is not Validation.VALID:return CaptureOutcome("unknown","source_unavailable")
             with self._observation(c) as (nodes,edges,material,validate):
-                return commit_graph(ObservationEnvelope(t,nodes,edges,material,"complete","partition_only",instance_pin=self.instance_pin),
+                return commit_graph(ObservationEnvelope(t,nodes,edges,material,"complete","partition_only",instance_pin=self.instance_pin,material_identity=self.request.material_identity),
                                     validate,invalidate=invalidate)
         except NativeSnapshotUnknown:
             # Descriptor reader aggregates format/EOF/sample bounds and some
@@ -148,6 +149,7 @@ def open_jsonl_fixture(tool,history,request):
         if (c.in_transaction or not installed(c) or not request.header_id
             or not request.path.resolve().is_relative_to(request.root.resolve())
             or type(request.generation()) is not str or not request.generation()
+            or request.material_identity not in MATERIAL_IDENTITY_MODES
             or history.format!="jsonl" or not has_bundled_relation_schema(tool,history)):
             return None
         return JsonlGraphFixtureSession(tool,history,request,c)
@@ -169,8 +171,11 @@ class JsonlFixtureReadOracle(FixtureReadOracle):
             if s._authority(dest)!=a or a.bucket not in grant.buckets or (grant.sources is not None and a.source_type not in grant.sources):return None
             with s._observation(dest) as (nodes,edges,material,validate):
                 stamps=[]
+                probe=MaterialIdentityProbeBudget()
                 for key,event in material:
-                    event=redact_event(event);raw=semantic_event_to_raw_event(event,source_id=a.source_id,include_named_entities=False)
+                    qualified=qualify_material_event(a,key,event,s.request.material_identity)
+                    if s.request.material_identity=="partition_v1":check_no_legacy_material(dest,a,event,qualified,probe)
+                    event=redact_event(qualified);raw=semantic_event_to_raw_event(event,source_id=a.source_id,include_named_entities=False)
                     bucket=resolve_for_event(dest,raw.source,raw.app_name,raw.process_name,metadata_json=raw.metadata_json,
                                              ts_start=raw.ts_start,window_title=raw.window_title)
                     stamps.append(MaterialStamp(key,event.source,event.source_locator,event.external_id,event.evidence_locator,event.evidence_line,

@@ -356,6 +356,23 @@ def build_server(
                                       source_declared_roles, client=client_provider(), projection_generations=projection_generations),
                            include_capture_health=False)
 
+        from penpal.mcp.trace_inventory import list_records
+
+        @server.tool(description="Experimental pageable inventory of anchored stored semantic source records. "
+                     "Requires a local owner-prepared time projection manifest. Explicit source/time and optional bucket, "
+                     "source-declared role, redacted length band or stored source-row/session filters. "
+                     "source_context.source_instance_id is a stored source row ID, not durable incarnation or lineage. "
+                     "No author/typing attestation or original path, totals or capture completeness. "
+                     "Repeat the same filters with next_cursor; cursors expire or become invalid after restart or changes. "
+                     "has_more means unexamined authorized candidates.")
+        def list_anchored_trace_records(start: Any, end: Any, sources: Any, buckets: Any = None,
+                                        source_declared_roles: Any = None, length_band: Any = None,
+                                        source_context: Any = None, limit: Any = 10, cursor: Any = None) -> CallToolResult:
+            return _result(list_records(token_provider(), start, end, sources, buckets,
+                                        source_declared_roles, length_band, source_context, limit, cursor,
+                                        client=client_provider(), projection_generations=projection_generations),
+                           include_capture_health=False)
+
     @server.tool(description=RATE_DESCRIPTION)
     def rate_result(
         verdict: Annotated[Any, Field(json_schema_extra={

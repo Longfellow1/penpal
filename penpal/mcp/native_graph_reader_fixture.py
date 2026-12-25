@@ -73,6 +73,9 @@ def _snapshot(c,token,client,stamp,eid,oracle,expected_grant=None,*,retained_pro
         proof=retained_proof
         if base.units and oracle is not None and schema_valid(c):
             proof=oracle(c,grant)
+            # A bounded private oracle may install its own probe progress
+            # handler. Reassert the original destination snapshot deadline.
+            c.set_progress_handler(lambda:int(monotonic()>=deadline),1000)
             if type(proof) is not SourceReadProof:
                 proof=None
         view=project(c,eid,sources,buckets,grant.id,proof) if proof is not None else base

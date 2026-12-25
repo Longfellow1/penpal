@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 from contextlib import closing
-from dataclasses import asdict,dataclass
+from dataclasses import asdict,dataclass,replace
 from datetime import datetime,timezone
 from enum import Enum
 import hashlib
 import json
 import sqlite3
 from typing import Callable,Literal
+from time import monotonic
 
 from penpal.capture.capture_control import source_writes_allowed
 from penpal.sources.sink import persist_semantic_event_material_receipt,semantic_event_to_raw_event
@@ -42,9 +43,81 @@ class FixtureInstancePin:
     generation: str
 
 
-def fixture_instance_pin(a,path,identity):
+MATERIAL_IDENTITY_MODES=("legacy","partition_v1")
+_MATERIAL_MARKER="__penpal_partition_material_v1"
+_MATERIAL_PREFIX="nmat1_"
+
+
+def fixture_instance_pin(a,path,identity,material_identity="legacy"):
+    if material_identity not in MATERIAL_IDENTITY_MODES:raise ValueError("invalid material identity mode")
+    # Preserve the prior dormant legacy pin bytes; only explicit v1
+    # qualification extends the identity contract.
+    fingerprint=[tuple(identity),a.manifest]
+    if material_identity!="legacy":fingerprint.append(material_identity)
     return FixtureInstancePin(digest([str(path.resolve()),a.scope.source_lifetime,a.scope.cursor_lifetime]),
-                              digest([tuple(identity),a.manifest]),a.generation)
+                              digest(fingerprint),a.generation)
+
+
+def qualify_material_event(a,node,event,mode):
+    """Versioned internal material identity, NOT inferred semantic provenance.
+
+    The current content_hash is a compound dedupe key, not a content-only
+    digest: include a reserved identity marker only in this opt-in projection.
+    No body, source locator, role, timestamps or evidence location change.
+    Fixture evidence projection and FTS body omit the marker; ordinary full
+    evidence metadata can expose it, and legacy original-source resolution
+    may report stale for this transformed compound hash. Live cutover needs
+    separate identity vs semantic digest, indexed physical provenance and an
+    exclusive route/serialization contract. No production exact-original
+    claim. This helper is not a grant or writer credential.
+    """
+    if mode=="legacy":return event
+    if (mode!="partition_v1" or event.source!=a.source_type or not event.source_locator or not event.evidence_locator
+        or type(event.evidence_line) is not int or event.evidence_line<0
+        or type(event.external_id) is not str or not 0<len(event.external_id.encode())<=4096
+        or event.external_id.startswith(_MATERIAL_PREFIX) or _MATERIAL_MARKER in event.metadata):
+        raise ValueError("invalid qualification input")
+    identity=_MATERIAL_PREFIX+digest([a.scope.key,a.generation,node,event.external_id])
+    return replace(event,external_id=identity,metadata={**event.metadata,_MATERIAL_MARKER:identity})
+
+
+class MaterialIdentityProbeBudget:
+    """One bounded historical ambiguity probe budget per envelope."""
+    def __init__(self):
+        self.deadline=monotonic()+.5
+        self.remaining=200000
+
+    def progress(self):
+        self.remaining-=1000
+        return int(self.remaining<=0 or monotonic()>=self.deadline)
+
+
+def check_no_legacy_material(c,a,original,qualified,budget):
+    # Existing legacy same external-id, or any different identity on exact
+    # evidence locator/line, prevents automatic adoption. Legacy and new
+    # captures must NOT run simultaneously against an admitted source.
+    # Bounded read; large/unindexed historical roots abstain rather than scan
+    # indefinitely. An actual production cutover needs an indexed contract.
+    if budget.remaining<=0 or monotonic()>=budget.deadline:
+        raise TimeoutError("material identity ambiguity probe budget")
+    c.set_progress_handler(budget.progress,1000)
+    try:
+        if c.execute("SELECT 1 FROM raw_events WHERE source_id=? AND external_id=? LIMIT 1",
+                     (a.source_id,original.external_id)).fetchone():
+            raise ValueError("legacy material identity remains")
+        # Historical source_id may be NULL, incorrect, or another root.
+        # Physical evidence locator/line is the ambiguity boundary, not
+        # the old raw row's claimed canonical owner. Exclude ONLY the exact
+        # qualified key + current source; subsequent binding/receipt checks
+        # independently prove actual material. No existing row IDs returned.
+        if c.execute("""SELECT 1 FROM evidence e JOIN raw_events r ON r.id=e.event_id
+                        WHERE e.locator=? AND e.offset_or_line IS ?
+                        AND (r.source_id IS NOT ? OR r.external_id IS NOT ?) LIMIT 1""",
+                     (qualified.evidence_locator,qualified.evidence_line,a.source_id,qualified.external_id)).fetchone():
+            raise ValueError("ambiguous retained material locator")
+    finally:
+        c.set_progress_handler(None,0)
+
 
 
 def fixture_pin_matches(c,pin,*,allow_new=False):
@@ -68,6 +141,7 @@ class ObservationEnvelope:
     cursor_scope: Literal["whole_source","partition_only"]
     candidate_cursor: dict|None=None
     instance_pin: FixtureInstancePin|None=None
+    material_identity: Literal["legacy","partition_v1"]="legacy"
 
 
 @dataclass(frozen=True)
@@ -154,11 +228,15 @@ def _bind(c,p):
     if not prior<=set(events):
         raise _ObservedStale("bound source material missing")
     bindings=[]
+    probe=MaterialIdentityProbeBudget()
     for n in p.nodes:
         if n.key not in events:continue
         event=events[n.key]
         if event.source!=a.source_type or not event.external_id or hashlib.sha256(event.intent.encode()).hexdigest()!=n.projection:
             raise ValueError("material projection identity mismatch")
+        original=event
+        event=qualify_material_event(a,n.key,event,p.material_identity)
+        if p.material_identity=="partition_v1":check_no_legacy_material(c,a,original,event,probe)
         raw=semantic_event_to_raw_event(event,source_id=a.source_id,include_named_entities=False)
         if resolve_for_event(c,raw.source,raw.app_name,raw.process_name,metadata_json=raw.metadata_json,
                              ts_start=raw.ts_start,window_title=raw.window_title)!=a.bucket:
@@ -193,7 +271,9 @@ def commit_graph(packet:ObservationEnvelope,revalidate:Revalidate,*,invalidate:I
         or (packet.cursor_scope=="whole_source" and packet.coverage=="complete" and type(packet.candidate_cursor) is not dict)
         or (packet.cursor_scope=="partition_only" and packet.candidate_cursor is not None)
         or type(packet.instance_pin) is not FixtureInstancePin
-        or packet.instance_pin.generation!=a.generation):
+        or packet.instance_pin.generation!=a.generation
+        or packet.material_identity not in MATERIAL_IDENTITY_MODES
+        or (packet.material_identity=="partition_v1" and packet.cursor_scope!="partition_only")):
         return CaptureOutcome("unsupported","invalid_observation_envelope")
     if packet.coverage=="unknown":
         return invalidate_unknown(t,invalidate)

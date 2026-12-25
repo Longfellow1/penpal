@@ -12,7 +12,7 @@ from time import monotonic
 from typing import Callable
 
 from penpal.capture.capture_control import source_writes_allowed
-from penpal.sources.native_graph_capture import CaptureOutcome,ObservationEnvelope,Validation,commit_graph,invalidate_unknown,ticket,fixture_instance_pin,fixture_pin_matches
+from penpal.sources.native_graph_capture import CaptureOutcome,ObservationEnvelope,Validation,commit_graph,invalidate_unknown,ticket,fixture_instance_pin,fixture_pin_matches,MATERIAL_IDENTITY_MODES
 from penpal.sources.recipes.native_sql_fixture import FixtureProbe,NativeSqlFixtureRequest,_file_stamp,_package
 from penpal.sources.recipes.native_sql_observation import ident,digest
 from penpal.sources.recipes.catalog import load_combined_catalog
@@ -30,6 +30,7 @@ class GraphFixtureRequest:
     generation: Callable[[],str]
     bucket: str="Work"
     cursor_scope: str="whole_source"
+    material_identity: str="legacy"
 
 
 def _root_coverage(c,manifest,projection,partition,*,whole_cursor_scope=True):
@@ -103,7 +104,7 @@ class SqlGraphFixtureSession:
         self.probe=probe;self.adapter=adapter;self.request=request;self.destination=destination
         self.source_identity=initial[-1][0][:2];self.generation=initial_gen
         self.initial=initial;self.authority=self._authority(c,initial)
-        self.instance_pin=fixture_instance_pin(self.authority,self.probe.path,self.source_identity)
+        self.instance_pin=fixture_instance_pin(self.authority,self.probe.path,self.source_identity,self.request.material_identity)
 
     def _generation_valid(self):
         return bool(self.generation) and self.request.generation()==self.generation
@@ -195,7 +196,7 @@ class SqlGraphFixtureSession:
                             for e in obs.snapshot.edges)
                 transient=tuple((node_key(auth.scope,key.entity,key.native_id),event) for key,event in material)
                 cursor=_candidate_cursor(t,current,self.probe.history,rows) if self.request.cursor_scope=="whole_source" else None
-                return commit_graph(ObservationEnvelope(t,nodes,edges,transient,"complete",self.request.cursor_scope,cursor,self.instance_pin),
+                return commit_graph(ObservationEnvelope(t,nodes,edges,transient,"complete",self.request.cursor_scope,cursor,self.instance_pin,self.request.material_identity),
                                     current_source,invalidate=invalidate)
         except (sqlite3.Error,RuntimeError,ValueError,OSError,TypeError):
             if t is not None and invalidate is not None and self._source_path_state() is Validation.STALE:
@@ -205,7 +206,9 @@ class SqlGraphFixtureSession:
 
 def open_fixture_session(adapter,instance,request,tool,history,history_idx):
     if (os.environ.get("PENPAL_ISOLATED")!="1" or type(request) is not GraphFixtureRequest
-            or request.cursor_scope not in ("whole_source","partition_only")):
+            or request.cursor_scope not in ("whole_source","partition_only")
+            or request.material_identity not in MATERIAL_IDENTITY_MODES
+            or (request.material_identity=="partition_v1" and request.cursor_scope!="partition_only")):
         return None
     try:
         c=get_conn()

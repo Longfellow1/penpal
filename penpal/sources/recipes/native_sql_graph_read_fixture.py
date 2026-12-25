@@ -10,7 +10,7 @@ import hashlib
 import os
 import sqlite3
 
-from penpal.sources.native_graph_capture import Validation,fixture_pin_matches
+from penpal.sources.native_graph_capture import Validation,fixture_pin_matches,qualify_material_event,check_no_legacy_material,MaterialIdentityProbeBudget
 from penpal.sources.recipes.native_sql_graph_capture import SqlGraphFixtureSession,_root_coverage
 from penpal.sources.recipes.native_sql_fixture import _file_stamp
 from penpal.sources.sink import redact_event,semantic_event_to_raw_event
@@ -70,8 +70,11 @@ class FixtureSourceReadOracle(FixtureReadOracle):
                                  node_key(a.scope,e.parent.entity,e.parent.native_id),e.relation_type)
                             for e in obs.snapshot.edges)
                 stamps=[]
+                probe=MaterialIdentityProbeBudget()
                 for key,event in material:
-                    event=redact_event(event)
+                    qualified=qualify_material_event(a,node_key(a.scope,key.entity,key.native_id),event,s.request.material_identity)
+                    if s.request.material_identity=="partition_v1":check_no_legacy_material(dest,a,event,qualified,probe)
+                    event=redact_event(qualified)
                     raw=semantic_event_to_raw_event(event,source_id=a.source_id,include_named_entities=False)
                     bucket=resolve_for_event(dest,raw.source,raw.app_name,raw.process_name,metadata_json=raw.metadata_json,
                                              ts_start=raw.ts_start,window_title=raw.window_title)

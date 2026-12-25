@@ -25,10 +25,10 @@ def cursor_state(c,sid):
             tuple(c.execute("SELECT last_sync,health FROM sources WHERE id=?",(sid,)).fetchone()))
 
 
-def sql_session(home,partition):
+def sql_session(home,partition,material_identity='legacy'):
     adapter=AiToolsSource(use_cursor=True,env={"HOME":str(home)})
     inst=next(i for i in adapter.discover() if i.metadata["tool_id"]=="opencode" and i.metadata["history_idx"]==0)
-    return adapter.open_native_graph_fixture(inst,GraphFixtureRequest("opencode-v1-message-part",PIN,partition,lambda:"fixture-gen",cursor_scope="partition_only"))
+    return adapter.open_native_graph_fixture(inst,GraphFixtureRequest("opencode-v1-message-part",PIN,partition,lambda:"fixture-gen",cursor_scope="partition_only",material_identity=material_identity))
 
 
 def test_two_sql_sessions_same_database_cursor_not_advanced(database):  # noqa: F811
@@ -57,13 +57,13 @@ def test_two_sql_sessions_same_database_cursor_not_advanced(database):  # noqa: 
     assert cursor_state(c,sid)==before
 
 
-def jsonl_sessions(bundle,paths,generation=None):  # noqa: F811
+def jsonl_sessions(bundle,paths,generation=None,material_identity='legacy'):  # noqa: F811
     tool,root=bundle;c=setup()
     set_state("status","running");set_state("sources_onboarded",'{"via":"fixture"}')
     sid=ensure_source("ai_tools",str(root.resolve()))
     cursor=ensure_source("ai_tools","fixture-jsonl@"+str(root.resolve()))
     return c,cursor,[open_jsonl_fixture(tool,tool.history[0],JsonlFixtureRequest(root,p,"s1",sid,cursor,
-                      generation or (lambda:"fixture-gen"))) for p in paths]
+                      generation or (lambda:"fixture-gen"),material_identity=material_identity)) for p in paths]
 
 
 def read_oracle(s):

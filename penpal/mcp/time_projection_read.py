@@ -33,6 +33,20 @@ SEEK = f"""SELECT p.id, p.utc, p.quality, e.id AS raw_id,
       AND p.utc BETWEEN ? AND ? ORDER BY p.utc,p.id LIMIT ?"""
 
 
+def ready_lane(conn, source, bucket, generation):
+    """A scoped generation must have no unknown relevant type/time."""
+    if et.scope_status(conn, source, bucket, generation).get("status") != "ready":
+        return False
+    scope = (source, bucket, generation)
+    for condition in ("event_type IS NULL", "event_type='semantic_event' AND utc IS NULL"):
+        if conn.execute(
+            "SELECT 1 FROM event_time_projection INDEXED BY idx_event_time_scope_utc "
+            "WHERE source=? AND bucket=? AND generation=? AND " + condition + " LIMIT 1", scope
+        ).fetchone():
+            return False
+    return True
+
+
 class ProjectionRead:
     """One invocation owns its proof and compares both publication snapshots.
     """
@@ -77,18 +91,8 @@ class ProjectionRead:
                     generation = self.generations.get((source,bucket))
                     if generation is None:
                         return roll.incomplete(), None
-                    state = et.scope_status(conn,source,bucket,generation)
-                    if state.get("status") != "ready":
-                        return roll.incomplete(), None
-                    # Unknown event type could hide relevant coverage; invalid or
-                    # unknown semantic time cannot prove a complete interval.
-                    # Known non-semantic time failures are not relevant here.
                     scope = (source,bucket,generation)
-                    unknown_type = conn.execute("SELECT 1 FROM event_time_projection INDEXED BY idx_event_time_scope_utc "
-                        "WHERE source=? AND bucket=? AND generation=? AND event_type IS NULL LIMIT 1", scope).fetchone()
-                    unknown_time = conn.execute("SELECT 1 FROM event_time_projection INDEXED BY idx_event_time_scope_utc "
-                        "WHERE source=? AND bucket=? AND generation=? AND event_type='semantic_event' AND utc IS NULL LIMIT 1", scope).fetchone()
-                    if unknown_type or unknown_time:
+                    if not ready_lane(conn, *scope):
                         return roll.incomplete(), None
                     stamp_value(["lane",source,bucket,generation,et.NORMALIZER_VERSION])
                     rows=conn.execute(SEEK,(roll.BYTE_CAP,*scope,since,until,roll.ROW_CAP-scanned+1))
