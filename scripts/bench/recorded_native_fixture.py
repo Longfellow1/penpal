@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import platform
+import pwd
 import resource
 import shutil
 import signal
@@ -19,8 +20,67 @@ import statistics
 import subprocess
 import sys
 import time
+import tempfile
 from pathlib import Path
+from contextlib import contextmanager
 
+
+
+@contextmanager
+def isolated_workspace():
+    """Create one private, canonical fixture root outside the real account home.
+
+    Runner temp can be a descendant of /Users/runner; HOME override alone
+    does not (and must not) bypass Penpal's real-home isolation guard.
+    """
+    real_home=Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    base=Path("/private/tmp" if sys.platform=="darwin" else "/tmp").resolve(strict=True)
+    if not base.is_dir() or base.is_relative_to(real_home):
+        raise RuntimeError("verified temporary workspace outside real account home unavailable")
+    with tempfile.TemporaryDirectory(prefix="penpal-native-",dir=base) as name:
+        root=Path(name).resolve(strict=True)
+        st=root.stat()
+        if (not root.is_relative_to(base) or root.is_relative_to(real_home)
+                or st.st_uid!=os.getuid() or st.st_mode & 0o077):
+            raise RuntimeError("private isolated fixture workspace unavailable")
+        yield root
+
+
+def print_log_tail(path):
+    # Print only the bounded tail of the synthetic child log. Full synthetic
+    # log stays in the explicit CI artifacts, outside the isolated workspace.
+    with path.open("rb") as f:
+        size=f.seek(0,os.SEEK_END)
+        f.seek(max(0,size-8192))
+        print(f.read(8192).decode("utf-8",errors="replace"),file=sys.stderr)
+
+
+def staged_tests(python,old_python,tests):
+    """Run the copied test tree, HOME and pytest temp outside real account home."""
+    with isolated_workspace() as root:
+        copied=root/"installed-tests"
+        shutil.copytree(tests,copied)
+        tmp=root/"tmp";tmp.mkdir()
+        home=root/"bootstrap-home";home.mkdir()
+        env={k:v for k,v in os.environ.items() if k!="PYTHONPATH"}
+        env.update(HOME=str(home),TMPDIR=str(tmp),TMP=str(tmp),TEMP=str(tmp),
+                   PENPAL_ISOLATED="1",PENPAL_RUNTIME_DISABLE_LAUNCHD_PROBE="1",
+                   M511_OLD_PYTHON=str(old_python))
+        command=[str(python),"-m","pytest","-q","--basetemp",str(root/"pytest"),
+                 "test_recorded_named_entity.py","test_recorded_cutover.py","test_recorded_cohort.py",
+                 "test_recorded_integrated_stage.py"]
+        if sys.platform=="darwin":
+            command=["/usr/bin/time","-l",*command]
+        child=subprocess.Popen(command,cwd=copied,env=env,start_new_session=True)
+        try:
+            if child.wait(timeout=270):
+                raise subprocess.CalledProcessError(child.returncode,command)
+        finally:
+            if child.poll() is None:
+                os.killpg(child.pid,signal.SIGTERM)
+                try:child.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    os.killpg(child.pid,signal.SIGKILL);child.wait()
 
 def fixture(root: Path):
     root.mkdir()
@@ -49,7 +109,10 @@ def fixture(root: Path):
 def worker(root: Path, output: Path):
     start=time.monotonic()
     home,source=fixture(root)
-    os.environ.update(HOME=str(home),PENPAL_ISOLATED="1",PENPAL_RUNTIME_DISABLE_LAUNCHD_PROBE="1")
+    tmp=root/"tmp";tmp.mkdir()
+    os.environ.update(HOME=str(home),TMPDIR=str(tmp),TMP=str(tmp),TEMP=str(tmp),
+                      PENPAL_ISOLATED="1",PENPAL_RUNTIME_DISABLE_LAUNCHD_PROBE="1")
+    tempfile.tempdir=None
     from datetime import UTC, datetime
 
     import penpal
@@ -130,6 +193,7 @@ def execute(python,root,output,timeout,maxrss):
                     raise RuntimeError("disposable worker resource budget exceeded")
                 time.sleep(.05)
             if process.returncode:
+                print_log_tail(rawlog)
                 raise RuntimeError(f"disposable worker failed: {process.returncode}; see worker log")
         finally:
             if process.poll() is None:
@@ -149,20 +213,21 @@ def compare(args):
     if args.require_darwin and (sys.platform!="darwin" or platform.machine() not in ("arm64","aarch64")):
         raise RuntimeError("required native Apple Silicon runner not acquired")
     root=args.out.resolve();root.mkdir()
-    fixture_root=root/"disposable-fixture"
     results={"old":[],"candidate":[]}
     limits={"reps":args.reps,"relative":args.relative,"noise_seconds":args.noise_seconds,
             "rss_noise_bytes":args.rss_noise_mib*2**20,"maxrss_bytes":args.maxrss_mib*2**20,
             "timeout_seconds":args.timeout}
     # Record thresholds BEFORE any fixture measurement.
     (root/"limits.json").write_text(json.dumps(limits,indent=2))
-    for run in range(args.reps):
-        variants=("old","candidate") if run%2==0 else ("candidate","old")
-        for variant in variants:
-            binary=args.old if variant=="old" else args.candidate
-            report=execute(binary,fixture_root,root/f"{variant}-{run}.json",args.timeout,limits["maxrss_bytes"])
-            results[variant].append(report)
-            shutil.rmtree(fixture_root)  # fixture root created by this run, no other data
+    with isolated_workspace() as workspace:
+        fixture_root=workspace/"disposable-fixture"
+        for run in range(args.reps):
+            variants=("old","candidate") if run%2==0 else ("candidate","old")
+            for variant in variants:
+                binary=args.old if variant=="old" else args.candidate
+                report=execute(binary,fixture_root,root/f"{variant}-{run}.json",args.timeout,limits["maxrss_bytes"])
+                results[variant].append(report)
+                shutil.rmtree(fixture_root)  # fixture root created by this run, no other data
     signatures={r["signature"] for variant in results.values() for r in variant}
     if len(signatures)!=1:
         raise RuntimeError("default v45 material/evidence/FTS/query/tool parity failed")
@@ -183,6 +248,10 @@ def compare(args):
 if __name__=="__main__":
     if sys.argv[1:2]==["--worker"]:
         worker(Path(sys.argv[2]),Path(sys.argv[3]))
+    elif sys.argv[1:2]==["--staged-tests"]:
+        if len(sys.argv)!=5:
+            raise SystemExit("usage: --staged-tests CANDIDATE_PYTHON OLD_PYTHON TESTS")
+        staged_tests(Path(sys.argv[2]).absolute(),Path(sys.argv[3]).absolute(),Path(sys.argv[4]).resolve(strict=True))
     else:
         parser=argparse.ArgumentParser()
         parser.add_argument("--old",required=True)

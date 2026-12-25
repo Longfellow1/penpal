@@ -76,11 +76,8 @@ jobs:
         run: |
           set -euo pipefail
           OUT="$RUNNER_TEMP/recorded-native"
-          cp -R tests "$OUT/installed-tests"
-          cd "$OUT/installed-tests"
-          /usr/bin/time -l env -u PYTHONPATH M511_OLD_PYTHON="$OUT/old/bin/python" "$OUT/candidate/bin/python" -m pytest -q \
-            test_recorded_named_entity.py test_recorded_cutover.py test_recorded_cohort.py \
-            test_recorded_integrated_stage.py 2>&1 | tee "$OUT/staged-test.txt"
+          env -u PYTHONPATH python scripts/bench/recorded_native_fixture.py --staged-tests \
+            "$OUT/candidate/bin/python" "$OUT/old/bin/python" tests 2>&1 | tee "$OUT/staged-test.txt"
       - name: Upload bounded fixture evidence only
         if: always()
         uses: actions/upload-artifact@v4
