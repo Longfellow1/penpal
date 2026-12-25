@@ -241,4 +241,38 @@ A later candidate must share a versioned semantic contract across evidence extra
 
 Freeze the semantic contract and thresholds before independent generation of unseen task families and languages. Measure joint field alignment/calibrated abstention, fixed-budget real evidence admission and final supported answers, unauthorized/unsupported assertions, raw fallback parity, and ingest/query cost (P50/P95, write amplification, index size, updates, deletion and rebuild). Persist a derived assertion index only if it produces independently supported gains in distinct unseen families including cross-language, with zero scope/unsupported-claim violations and no material control or cost regression; then apply the previously specified frozen-46 and independent holdout gates. Otherwise retain the simpler method. No current release implementation, migration, or recall improvement is implied.
 
+
+## 14. M5.2: explicit cross-source evidence navigation (proposed, 2026-12-25)
+
+Version 0.6.0 is published. The v46 native graph shipped with it is an isolated fixture, not an active index; it has one reviewed source scope and partition. The follow-up [#259](https://github.com/Longfellow1/penpal/pull/259) isolates location refusal, registration lifetime and container identity. It does not authenticate installed producers, establish a restore generation, or authorize event membership. The next bounded slice must not extend native relation types across partitions or treat the judgment-asset API as graph authority.
+
+### Distinguish four claims
+
+| Claim | What is needed | What it must not imply |
+| --- | --- | --- |
+| Native structural relation | Actual source observation with exact scope, identity, revision and relation witness | Cross-source task membership |
+| Cross-source navigation | Two independent material-bound observations and an explicit typed identity/handoff assertion | Shared task, latest decision or successful outcome |
+| Event membership | Separately reviewed bounded intent and membership evidence, including conflicts and incompleteness | User authorship, confirmation or actual fulfillment |
+| Decision / outcome | Independently evidenced assertion authority, validity or external result receipt | Completeness of the surrounding episode |
+
+A shared immutable artifact reference can support navigation, not grouping. A file name, path, project label, proximity, similar text or session membership is not sufficient. No automatic merging, closure, conclusion extraction or task status changes are part of this slice.
+
+### Proposed private contract
+
+- `ObservationRef`: independently verified producer namespace, reviewed source instance and generation, native partition and record identity, immutable revision, retained material/evidence receipt, exact projection version/digest/span locator and digest. A local evidence ID is a lookup handle, not identity or proof.
+- `IdentityClaim`: explicit typed issuer/namespace, stable opaque identity, immutable artifact revision (when applicable), handoff direction (when applicable), and exact witness reference.
+- `NavigationAssertion`: immutable issuer-scoped assertion ID and revision, exact left/right refs and identity claims, explicit proof/basis, declared and recorded time, evidenced effective interval or unknown, policy/rule version, and optional exact prior revision explicitly superseded under the same authority. Exact replay is idempotent; conflicting content at one revision is not silently relinked. Recency is not correction.
+- Initially only `references_same_artifact` (exact typed artifact ID **and revision**) and `declared_handoff_candidate` (independently declared matching typed handoff identity with appropriate direction) are eligible. Their output is navigational evidence, not verified membership. Unsupported, ambiguous or incomplete identity remains unknown.
+
+An adapter proves what it observed, not the user's intention. A read grant alone authorizes no declaration. A future explicit read/write host declaration could at most be an unreviewed claim, scoped to its actual issuer and exact anchors. Separately authenticated explicit owner review over the immutable revision is a different mechanism; a client name, permission bit or captured statement saying "approved" is not that review. Even confirmed navigation does not confirm membership or outcome. Owner approval, re-adoption, real installed producer authentication and durable restore identity are prerequisites, not APIs proposed in this fixture.
+
+### First executable slice and review gate
+
+Use disposable SQL and JSONL fixture hosts through the existing actual ingestion/material sink; instantiate synthetic typed identity witnesses and assertions independently of query and evaluator labels. Do not pretend existing host logs already contain those declarations. A private read-only validator and projection accepts exactly one direct pair rooted in a selected visible anchor. Do not register an MCP tool, extend the v46 graph schema, change normal capture, add dependencies, persist the navigation layer or alter the default search. Bound the result and proof spans to the same evidence/byte budget as the comparator. Compare against anchor-only and the existing atomic lookup.
+
+Resolve both exact endpoints, their material revisions and the entire explicit proof under current source/bucket/grant and query constraints before admitting, ranking or truncating; an incomplete or inaccessible pair behaves like absent navigation, without exposed IDs, counts or status hints. Recheck destination authorization, exact revisions and projection/redaction after source proof acquisition and before returning results. If source or proof changes or disappears, return only the independently still-valid anchor if permitted, otherwise no stale evidence. Original unavailability is not a new producer attestation. No third-node expansion, inferred current decision or global completeness.
+
+Validation includes independently defined positive artifact and typed handoff witnesses, same-name and nonmatching revision/direction controls, competing declarations and explicit version correction, normal replay and append, late/missing observations, permission/visibility and paired absent/hidden controls, restoration uncertainty, no changes to prior capture/grants/FTS, and fixed output budgets. An independent frozen evaluator suite exists: 46 new **synthetic** scenarios distinguish eligible linkage, abstention, navigation/membership/outcome and privacy invariance. The comparator self-test only is complete; **zero product runs** against that suite. The new narrow slice does not pretend to satisfy unsupported membership/outcome cases. Release admission requires a realistic installed-source and owner contract plus separate resource, privacy, lifecycle and independent outcome validation. Historical real-data retrieval 28/46 remains unchanged; neither fixture repair nor this proposal is recall improvement.
+
+
 This RFC contains only public project facts and synthetic examples. No personal corpus, paths, transcript text, or private research report is published here.
