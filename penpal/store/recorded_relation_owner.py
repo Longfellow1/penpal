@@ -23,6 +23,17 @@ class RecordingTicket:
     cursor_id: int
 
 
+@dataclass(frozen=True)
+class OrdinaryRouteStamp:
+    """Transient actual cursor admission at source read, not source identity."""
+    enrollment: str
+    generation: int
+    cursor_id: int
+    prior_cursor: tuple | None
+    cursor_registration: tuple
+    material_registration: tuple | None
+
+
 def namespace(source: str, locator: str) -> str:
     """Local non-content refusal key; not a native producer identity."""
     return digest([source,locator])
@@ -206,7 +217,6 @@ def _route_registration(conn,source_id):
 
 def ordinary_admission(conn,source_id,material_locator=None):
     """Read exact prior cursor, current dual lifetimes and released generation."""
-    from penpal.sources.types import OrdinaryRouteStamp
     current=_route_registration(conn,source_id)
     prior=_cursor_tuple(conn,source_id)
     if current is None or not installed(conn):

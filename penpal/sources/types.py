@@ -18,6 +18,7 @@ from penpal.sources.availability import (
 )
 from penpal.utils.logging import get_logger
 from penpal.store.provenance import declared_role
+from penpal.store.recorded_relation_owner import OrdinaryRouteStamp as OrdinaryRouteStamp
 
 LOGGER = get_logger("sources.types")
 
@@ -70,17 +71,6 @@ class NativePartitionRef:
     native_id: str
     material_locator: str
     evidence_locator: str
-
-
-@dataclass(frozen=True)
-class OrdinaryRouteStamp:
-    """Transient actual cursor admission at source read, not source identity."""
-    enrollment: str
-    generation: int
-    cursor_id: int
-    prior_cursor: tuple | None
-    cursor_registration: tuple
-    material_registration: tuple | None
 
 
 @dataclass
