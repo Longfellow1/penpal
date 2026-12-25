@@ -253,12 +253,25 @@ def purge_derived_sources() -> tuple[str, ...]:
 
 
 def _purge_effect_source_options(conn: sqlite3.Connection) -> tuple[str, ...]:
-    return ()
+    from penpal.store.native_graph_forget_v46 import source_options
+
+    return source_options(conn)
 
 
 def _purge_additional_effect(conn: sqlite3.Connection, selector: PurgeSelector) -> PurgeEffect:
-    """Extension seam for future derived stores; no graph schema is installed here."""
-    return PurgeEffect()
+    """Dormant graph effect; no schema installation or source capture here."""
+    from penpal.store.native_graph_forget_v46 import installed, plan_forget, apply_forget
+
+    if not installed(conn):
+        return PurgeEffect()
+    plan = plan_forget(conn, source=selector.source)
+
+    def apply(owned):
+        if owned is not conn or not owned.in_transaction:
+            raise RuntimeError("Graph forget must share the confirmed purge transaction")
+        apply_forget(owned, plan)
+
+    return PurgeEffect(tuple(sorted(plan.counts().items())), plan.revision, apply)
 
 
 def _purge_revision(conn, selector, counts, selected_memories, ev, doc, affected_relations, effect):

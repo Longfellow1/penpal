@@ -103,8 +103,9 @@ class FixtureProbe:
         self.instance=instance;self.registered=registered;self.source_id=source_id
         self.path=root_path.resolve()
 
-    def _authority(self):
-        if not source_writes_allowed("ai_tools"):
+    def _authority(self, conn=None):
+        c=get_conn() if conn is None else conn
+        if not source_writes_allowed("ai_tools",conn=c):
             return None
         manifest,projection,pin=_package(self.request.schema_id)
         r=self.request
@@ -122,7 +123,18 @@ class FixtureProbe:
         roots=[Path(i.metadata["root"]).resolve() for i in self.registered() if i.metadata.get("format")=="sqlite"]
         if self.path not in roots or any(p!=self.path and p.parent==self.path.parent for p in roots):
             return None
-        c=get_conn()
+        registration=self._registered_authority(c)
+        if registration is None:return None
+        cursor,canonical,policy=registration
+        stamp=_file_stamp(self.path)
+        scope=Scope(digest([cursor,self.path.as_posix(),stamp[0][:2],pin]),manifest.schema_id,r.partition,r.fixture_generation)
+        return (manifest,projection,pin,scope,cursor[0],canonical[0],policy,stamp)
+
+    def _registered_authority(self,c):
+        """Recheck registered capture policy, independent of source availability."""
+        if not source_writes_allowed("ai_tools",conn=c):
+            return None
+        expected=f"{self.tool.id}#{self.history_idx}@{self.path}"
         rows=c.execute("SELECT id,type,locator,created_at,enabled FROM sources WHERE type='ai_tools' LIMIT 1025").fetchall()
         if len(rows)>1024:return None
         # Never infer two database instances are one material identity from parent directory.
@@ -147,15 +159,18 @@ class FixtureProbe:
         tier=load_cleaning_config().privacy_max_tier
         if tier not in PRIVACY_TIERS:
             return None
-        stamp=_file_stamp(self.path)
-        scope=Scope(digest([cursor,self.path.as_posix(),stamp[0][:2],pin]),manifest.schema_id,r.partition,r.fixture_generation)
-        return (manifest,projection,pin,scope,cursor[0],canonical[0],digest([cursor,canonical,[tuple(x) for x in state],tier]),stamp)
+        return cursor,canonical,digest([cursor,canonical,[tuple(x) for x in state],tier])
 
     def begin(self):
         try:return self._authority()
         except Exception:return None
 
     def acquire(self,conn,authority):
+        result=self._acquire_material(conn,authority)
+        return result[0] if result is not None else None
+
+    def _acquire_material(self,conn,authority,*,raise_sqlite_errors=False):
+        """Private host-only material packet from the same source read transaction."""
         from penpal.sources.recipes.engine import RecipeEngine
         if authority is None:return None
         manifest,projection,pin,scope,cursor_id,canonical_id,policy,stamp=authority
@@ -164,7 +179,7 @@ class FixtureProbe:
         forbidden=set(projection.get("exclusive_absent_tables",[]))
         actual={r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if forbidden & actual:return None
-        snap=scan(conn,manifest,scope)
+        snap=(scan(conn,manifest,scope,raise_sqlite_errors=True) if raise_sqlite_errors else scan(conn,manifest,scope))
         if snap is None:return None
         deadline=monotonic()+0.5;remaining=200000
         def progress():
@@ -182,10 +197,14 @@ class FixtureProbe:
                 if total>2_097_152 or len(rows)>=1024:return None
                 rows.append(item)
         finally:conn.set_progress_handler(None,0)
-        if len(rows)>1024 or monotonic()>=deadline:return None
+        if monotonic()>=deadline:
+            if raise_sqlite_errors:
+                raise TimeoutError("source material projection deadline")
+            return None
+        if len(rows)>1024:return None
         available={r.key.native_id:r for r in snap.rows if r.key.entity==projection["text_entity"] and r.projection_sha256}
         if len(rows)!=len(available):return None
-        out=[]
+        out=[];material=[]
         for ordinal,row in enumerate(rows,1):
             obs=available.pop(row.get("message_id"),None)
             if obs is None:return None
@@ -198,8 +217,10 @@ class FixtureProbe:
                 or event.evidence_locator!=str(self.path) or event.source_locator!=str(self.path.parent)
                 or hashlib.sha256(event.intent.encode()).hexdigest()!=obs.projection_sha256):return None
             out.append(NormalizedProjection(obs.key.native_id,event.external_id,event.actor,event.source_locator,event.evidence_locator,obs.projection_sha256))
+            material.append((obs.key,event))
         if available:return None
-        return NativeSqlFixtureObservation(snap,cursor_id,canonical_id,str(self.path),policy,tuple(out))
+        observation=NativeSqlFixtureObservation(snap,cursor_id,canonical_id,str(self.path),policy,tuple(out))
+        return observation,tuple(material),tuple(rows)
 
     def finish(self,authority,observation,unchanged):
         try:

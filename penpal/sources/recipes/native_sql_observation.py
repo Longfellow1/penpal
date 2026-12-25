@@ -147,7 +147,7 @@ def _expr(field: Column) -> str:
 
 
 def _scan(conn: sqlite3.Connection, manifest: Manifest, scope: Scope,
-         *, max_rows: int = _MAX_ROWS) -> Snapshot | None:
+         *, max_rows: int = _MAX_ROWS, raise_sqlite_errors: bool = False) -> Snapshot | None:
     """A complete scoped snapshot or unknown. Never a time-watermark delta."""
     if (not conn.in_transaction or conn.execute("PRAGMA query_only").fetchone()[0] != 1
             or type(max_rows) is not int or not 1 <= max_rows <= _MAX_ROWS or scope.schema_id != manifest.schema_id
@@ -252,7 +252,11 @@ def _scan(conn: sqlite3.Connection, manifest: Manifest, scope: Scope,
                 edges.append(Edge(row.key,parent.key,relation.kind))
         result=Snapshot(scope,digest(asdict(manifest)),tuple(rows.values()),tuple(edges))
         return result if valid_snapshot(result,manifest) else None
-    except (sqlite3.Error,ValueError,StopIteration,TypeError):
+    except sqlite3.Error:
+        if raise_sqlite_errors:
+            raise
+        return None
+    except (ValueError,StopIteration,TypeError):
         return None
 
 
@@ -311,7 +315,8 @@ def valid_snapshot(snapshot: Snapshot, manifest: Manifest) -> bool:
 
 
 def scan(conn: sqlite3.Connection, manifest: Manifest, scope: Scope, *,
-         max_rows: int = _MAX_ROWS, vm_ops: int = 200000, seconds: float = 0.5) -> Snapshot | None:
+         max_rows: int = _MAX_ROWS, vm_ops: int = 200000, seconds: float = 0.5,
+         raise_sqlite_errors: bool = False) -> Snapshot | None:
     """Exclusive dedicated query-only connection; no other progress handler.
     The host owns the read transaction. SQLite VM/deadline failure is unknown.
     """
@@ -325,9 +330,15 @@ def scan(conn: sqlite3.Connection, manifest: Manifest, scope: Scope, *,
         return int(remaining<=0 or monotonic()>=deadline)
     conn.set_progress_handler(progress,chunk)
     try:
-        result=_scan(conn,manifest,scope,max_rows=max_rows)
-        return result if monotonic()<deadline else None
+        result=_scan(conn,manifest,scope,max_rows=max_rows,raise_sqlite_errors=raise_sqlite_errors)
+        if monotonic()>=deadline:
+            if raise_sqlite_errors:
+                raise TimeoutError("source observation deadline")
+            return None
+        return result
     except sqlite3.Error:
+        if raise_sqlite_errors:
+            raise
         return None
     finally:
         conn.set_progress_handler(None,0)
