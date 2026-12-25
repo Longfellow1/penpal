@@ -53,18 +53,20 @@ def test_new_exact_material_and_exact_existing_no_new_identity():
 def test_external_id_reuse_with_changed_material_has_no_new_identity():
     first = receipt(event())
     second = receipt(event(intent="changed synthetic body", evidence_locator="/synthetic/other"))
-    assert second.raw_write.disposition is D.EXISTING_EXTERNAL_ID and second.row_id == first.row_id
-    assert second.status == "mismatch" and second.identity is None
-    # Legacy material still records the supplied evidence; no receipt endorses it as new canonical material.
-    assert second.evidence_inserted_id is not None
+    assert second.status == "mismatch" and second.row_id == 0 and second.identity is None
+    assert second.raw_write is None and second.evidence_inserted_id is None
+    assert get_conn().execute("SELECT count(*) FROM evidence").fetchone()[0] == 1
     assert get_conn().execute("SELECT content_text FROM raw_events WHERE id=?", (first.row_id,)).fetchone()[0] == event().intent
 
 
 def test_time_hash_collision_other_source_never_grants_identity():
     first = receipt(event())
     second = receipt(event(source_locator="/synthetic/other-source", external_id="record-b", evidence_locator="/synthetic/other-source/file"))
-    assert second.row_id == first.row_id and second.raw_write.disposition is D.EXISTING_TIME_HASH
-    assert second.status == "mismatch" and second.identity is None
+    assert first.status == "new_exact"
+    assert second.status == "mismatch" and second.row_id == 0 and second.identity is None
+    assert second.raw_write is None and second.evidence_inserted_id is None
+    assert get_conn().execute("SELECT count(*) FROM sources").fetchone()[0] == 1
+    assert get_conn().execute("SELECT count(*) FROM evidence").fetchone()[0] == 1
 
 
 def test_legacy_row_provenance_enrichment_is_not_new_insert():
@@ -74,9 +76,10 @@ def test_legacy_row_provenance_enrichment_is_not_new_insert():
     raw.kind = None
     legacy_id = insert_raw_event(raw)
     resolved = receipt(ev)
-    assert resolved.row_id == legacy_id and resolved.raw_write.disposition is D.LEGACY_ENRICHED
-    assert resolved.status == "legacy_reused" and resolved.identity is None and resolved.evidence_inserted_id is not None
-    assert receipt(ev).raw_write.disposition is D.EXISTING_EXTERNAL_ID
+    assert resolved.status == "mismatch" and resolved.row_id == 0 and resolved.identity is None
+    assert resolved.evidence_inserted_id is None
+    assert get_conn().execute("SELECT source_id,external_id FROM raw_events WHERE id=?",(legacy_id,)).fetchone()[:] == (None,None)
+    assert receipt(ev).status == "mismatch"
 
 
 def test_same_locator_changed_line_or_hash_never_grants_identity():
@@ -92,8 +95,10 @@ def test_same_locator_changed_line_or_hash_never_grants_identity():
 def test_existing_row_new_locator_is_not_new_identity():
     first = receipt(event())
     other = receipt(event(evidence_locator="/synthetic/different-location"))
-    assert other.status == "existing_exact" and other.row_id == first.row_id
-    assert other.identity is None and other.evidence_inserted_id is not None
+    assert first.status == "new_exact"
+    assert other.status == "mismatch" and other.row_id == 0
+    assert other.identity is None and other.evidence_inserted_id is None
+    assert get_conn().execute("SELECT count(*) FROM evidence").fetchone()[0] == 1
 
 
 @pytest.mark.parametrize("changes", [{"source_locator": None}, {"external_id": None}, {"evidence_locator": None}])
@@ -145,8 +150,9 @@ def test_new_raw_with_changed_evidence_hash_cannot_issue_identity(monkeypatch):
         return result
     monkeypatch.setattr(sink, "add_evidence_with_disposition", tamper)
     result = receipt(event())
-    assert result.raw_write.disposition is D.INSERTED and result.evidence_inserted_id is not None
-    assert result.status == "mismatch" and result.identity is None
+    assert result.status == "mismatch" and result.identity is None and result.raw_write is None
+    assert get_conn().execute("SELECT count(*) FROM raw_events").fetchone()[0] == 0
+    assert get_conn().execute("SELECT count(*) FROM evidence").fetchone()[0] == 0
 
 
 def test_new_raw_with_wrong_source_locator_cannot_issue_identity(monkeypatch):
@@ -157,7 +163,9 @@ def test_new_raw_with_wrong_source_locator_cannot_issue_identity(monkeypatch):
         return result
     monkeypatch.setattr(sink, "add_evidence_with_disposition", tamper)
     result = receipt(event())
-    assert result.raw_write.disposition is D.INSERTED and result.status == "mismatch" and result.identity is None
+    assert result.status == "mismatch" and result.identity is None and result.raw_write is None
+    assert get_conn().execute("SELECT count(*) FROM raw_events").fetchone()[0] == 0
+    assert get_conn().execute("SELECT count(*) FROM sources").fetchone()[0] == 0
 
 def test_exact_unresolvable_material_does_not_imply_source_availability():
     result = receipt(event(evidence_locator="unresolvable://synthetic"))
@@ -168,3 +176,39 @@ def test_exact_unresolvable_material_does_not_imply_source_availability():
     assert tuple(row) == (0, "unresolvable://synthetic")
     assert not hasattr(result.identity, "author_identity")
     assert not hasattr(result.identity, "action_status")
+
+
+
+@pytest.mark.parametrize("reverse",[False,True])
+def test_conflict_receipt_rollback_its_savepoint_not_caller(reverse):
+    import json
+    c=get_conn()
+    a=event(source_locator="/synthetic/work",external_id="a",evidence_locator="/synthetic/work/file")
+    b=event(source_locator="/synthetic/private",external_id="b",evidence_locator="/synthetic/private/file")
+    first,second=(b,a) if reverse else (a,b)
+    initial,other=("Private","Work") if reverse else ("Work","Private")
+    def policy(bucket):
+        c.execute("DELETE FROM policies WHERE mode='bucket'")
+        c.execute("INSERT INTO policies(scope_type,scope_value,mode,config_json,created_at,updated_at) VALUES('source','claude_code','bucket',?,'now','now')",(json.dumps({"bucket":bucket}),))
+    policy(initial);c.commit()
+    assert receipt(first).status=="new_exact"
+    c.execute("BEGIN IMMEDIATE")
+    policy(other)
+    c.execute("INSERT INTO sources(type,locator,created_at) VALUES('fixture','pending','now')")
+    before={t:[tuple(r) for r in c.execute(f"SELECT * FROM {t} ORDER BY id")] for t in ("sources","raw_events","evidence")}
+    out=sink.persist_semantic_event_material_receipt(second,conn=c)
+    assert out.status=="mismatch" and out.row_id==0 and out.raw_write is None and out.identity is None
+    assert c.in_transaction and {t:[tuple(r) for r in c.execute(f"SELECT * FROM {t} ORDER BY id")] for t in before}==before
+    c.commit()
+    assert c.execute("SELECT count(*) FROM evidence").fetchone()[0]==1
+    assert c.execute("SELECT count(*) FROM sources WHERE locator='pending'").fetchone()[0]==1
+
+
+def test_receipt_l4_replay_and_provenance_conflict():
+    a=event(metadata={"dedup_count":1},source_declared_role="user")
+    first=receipt(a)
+    assert first.status=="new_exact"
+    assert receipt(replace(a,metadata={"dedup_count":2})).status=="existing_exact"
+    changed=receipt(replace(a,source_declared_role="assistant"))
+    assert changed.status=="mismatch" and changed.row_id==0 and changed.identity is None
+    assert get_conn().execute("SELECT count(*) FROM evidence").fetchone()[0]==1

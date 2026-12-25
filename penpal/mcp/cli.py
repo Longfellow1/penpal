@@ -5,6 +5,8 @@ import os
 import shlex
 import shutil
 import sys
+import sqlite3
+from pathlib import Path
 
 import click
 
@@ -150,8 +152,12 @@ def _older_daemon_holds_database(db_path) -> int | None:
               help="Opt in to explicit unreviewed judgment asset creation and listing.")
 @click.option("--experimental-trace-rollup", is_flag=True, default=False,
               help="Opt in to read-only anchored stored trace aggregation.")
+@click.option("--experimental-time-projection-manifest", type=click.Path(path_type=Path),
+              help="Explicit local owner manifest for indexed trace rollup.")
 def serve_command(experimental_event_preview: bool = False, experimental_judgment_assets: bool = False,
-                  experimental_trace_rollup: bool = False) -> None:
+                  experimental_trace_rollup: bool = False, experimental_time_projection_manifest=None) -> None:
+    if experimental_time_projection_manifest is not None and not experimental_trace_rollup:
+        raise click.ClickException("The projection requires --experimental-trace-rollup.")
     parent_pid = os.getppid()
     from penpal.mcp import tools
     from penpal.mcp.server import serve_stdio
@@ -199,7 +205,71 @@ def serve_command(experimental_event_preview: bool = False, experimental_judgmen
         opts["experimental_judgment_assets"] = True
     if experimental_trace_rollup:
         opts["experimental_trace_rollup"] = True
+    if experimental_time_projection_manifest is not None:
+        from penpal.store.time_projection_manifest import load_manifest
+        try:
+            opts["projection_generations"] = load_manifest(experimental_time_projection_manifest)
+        except (OSError, ValueError, TypeError):
+            raise click.ClickException("Invalid or unavailable projection manifest.") from None
     serve_stdio(parent_pid=parent_pid, **opts)
+
+
+@mcp_group.command("prepare-time-projection", help="Explicitly prepare local indexed trace lanes.")
+@click.option("--scope", multiple=True, required=True, help="Exact source:bucket lane; repeat for more lanes.")
+@click.option("--manifest", type=click.Path(path_type=Path), required=True)
+@click.option("--max-batches", type=click.IntRange(1, 1000), default=100, show_default=True)
+@click.option("--resume", is_flag=True, help="Continue the manifest's existing generations.")
+def prepare_time_projection(scope, manifest, max_batches, resume):
+    from penpal.store import event_time as et
+    from penpal.store.db import get_conn
+    from penpal.store.time_projection_manifest import MAX_LANES, create_manifest, load_manifest
+    from penpal.utils.paths import DatabasePathConflict
+
+    try:
+        lanes = {et._scope_args(*item.rsplit(":", 1)) for item in scope}
+        if not 0 < len(lanes) <= MAX_LANES:
+            raise ValueError("invalid lanes")
+        path = Config.load().db_path_expanded
+        if read_schema_version(path) != SCHEMA_VERSION:
+            raise ValueError("current schema required")
+        init_db(path)
+        conn = get_conn()
+        if resume:
+            generations = load_manifest(manifest)
+            if set(generations) != lanes:
+                raise ValueError("manifest scopes differ")
+        else:
+            if manifest.exists() or manifest.is_symlink():
+                raise ValueError("manifest already exists")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                generations = {lane: et.begin_scope(conn, *lane) for lane in sorted(lanes)}
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+            create_manifest(manifest, generations)
+        ready = False
+        for _ in range(max_batches):
+            ready = True
+            for lane, generation in generations.items():
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    state = et.rebuild_batch(conn, *lane, generation)
+                    if state["status"] == "unknown":
+                        raise ValueError("manifest generation unavailable")
+                    conn.commit()
+                except BaseException:
+                    conn.rollback()
+                    raise
+                ready &= state["status"] == "ready"
+            if ready:
+                break
+        click.echo(json.dumps({"status": "ready" if ready else "incomplete"}))
+        if not ready:
+            raise click.exceptions.Exit(2)
+    except (OSError, TypeError, ValueError, sqlite3.Error, DatabasePathConflict):
+        raise click.ClickException("Projection preparation failed; verify the local manifest and database.") from None
 
 
 @mcp_group.command("grant", help="Authorize an AI client: creates a token (shown once) and prints connection config.")

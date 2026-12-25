@@ -73,9 +73,9 @@ def env(tmp_path: Path, monkeypatch):
     close()
 
 
-def _sync() -> int:
+def _sync(failures=None) -> int:
     now = datetime.now(timezone.utc)
-    n = sum(1 for _ in registry.read_all(datetime(2000, 1, 1, tzinfo=timezone.utc), now, source="claude_code"))
+    n = sum(1 for _ in registry.read_all(datetime(2000, 1, 1, tzinfo=timezone.utc), now, source="claude_code", failures=failures))
     flush_named_entity_backfill()
     return n
 
@@ -350,7 +350,7 @@ def test_stdio_subprocess_end_to_end(env, token) -> None:
 
 # ── lead review fixes ─────────────────────────────────────────────────────────
 
-def test_dedup_hit_on_legacy_row_backfills_provenance(env) -> None:
+def test_dedup_hit_on_unbound_legacy_row_preserves_capture_without_rebinding(env, token) -> None:
     from penpal.sources.sink import semantic_event_to_raw_event
     from penpal.store.repository import insert_raw_event
 
@@ -366,13 +366,22 @@ def test_dedup_hit_on_legacy_row_backfills_provenance(env) -> None:
     assert _count_events() == 3
     assert get_conn().execute("SELECT count(*) FROM raw_events WHERE source_id IS NOT NULL").fetchone()[0] == 0
 
-    _sync()
-
     conn = get_conn()
-    assert _count_events() == 3  # still one row per message
-    rows = conn.execute("SELECT source_id, external_id, bucket, kind FROM raw_events").fetchall()
-    assert all(r["source_id"] is not None and r["external_id"] and r["bucket"] == "Work" and r["kind"] == "message" for r in rows)
-    assert conn.execute("SELECT count(*) FROM evidence").fetchone()[0] == 3
+    original = [tuple(r) for r in conn.execute("SELECT * FROM raw_events ORDER BY id")]
+    failures = registry.ScanFailures()
+    assert _sync(failures) == 3  # observations read; none newly admitted
+    assert failures == failures.material_conflicts == {"claude_code"}
+    assert [tuple(r) for r in conn.execute("SELECT * FROM raw_events ORDER BY id")] == original
+    assert conn.execute("SELECT count(*) FROM evidence").fetchone()[0] == 0
+    assert conn.execute("SELECT count(*) FROM sync_cursors WHERE cursor IS NOT NULL").fetchone()[0] == 0
+
+    # Captured legacy text remains searchable in its existing scope, without
+    # inventing an original-source locator, evidence ID or authorship claim.
+    data = _payload(_call(token, keywords=["zebrafish"]))
+    assert data["status"] == "ok" and len(data["results"]) == 2
+    assert all("zebrafish" in hit["snippet"] and not hit.get("evidence_id")
+               for hit in data["results"])
+
 
 
 def test_dedup_backfill_never_overwrites_existing_values(env) -> None:

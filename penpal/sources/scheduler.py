@@ -9,12 +9,14 @@ from typing import Callable, Iterator, Protocol
 from penpal.capture.capture_control import source_writes_allowed
 from penpal.capture.workspace_events import NSWorkspaceEventSource
 from penpal.sources.history_gate import historical_imports_allowed
-from penpal.sources.registry import list_sources, read_all
+from penpal.sources.registry import ScanFailures, list_sources, read_all
 from penpal.sources.types import DataSource, SemanticEvent
 from penpal.utils.logging import get_logger
 
 LOGGER = get_logger("sources.scheduler")
 DEFAULT_STOP_TIMEOUT_SEC: float = 10.0
+MATERIAL_CONFLICT_BACKOFF_SEC = 600.0
+MATERIAL_CONFLICT_MAX_BACKOFF_SEC = 3600.0
 
 
 def _normalize_app_token(value: str) -> str:
@@ -140,6 +142,8 @@ class SourcesScheduler:
 
         self._last_trigger_mono: dict[str, float] = {}
         self._last_success_utc: dict[str, datetime] = {}
+        self._material_conflict_attempts: dict[str, int] = {}
+        self._material_conflict_retry_mono: dict[str, float] = {}
 
     @property
     def enabled(self) -> bool:
@@ -400,6 +404,8 @@ class SourcesScheduler:
     def _claim_scan(self, plugin_name: str, *, reason: str) -> bool:
         now_mono = self._monotonic_fn()
         with self._lock:
+            if now_mono < self._material_conflict_retry_mono.get(plugin_name, 0):
+                return False
             if plugin_name in self._in_flight:
                 LOGGER.debug("sources scheduler in-flight skip plugin=%s reason=%s", plugin_name, reason)
                 return False
@@ -422,7 +428,7 @@ class SourcesScheduler:
             since = self._scan_since(plugin_name, now)
 
             events = 0
-            failures: set[str] = set()
+            failures = ScanFailures()
             try:
                 for _ in self._read_all_fn(
                     since,
@@ -433,6 +439,13 @@ class SourcesScheduler:
                 ):
                     events += 1
                 if plugin_name in failures:
+                    if plugin_name in failures.material_conflicts:
+                        with self._lock:
+                            attempts = min(4, self._material_conflict_attempts.get(plugin_name, 0) + 1)
+                            self._material_conflict_attempts[plugin_name] = attempts
+                            delay = min(MATERIAL_CONFLICT_MAX_BACKOFF_SEC, MATERIAL_CONFLICT_BACKOFF_SEC * 2**(attempts - 1))
+                            self._material_conflict_retry_mono[plugin_name] = self._monotonic_fn() + delay
+                        LOGGER.warning("source incomplete: material conflict plugin=%s retry_after_sec=%d", plugin_name, delay)
                     # Keep the window where it was: the same span is read again next round (H6, M5).
                     LOGGER.warning(
                         "sources scheduler scan incomplete plugin=%s reason=%s events=%s since=%s; window kept",
@@ -444,6 +457,8 @@ class SourcesScheduler:
                     return
                 with self._lock:
                     self._last_success_utc[plugin_name] = now
+                    self._material_conflict_attempts.pop(plugin_name, None)
+                    self._material_conflict_retry_mono.pop(plugin_name, None)
                 self._window_store.save(plugin_name, now)
                 LOGGER.info(
                     "sources scheduler scan done plugin=%s reason=%s events=%s since=%s until=%s",

@@ -141,9 +141,8 @@ def test_supported_writer_bounded_backfill_dirty_and_hidden(db):
     assert status(db,g)=={"status":"dirty","time_state":"unknown"}
     assert drain(db,g)=={"status":"ready","time_state":"valid"}
     assert insert(db,999,"2026-03-01T08:00:00+08:00")==late
-    # Existing supported dedup conservatively dirties that tracked lane.
-    assert status(db,g)["status"]=="dirty"
-    assert drain(db,g)["status"]=="ready"
+    # A dedup replay did not change material and cannot dirty a lane.
+    assert status(db,g)["status"]=="ready"
     plan=" ".join(r[3] for r in db.execute("EXPLAIN QUERY PLAN SELECT id,CASE WHEN source=? AND bucket=? THEN 1 ELSE 0 END "
         "FROM raw_events NOT INDEXED WHERE id<=? AND id>? ORDER BY id LIMIT ?",("claude_code","Work",10**10,0,128)))
     assert "INTEGER PRIMARY KEY" in plan and "TEMP B-TREE" not in plan
@@ -181,8 +180,7 @@ def test_replace_conflict_without_recursive_delete_triggers(db):
                "VALUES('claude_code','semantic_event','2026-03-01T00:00:00+00:00','2026-03-01','replacement','hash-1','Private')")
     db.commit()
     assert db.execute("SELECT 1 FROM raw_events WHERE id=?",(i,)).fetchone() is None
-    assert status(db,g)["status"]=="dirty"
-    assert drain(db,g)["status"]=="ready"
+    assert status(db,g)["status"]=="ready"
     assert not projected(db,g)
 
 
@@ -236,5 +234,95 @@ def test_secondary_unique_replace_victim_dirty(db):
                "VALUES('claude_code','semantic_event','2026-03-02','2026-03-02','new','Private',1,'external')")
     db.commit()
     assert db.execute("SELECT 1 FROM raw_events WHERE id=?",(i,)).fetchone() is None
-    assert status(db,g)["status"]=="dirty"
-    assert drain(db,g)["status"]=="ready" and not projected(db,g)
+    assert status(db,g)["status"]=="ready" and not projected(db,g)
+
+@pytest.mark.parametrize("recursive", [0, 1])
+def test_ignored_cross_scope_conflicts_and_key_freshness(db, recursive):
+    db.execute(f"PRAGMA recursive_triggers={recursive}")
+    i = insert(db, 1)
+    hidden = insert(db, 2, bucket="Private")
+    g = begin(db)
+    assert drain(db, g)["status"] == "ready"
+    db.execute("INSERT OR IGNORE INTO raw_events(source,event_type,ts_start,created_at,content_hash,bucket) "
+               "VALUES('claude_code','semantic_event','2026-03-01T00:00:00+00:00','2026-03-01','hash-1','Private')")
+    db.execute("UPDATE OR IGNORE raw_events SET content_hash='hash-1' WHERE id=?", (hidden,))
+    db.commit()
+    assert status(db, g)["status"] == "ready"
+    assert len(projected(db, g)) == 1
+    db.execute("UPDATE raw_events SET content_hash='new-key' WHERE id=?", (i,))
+    db.commit()
+    assert status(db, g)["status"] == "ready"
+    db.execute("INSERT OR REPLACE INTO raw_events(source,event_type,ts_start,created_at,content_hash,bucket) "
+               "VALUES('claude_code','semantic_event','2026-03-01T00:00:00+00:00','2026-03-01','new-key','Private')")
+    db.commit()
+    assert status(db, g)["status"] == "ready" and not projected(db, g)
+
+
+@pytest.mark.parametrize("recursive", [0, 1])
+def test_pending_replace_victim_and_update_external_key(db, recursive):
+    db.execute(f"PRAGMA recursive_triggers={recursive}")
+    db.execute("INSERT INTO sources(id,type,locator,created_at) VALUES(1,'claude_code','synthetic://source','2026-03-01')")
+    db.commit()
+    g = begin(db)
+    assert drain(db,g)["status"] == "ready"
+    victim=db.execute("INSERT INTO raw_events(source,event_type,ts_start,created_at,content_hash,bucket,source_id,external_id) "
+                     "VALUES('claude_code','semantic_event','2026-03-01','2026-03-01','old','Work',1,'external')").lastrowid
+    hidden=db.execute("INSERT INTO raw_events(source,event_type,ts_start,created_at,content_hash,bucket,source_id,external_id) "
+                     "VALUES('claude_code','semantic_event','2026-03-02','2026-03-01','hidden','Private',1,'other')").lastrowid
+    db.commit()
+    assert status(db,g)["status"] == "dirty"
+    db.execute("UPDATE raw_events SET external_id='new-key' WHERE id=?", (victim,))
+    db.commit()
+    db.execute("UPDATE OR IGNORE raw_events SET external_id='new-key' WHERE id=?", (hidden,))
+    db.commit()
+    assert status(db,g)["status"] == "dirty"
+    db.execute("BEGIN IMMEDIATE")
+    db.execute("UPDATE OR REPLACE raw_events SET external_id='new-key' WHERE id=?", (hidden,))
+    assert et.scope_status(db,"claude_code","Work",g)["status"] == "ready"
+    db.rollback()
+    assert status(db,g)["status"] == "dirty"
+    db.execute("UPDATE OR REPLACE raw_events SET external_id='new-key' WHERE id=?", (hidden,))
+    db.commit()
+    assert status(db,g)["status"] == "ready" and not projected(db,g)
+
+
+@pytest.mark.parametrize("recursive", [0, 1])
+def test_projected_external_conflict_after_identity_change(db, recursive):
+    db.execute(f"PRAGMA recursive_triggers={recursive}")
+    db.execute("INSERT INTO sources(id,type,locator,created_at) VALUES(1,'claude_code','synthetic://source','2026-03-01')")
+    db.execute("INSERT INTO sources(id,type,locator,created_at) VALUES(2,'claude_code','synthetic://second','2026-03-01')")
+    victim=db.execute("INSERT INTO raw_events(source,event_type,ts_start,created_at,content_hash,bucket,source_id,external_id) "
+                     "VALUES('claude_code','semantic_event','2026-03-01','2026-03-01',NULL,'Work',1,'external')").lastrowid
+    hidden=db.execute("INSERT INTO raw_events(source,event_type,ts_start,created_at,content_hash,bucket,source_id,external_id) "
+                     "VALUES('claude_code','semantic_event','2026-03-02','2026-03-01','hidden','Private',1,'other')").lastrowid
+    db.commit()
+    g=begin(db)
+    assert drain(db,g)["status"]=="ready"
+    db.execute("UPDATE raw_events SET source_id=2,external_id=? WHERE id=?", (b"blob-key",victim))
+    db.commit()
+    assert status(db,g)["status"]=="ready"
+    # INTEGER affinity applies to source_id; BLOB external identity is not text.
+    db.execute("UPDATE OR IGNORE raw_events SET source_id='2',external_id=? WHERE id=?", (b"blob-key",hidden))
+    db.commit()
+    assert status(db,g)["status"]=="ready" and len(projected(db,g))==1
+    db.execute("UPDATE OR REPLACE raw_events SET source_id='2',external_id=? WHERE id=?", (b"blob-key",hidden))
+    db.commit()
+    assert status(db,g)["status"]=="ready" and not projected(db,g)
+
+
+@pytest.mark.parametrize("recursive", [0, 1])
+def test_null_empty_hash_replace_and_replay(db, recursive):
+    db.execute(f"PRAGMA recursive_triggers={recursive}")
+    db.execute("INSERT INTO raw_events(source,event_type,ts_start,created_at,content_hash,bucket) "
+               "VALUES('claude_code','semantic_event','2026-03-01','2026-03-01',NULL,'Work')")
+    db.commit()
+    g=begin(db)
+    assert drain(db,g)["status"]=="ready"
+    db.execute("INSERT OR IGNORE INTO raw_events(source,event_type,ts_start,created_at,content_hash,bucket) "
+               "VALUES('claude_code','semantic_event','2026-03-01','2026-03-01','','Private')")
+    db.commit()
+    assert status(db,g)["status"]=="ready" and len(projected(db,g))==1
+    db.execute("INSERT OR REPLACE INTO raw_events(source,event_type,ts_start,created_at,content_hash,bucket) "
+               "VALUES('claude_code','semantic_event','2026-03-01','2026-03-01','','Private')")
+    db.commit()
+    assert status(db,g)["status"]=="ready" and not projected(db,g)

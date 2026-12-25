@@ -93,10 +93,12 @@ def _materialize(conn, source, bucket, generation, ident):
                      (ident,source,bucket))
     else:
         utc, quality = (None,"unknown") if row["ts_type"]=="text" and row["ts"] is None else normalize_time(row["ts"])
-        conn.execute("""INSERT INTO event_time_projection(id,source,bucket,generation,event_type,utc,quality)
-            VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET source=excluded.source,bucket=excluded.bucket,
-            generation=excluded.generation,event_type=excluded.event_type,utc=excluded.utc,quality=excluded.quality""",
-                     (ident,source,bucket,generation,row["typ"],utc,quality))
+        conn.execute("""INSERT INTO event_time_projection(id,source,bucket,generation,event_type,utc,quality,raw_ts,raw_hash,raw_source_id,raw_external_id)
+            SELECT id,source,bucket,?,?,?,?,ts_start,content_hash,source_id,external_id FROM raw_events
+            WHERE id=? AND source=? AND bucket=? ON CONFLICT(id) DO UPDATE SET source=excluded.source,bucket=excluded.bucket,
+            generation=excluded.generation,event_type=excluded.event_type,utc=excluded.utc,quality=excluded.quality,
+            raw_ts=excluded.raw_ts,raw_hash=excluded.raw_hash,raw_source_id=excluded.raw_source_id,raw_external_id=excluded.raw_external_id""",
+                     (generation,row["typ"],utc,quality,ident,source,bucket))
     # A stale worker cannot erase another generation's pending work.
     conn.execute("DELETE FROM event_time_pending WHERE id=? AND source=? AND bucket=? AND generation=?",
                  (ident,source,bucket,generation))

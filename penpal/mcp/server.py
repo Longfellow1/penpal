@@ -144,6 +144,7 @@ def build_server(
     experimental_event_preview: bool = False,
     experimental_judgment_assets: bool = False,
     experimental_trace_rollup: bool = False,
+    projection_generations: dict | None = None,
 ) -> FastMCP:
     """Token and client id are read at call time and checked against the DB on every call, so a
     revoked / rotated token takes effect immediately. The client id comes from env PENPAL_CLIENT
@@ -352,7 +353,8 @@ def build_server(
         def get_anchored_trace_rollup(start: Any, end: Any, sources: Any,
                                       source_declared_roles: Any = None) -> CallToolResult:
             return _result(get_rollup(token_provider(), start, end, sources,
-                                      source_declared_roles, client=client_provider()), include_capture_health=False)
+                                      source_declared_roles, client=client_provider(), projection_generations=projection_generations),
+                           include_capture_health=False)
 
     @server.tool(description=RATE_DESCRIPTION)
     def rate_result(
@@ -400,7 +402,8 @@ def build_server(
 
 
 def serve_stdio(*, parent_pid: int | None = None, experimental_event_preview: bool = False,
-                experimental_judgment_assets: bool = False, experimental_trace_rollup: bool = False) -> None:
+                experimental_judgment_assets: bool = False, experimental_trace_rollup: bool = False,
+                projection_generations: dict | None = None) -> None:
     from penpal.mcp.transport import serve_stdio as run_stdio
 
     opts = {}
@@ -410,5 +413,7 @@ def serve_stdio(*, parent_pid: int | None = None, experimental_event_preview: bo
         opts["experimental_judgment_assets"] = True
     if experimental_trace_rollup:
         opts["experimental_trace_rollup"] = True
+    if projection_generations is not None:
+        opts["projection_generations"] = projection_generations
     server = build_server(**opts)
     run_stdio(server, parent_pid=parent_pid)

@@ -97,7 +97,7 @@ def _read(token, client, grant, stamp, sources, since, until, roles, deadline):
         conn.close()
 
 
-def get_rollup(token, start, end, sources, roles=None, *, client=None):
+def get_rollup(token, start, end, sources, roles=None, *, client=None, projection_generations=None):
     try:
         stamp = database_authority_stamp()
         decision, denied = tools._gate(token, client, TOOL)
@@ -123,7 +123,12 @@ def get_rollup(token, start, end, sources, roles=None, *, client=None):
         policy = tools._publication_policy_stamp()
         deadline = monotonic() + SECONDS
         args = (token, client, decision.grant, stamp, sources, since, until, roles, deadline)
-        first = _read(*args)
+        reader = _read
+        if projection_generations is not None:
+            from penpal.mcp.time_projection_read import ProjectionRead
+
+            reader = ProjectionRead(projection_generations)
+        first = reader(*args)
         database_authority_stamp(expected=stamp)
         current = check_access(token, client, "read")
         if current.grant != decision.grant:
@@ -134,7 +139,7 @@ def get_rollup(token, start, end, sources, roles=None, *, client=None):
                      reason_code=first["status"], scope=current.scope)
         # Re-evaluate the whole bounded visible aggregate after tentative audit, in
         # a fresh snapshot. A global change counter could leak unrelated writes.
-        result = _read(*args) if first["status"] == "ok" else first
+        result = reader(*args) if first["status"] == "ok" else first
         if first != result and result["status"] != "permission_denied":
             result = incomplete()
         database_authority_stamp(expected=stamp)

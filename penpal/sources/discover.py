@@ -18,7 +18,7 @@ from penpal.config import Config
 from penpal.foundation.approval_store import ApprovalRecord, ApprovalStore
 from penpal.sources.discoverers import CandidateSource, discover_all_candidates
 from penpal.sources.importer import DEFAULT_BATCH_SIZE
-from penpal.sources.registry import discover_all, get_source, list_sources, read_all, source_availability
+from penpal.sources.registry import ScanFailures, discover_all, get_source, list_sources, read_all, source_availability
 from penpal.sources.types import DataSourceInstance, SemanticEvent
 from penpal.utils.paths import get_wechat_authorization_path
 from penpal.sources.wechat_probe import (
@@ -286,13 +286,21 @@ def read_command(source_name: str | None, since: str | None, until: str | None, 
 
     init_db(Config.load().db_path_expanded)
 
-    for event in read_all(since_dt, until_dt, source=source_name):
+    failures = ScanFailures()
+    for event in read_all(since_dt, until_dt, source=source_name, failures=failures):
         if as_json:
             click.echo(json.dumps(_event_to_json_dict(event), ensure_ascii=False))
             continue
         click.echo(
             f"{event.time.isoformat()}\t{event.source}\t{event.actor}\t{event.intent}\t{event.artifact}"
         )
+    _report_incomplete_scan(failures)
+
+
+def _report_incomplete_scan(failures: ScanFailures) -> None:
+    if failures:
+        names = ", ".join(sorted(failures))
+        raise click.ClickException(f"source scan incomplete ({names}); cursor retained; output reflects read, not stored events")
 
 
 @sources_group.command("sync")
@@ -309,12 +317,14 @@ def sync_command(source_name: str | None, lookback_hours: int) -> None:
     _require_history_gate_open()
     now = datetime.now(timezone.utc)
     counts: dict[str, int] = {}
-    for event in read_all(now - timedelta(hours=lookback_hours), now, source=source_name):
+    failures = ScanFailures()
+    for event in read_all(now - timedelta(hours=lookback_hours), now, source=source_name, failures=failures):
         counts[event.source] = counts.get(event.source, 0) + 1
     if not counts:
         click.echo("no new events")
     for name, count in sorted(counts.items()):
         click.echo(f"{name}\t{count}")
+    _report_incomplete_scan(failures)
 
 
 @sources_group.command("import")
