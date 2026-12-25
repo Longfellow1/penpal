@@ -103,6 +103,13 @@ def _schema_digest(c):
 def schema_valid(c):
     """Accidental drift detection, not hostile-owner/restore attestation."""
     try:
+        # Old explicitly installed fixtures used a lifetime-keyed location pin.
+        # Its hashes cannot reconstruct stable locations after row churn. Reject
+        # that incompatible schema even when its original DDL seal is valid;
+        # this is fixture-only and no migration/re-adoption route is registered.
+        pin_cols=tuple((x[1],x[3]) for x in c.execute("PRAGMA table_info(native_graph_fixture_instance_pin)"))
+        if pin_cols!=(("instance_key",0),("fingerprint",1),("generation",1),("registration_binding",1),("container_binding",1)):
+            return False
         row=c.execute("SELECT definition_digest FROM native_graph_schema_seal WHERE singleton=1").fetchone()
         return bool(row and row[0]==_schema_digest(c))
     except sqlite3.Error:
@@ -119,7 +126,7 @@ def create_graph_tables(c):
         "CREATE TABLE native_graph_source_lifetime(source_id INTEGER PRIMARY KEY,lifetime TEXT NOT NULL UNIQUE)",
         "INSERT INTO native_graph_source_lifetime SELECT id,lower(hex(randomblob(16))) FROM sources",
         """CREATE TABLE native_graph_fixture_instance_pin(instance_key TEXT PRIMARY KEY,
-        fingerprint TEXT NOT NULL,generation TEXT NOT NULL)""",
+        fingerprint TEXT NOT NULL,generation TEXT NOT NULL,registration_binding TEXT NOT NULL,container_binding TEXT NOT NULL)""",
         """CREATE TABLE native_graph_partition(id TEXT PRIMARY KEY,source_id INTEGER NOT NULL,cursor_source_id INTEGER NOT NULL,
         source_type TEXT NOT NULL,bucket TEXT NOT NULL,generation TEXT NOT NULL,policy TEXT NOT NULL,manifest TEXT NOT NULL,
         iteration INTEGER NOT NULL,coverage TEXT NOT NULL CHECK(coverage IN ('complete','unknown')),revision TEXT NOT NULL,attempt TEXT NOT NULL)""",

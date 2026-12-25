@@ -34,13 +34,21 @@ class GraphTicket:
 class FixtureInstancePin:
     """Non-content fixture-owner path/incarnation fence, not real host attestation.
 
-    Stable path key excludes source inode, header, partition and producer
-    version. The fingerprint includes actual descriptor identity + manifest.
-    An existing pin is never replaced automatically, even for a new generation.
+    The stable location namespace is a refusal fence, not producer identity.
+    It excludes registration lifetimes, inode, header, partition and producer
+    version so registration churn cannot manufacture a new adoption namespace.
+    Bind descriptor identity/manifest, external generation, both current
+    registration lifetimes and the declared container identity separately.
+    A partitioned container may admit distinct partitions; a single-partition
+    container must keep its positively checked native root. Never auto-adopt
+    after any of those binding changes.
     """
     key: str
     fingerprint: str
     generation: str
+    registration_binding: str
+    container_cardinality: Literal["single_partition","partitioned"]
+    container_binding: str
 
 
 MATERIAL_IDENTITY_MODES=("legacy","partition_v1")
@@ -48,14 +56,31 @@ _MATERIAL_MARKER="__penpal_partition_material_v1"
 _MATERIAL_PREFIX="nmat1_"
 
 
-def fixture_instance_pin(a,path,identity,material_identity="legacy"):
+def _registration_binding(a):
+    return digest([a.source_type,a.scope.source_lifetime,a.scope.cursor_lifetime])
+
+
+def _container_binding(a,cardinality):
+    # Cardinality is a reviewed host contract, not inferred from the path,
+    # current material count or number of native rows. The reader must prove
+    # the single-partition root against its actual observation before commit.
+    if cardinality=="single_partition":
+        return digest([cardinality,a.scope.partition])
+    if cardinality=="partitioned":
+        return digest([cardinality])
+    raise ValueError("unsupported fixture container cardinality")
+
+
+def fixture_instance_pin(a,path,identity,material_identity="legacy",*,container_cardinality):
     if material_identity not in MATERIAL_IDENTITY_MODES:raise ValueError("invalid material identity mode")
-    # Preserve the prior dormant legacy pin bytes; only explicit v1
-    # qualification extends the identity contract.
+    # Preserve the descriptor fingerprint; material qualification extends it.
+    # A path identifies only the stable location of a previous admission fence.
+    # It does not prove the producer, restore generation, or path alias identity.
     fingerprint=[tuple(identity),a.manifest]
     if material_identity!="legacy":fingerprint.append(material_identity)
-    return FixtureInstancePin(digest([str(path.resolve()),a.scope.source_lifetime,a.scope.cursor_lifetime]),
-                              digest(fingerprint),a.generation)
+    return FixtureInstancePin(digest(["fixture-adoption-location-v2",str(path.resolve())]),
+                              digest(fingerprint),a.generation,_registration_binding(a),container_cardinality,
+                              _container_binding(a,container_cardinality))
 
 
 def qualify_material_event(a,node,event,mode):
@@ -121,8 +146,8 @@ def check_no_legacy_material(c,a,original,qualified,budget):
 
 
 def fixture_pin_matches(c,pin,*,allow_new=False):
-    row=c.execute("SELECT fingerprint,generation FROM native_graph_fixture_instance_pin WHERE instance_key=?",(pin.key,)).fetchone()
-    return bool((row is None and allow_new) or (row is not None and tuple(row)==(pin.fingerprint,pin.generation)))
+    row=c.execute("SELECT fingerprint,generation,registration_binding,container_binding FROM native_graph_fixture_instance_pin WHERE instance_key=?",(pin.key,)).fetchone()
+    return bool((row is None and allow_new) or (row is not None and tuple(row)==(pin.fingerprint,pin.generation,pin.registration_binding,pin.container_binding)))
 
 
 @dataclass(frozen=True,repr=False)
@@ -272,6 +297,9 @@ def commit_graph(packet:ObservationEnvelope,revalidate:Revalidate,*,invalidate:I
         or (packet.cursor_scope=="partition_only" and packet.candidate_cursor is not None)
         or type(packet.instance_pin) is not FixtureInstancePin
         or packet.instance_pin.generation!=a.generation
+        or packet.instance_pin.registration_binding!=_registration_binding(a)
+        or packet.instance_pin.container_cardinality not in ("single_partition","partitioned")
+        or packet.instance_pin.container_binding!=_container_binding(a,packet.instance_pin.container_cardinality)
         or packet.material_identity not in MATERIAL_IDENTITY_MODES
         or (packet.material_identity=="partition_v1" and packet.cursor_scope!="partition_only")):
         return CaptureOutcome("unsupported","invalid_observation_envelope")
@@ -288,8 +316,8 @@ def commit_graph(packet:ObservationEnvelope,revalidate:Revalidate,*,invalidate:I
             pin=packet.instance_pin
             if not fixture_pin_matches(c,pin,allow_new=True):
                 return CaptureOutcome("stale","fixture_instance_adoption_required")
-            c.execute("INSERT OR IGNORE INTO native_graph_fixture_instance_pin VALUES(?,?,?)",
-                      (pin.key,pin.fingerprint,pin.generation))
+            c.execute("INSERT OR IGNORE INTO native_graph_fixture_instance_pin VALUES(?,?,?,?,?)",
+                      (pin.key,pin.fingerprint,pin.generation,pin.registration_binding,pin.container_binding))
             if not source_writes_allowed(a.source_type,conn=c):
                 raise _ObservedStale("capture gate changed")
             if not packet.material and resolve_for_event(c,a.source_type,None)!=a.bucket:

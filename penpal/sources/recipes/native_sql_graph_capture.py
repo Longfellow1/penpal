@@ -104,7 +104,8 @@ class SqlGraphFixtureSession:
         self.probe=probe;self.adapter=adapter;self.request=request;self.destination=destination
         self.source_identity=initial[-1][0][:2];self.generation=initial_gen
         self.initial=initial;self.authority=self._authority(c,initial)
-        self.instance_pin=fixture_instance_pin(self.authority,self.probe.path,self.source_identity,self.request.material_identity)
+        self.instance_pin=fixture_instance_pin(self.authority,self.probe.path,self.source_identity,self.request.material_identity,
+                                               container_cardinality="partitioned")
 
     def _generation_valid(self):
         return bool(self.generation) and self.request.generation()==self.generation
