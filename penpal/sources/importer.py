@@ -14,6 +14,7 @@ from creating duplicate rows.
 from __future__ import annotations
 
 import itertools
+import sqlite3
 import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -60,6 +61,7 @@ def import_source(
     until: datetime,
     batch_size: int = DEFAULT_BATCH_SIZE,
     on_batch: Callable[[ImportResult], None] | None = None,
+    recorded_cohort=None,
 ) -> ImportResult:
     """Import one registered source in batches. `on_batch` runs after each committed batch; tests use it to
     simulate an interruption (an exception raised there is recorded as "interrupted" and re-raised)."""
@@ -70,6 +72,15 @@ def import_source(
         raise ValueError("batch_size must be >= 1")
     if not source_writes_allowed(name):
         return ImportResult(source=name, status="skipped", reason="switched_off")
+    if recorded_cohort is not None:
+        from penpal.store.recorded_relation_owner import RecordingRefused
+        try:
+            result=plugin.record_cohort(*recorded_cohort)
+        except RecordingRefused as exc:
+            return ImportResult(source=name,status=STATE_FAILED,reason=f"recorded_cohort_incomplete:{exc}")
+        except (AttributeError,OSError,ValueError,RuntimeError,sqlite3.Error):
+            return ImportResult(source=name,status=STATE_FAILED,reason="recorded_cohort_incomplete")
+        return ImportResult(source=name,status=STATE_DONE,batches=int(result.events>0),events=result.events)
     state = _probe(plugin)
     if not state.available:
         return ImportResult(source=name, status="skipped", reason=state.reason)
@@ -102,7 +113,9 @@ def import_source(
                     LOGGER.warning("import persist failed source=%s ref=%s: %s", name, event.raw_ref, exc)
                     failed = True
                     break
-            _commit(plugin, failed=failed)
+            if not _commit(plugin, failed=failed):
+                failed=True
+                result.reason="recorded_cohort_incomplete:ordinary_cursor_owner"
             if failed:
                 result.status = STATE_FAILED
                 _save_progress(result, STATE_FAILED)
@@ -194,14 +207,20 @@ def _dedup_batch(batch: list[SemanticEvent], cleaning_config) -> list[SemanticEv
     return deduped
 
 
-def _commit(plugin: DataSource, *, failed: bool) -> None:
+def _commit(plugin: DataSource, *, failed: bool) -> bool:
     commit = getattr(plugin, "commit_cursors", None)
     if commit is None:
-        return
+        return True
+    from penpal.store.recorded_relation_owner import RecordingRefused
     try:
         commit(failed=failed)
-    except Exception as exc:  # pragma: no cover - defensive
+        return True
+    except RecordingRefused:
+        LOGGER.warning("recorded cohort owns ordinary cursor for %s",plugin.name)
+        return False
+    except Exception as exc:  # pragma: no cover - preserve legacy generic failure behavior
         LOGGER.warning("cursor commit failed for %s: %s", plugin.name, exc)
+        return True
 
 
 def _save_progress(result: ImportResult, state: str) -> None:
