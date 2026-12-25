@@ -13,7 +13,7 @@ import click
 from penpal.config import Config
 from penpal.i18n import T
 from penpal.mcp.auth import CLIENT_ENV, TOKEN_ENV
-from penpal.store.db import DatabaseSchemaTooNewError, init_db, read_schema_version
+from penpal.store.db import DatabaseSchemaTooNewError, init_db, read_schema_version, canonical_supported_schema
 from penpal.store.migrations import SCHEMA_VERSION
 
 HOSTS = ("claude", "codex", "cursor", "generic")
@@ -230,7 +230,8 @@ def prepare_time_projection(scope, manifest, max_batches, resume):
         if not 0 < len(lanes) <= MAX_LANES:
             raise ValueError("invalid lanes")
         path = Config.load().db_path_expanded
-        if read_schema_version(path) != SCHEMA_VERSION:
+        recorded=read_schema_version(path)
+        if recorded is None or recorded < SCHEMA_VERSION or recorded != canonical_supported_schema(path,recorded):
             raise ValueError("current schema required")
         init_db(path)
         conn = get_conn()

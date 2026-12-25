@@ -27,8 +27,7 @@ from penpal.foundation.runtime_record import (
 )
 from penpal.store.models import RawEvent
 from penpal.store.repository import get_state
-from penpal.store.db import DatabaseSchemaTooNewError, read_schema_version
-from penpal.store.migrations import SCHEMA_VERSION
+from penpal.store.db import DatabaseSchemaTooNewError, read_schema_version, canonical_supported_schema
 
 
 def _record_runtime_event(manager, event: RawEvent) -> None:
@@ -181,12 +180,13 @@ def _write_runtime_record(manager, force: bool = False) -> None:
 
 def initialize_runtime_record(manager, started_at: str) -> None:
     manager._runtime_progress["core_loop"] = Progress(0, started_at)
+    recorded=read_schema_version(manager.config.db_path_expanded) if manager._runtime_identity is None else None
     identity = manager._runtime_identity or make_identity(
         code_fingerprint=code_fingerprint(),
         package_version=__version__,
         config_fingerprint=config_fingerprint(),
-        database_schema_version=read_schema_version(manager.config.db_path_expanded),
-        supported_schema_version=SCHEMA_VERSION,
+        database_schema_version=recorded,
+        supported_schema_version=canonical_supported_schema(manager.config.db_path_expanded,recorded),
     )
     manager._runtime_identity = identity
     restart_note = take_restart_note()

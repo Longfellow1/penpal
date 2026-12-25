@@ -125,6 +125,27 @@ def read_app_state(db_path: Path, key: str) -> str | None:
             conn.close()
 
 
+def canonical_supported_schema(db_path: Path, recorded: int | None = None) -> int:
+    """Default target is 45; only sealed compatible OFF is ordinary 46."""
+    if recorded is None:
+        recorded=read_schema_version(db_path)
+    if recorded is not None and recorded>SCHEMA_VERSION:
+        from penpal.store.recorded_compatibility import compatible_off_path_allowed
+        if compatible_off_path_allowed(_resolve_read_authority(db_path),recorded):
+            return recorded
+    return SCHEMA_VERSION
+
+
+def _connection_schema_allowed(conn,recorded):
+    if recorded<=SCHEMA_VERSION:
+        return True
+    from penpal.store.recorded_compatibility import compatible_off_connection_allowed
+    if compatible_off_connection_allowed(conn,recorded):
+        return True
+    from penpal.store.recorded_stage import candidate_connection_allowed
+    return candidate_connection_allowed(conn,recorded)
+
+
 def _raise_if_schema_too_new(conn: sqlite3.Connection) -> None:
     exists = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_schema_version'"
@@ -133,10 +154,8 @@ def _raise_if_schema_too_new(conn: sqlite3.Connection) -> None:
         return
     row = conn.execute("SELECT MAX(version) FROM _schema_version").fetchone()
     recorded = int(row[0] or 0) if row else 0
-    if recorded > SCHEMA_VERSION:
-        from penpal.store.recorded_stage import candidate_connection_allowed
-        if not candidate_connection_allowed(conn,recorded):
-            raise DatabaseSchemaTooNewError(recorded)
+    if not _connection_schema_allowed(conn,recorded):
+        raise DatabaseSchemaTooNewError(recorded)
 
 
 def _file_identity(path: Path) -> tuple[int, int]:
@@ -198,7 +217,8 @@ def init_db(db_path: Path):
         recorded_schema = read_schema_version(target)
         if recorded_schema is not None and recorded_schema > SCHEMA_VERSION:
             from penpal.store.recorded_stage import candidate_path_allowed
-            if not candidate_path_allowed(target,recorded_schema):
+            if (canonical_supported_schema(target,recorded_schema)<recorded_schema
+                    and not candidate_path_allowed(target,recorded_schema)):
                 raise DatabaseSchemaTooNewError(recorded_schema)
         if not target.exists():
             # Only the locked authority selection may create a database. Ordinary connections never do.
@@ -276,10 +296,8 @@ def get_conn() -> sqlite3.Connection:
     conn = _get_conn()
     row = conn.execute("SELECT MAX(version) FROM _schema_version").fetchone()
     recorded_schema = int(row[0] or 0)
-    if recorded_schema > SCHEMA_VERSION:
-        from penpal.store.recorded_stage import candidate_connection_allowed
-        if not candidate_connection_allowed(conn,recorded_schema):
-            raise DatabaseSchemaTooNewError(recorded_schema)
+    if not _connection_schema_allowed(conn,recorded_schema):
+        raise DatabaseSchemaTooNewError(recorded_schema)
     return conn
 
 
