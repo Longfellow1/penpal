@@ -126,12 +126,12 @@ def read_app_state(db_path: Path, key: str) -> str | None:
 
 
 def canonical_supported_schema(db_path: Path, recorded: int | None = None) -> int:
-    """Default target is 45; only sealed compatible OFF is ordinary 46."""
+    """Default target is 45; only shipped sealed compatible profiles are ordinary 46."""
     if recorded is None:
         recorded=read_schema_version(db_path)
     if recorded is not None and recorded>SCHEMA_VERSION:
-        from penpal.store.recorded_compatibility import compatible_off_path_allowed
-        if compatible_off_path_allowed(_resolve_read_authority(db_path),recorded):
+        from penpal.store.recorded_compatibility import compatible_path_allowed
+        if compatible_path_allowed(_resolve_read_authority(db_path),recorded):
             return recorded
     return SCHEMA_VERSION
 
@@ -139,8 +139,8 @@ def canonical_supported_schema(db_path: Path, recorded: int | None = None) -> in
 def _connection_schema_allowed(conn,recorded):
     if recorded<=SCHEMA_VERSION:
         return True
-    from penpal.store.recorded_compatibility import compatible_off_connection_allowed
-    if compatible_off_connection_allowed(conn,recorded):
+    from penpal.store.recorded_compatibility import compatible_connection_allowed
+    if compatible_connection_allowed(conn,recorded):
         return True
     from penpal.store.recorded_stage import candidate_connection_allowed
     return candidate_connection_allowed(conn,recorded)

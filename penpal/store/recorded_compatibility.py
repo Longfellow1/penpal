@@ -60,7 +60,22 @@ def compatible_off_connection_allowed(conn,version):
         return False
 
 
+def compatible_connection_allowed(conn,version):
+    if compatible_off_connection_allowed(conn,version):
+        return True
+    from penpal.store.recorded_lifecycle import compatible_v2_connection_allowed
+    return compatible_v2_connection_allowed(conn,version)
+
+
 def compatible_off_path_allowed(path,version):
+    return _path_allowed(path,version,compatible_off_connection_allowed)
+
+
+def compatible_path_allowed(path,version):
+    return _path_allowed(path,version,compatible_connection_allowed)
+
+
+def _path_allowed(path,version,admission):
     """Read-only header+schema admission; never initialize or migrate a path."""
     if version!=SUPPORTED_SCHEMA_VERSION:
         return False
@@ -76,7 +91,7 @@ def compatible_off_path_allowed(path,version):
             conn.execute("BEGIN")
             try:
                 recorded=conn.execute("SELECT MAX(version) FROM _schema_version").fetchone()[0]
-                result=recorded==version and compatible_off_connection_allowed(conn,version)
+                result=recorded==version and admission(conn,version)
             finally:
                 conn.rollback()
         after=path.stat()

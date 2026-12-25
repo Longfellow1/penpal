@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import fcntl
 import hashlib
 import os
+import pwd
 from pathlib import Path
 import re
 import sqlite3
@@ -51,6 +52,20 @@ class ManagedLineage:
                 self._rotate_locked()
         elif self.read() is None:
             raise RecordingRefused("lineage unavailable")
+
+    @classmethod
+    def retirement_handle(cls,path:Path):
+        # Retiring a local tombstone must not require a readable old epoch.
+        _isolated()
+        home=Path.home().resolve()
+        if (not isinstance(path,Path) or not path.is_absolute() or not path.is_relative_to(home)
+                or home.is_relative_to(Path(pwd.getpwuid(os.getuid()).pw_dir).resolve())
+                or path.parent.resolve()!=path.parent or path.is_symlink()
+                or path.with_suffix(".lock").is_symlink()):
+            raise RecordingRefused("isolated retirement lineage unavailable")
+        obj=cls.__new__(cls)
+        obj.path=path;obj.lock=path.with_suffix(".lock")
+        return obj
 
     @contextmanager
     def locked(self):
@@ -95,6 +110,10 @@ def candidate_path_allowed(path,version):
 
 
 def candidate_connection_allowed(conn,version):
+    # Compatible profiles never become private staged authority, even if a
+    # mutable stage row is inserted under a valid self-declared seal.
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='recorded_compatibility'").fetchone():
+        return False
     path=next((r[2] for r in conn.execute("PRAGMA database_list") if r[1]=="main"),"")
     if not path or not candidate_path_allowed(Path(path),version) or not installed(conn):
         return False
