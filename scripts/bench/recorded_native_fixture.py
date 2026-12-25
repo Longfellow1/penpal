@@ -70,7 +70,8 @@ def staged_tests(python,old_python,tests):
                  "test_recorded_named_entity.py","test_recorded_cutover.py","test_recorded_cohort.py",
                  "test_recorded_integrated_stage.py","test_recorded_eligibility.py",
                  "test_recorded_corroboration.py","test_recorded_observer.py",
-                 "test_recorded_selected.py","test_recorded_pilot.py","test_recorded_compatibility.py"]
+                 "test_recorded_selected.py","test_recorded_pilot.py","test_recorded_compatibility.py",
+                 "test_recorded_lifecycle.py","test_recorded_lifecycle_observer.py","test_recorded_lifecycle_preview.py"]
         if sys.platform=="darwin":
             command=["/usr/bin/time","-l",*command]
         child=subprocess.Popen(command,cwd=copied,env=env,start_new_session=True)
