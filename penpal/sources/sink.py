@@ -66,10 +66,10 @@ def _privacy_flags() -> dict[str, bool]:
     return flags
 
 
-def redact_event(event: SemanticEvent) -> SemanticEvent:
+def redact_event(event: SemanticEvent, *, privacy_flags: dict[str, bool] | None = None) -> SemanticEvent:
     """Mask imported text before it reaches the DB / FTS index: credentials, then personal data
     (emails, phones, ID and bank cards, document numbers) per the user's privacy switches."""
-    intent = desensitize(redact_secrets(event.intent or ""), **_privacy_flags(), redact_shell=False)
+    intent = desensitize(redact_secrets(event.intent or ""), **(_privacy_flags() if privacy_flags is None else privacy_flags), redact_shell=False)
     if intent == (event.intent or ""):
         return event
     return replace(event, intent=intent)
@@ -203,9 +203,7 @@ def _write_material_candidate(event: SemanticEvent, conn: sqlite3.Connection) ->
     source_id = None
     if event.external_id or event.source_locator:
         source_id = ensure_source(event.source,event.source_locator or event.source,conn=conn,commit=False)
-    raw_event = semantic_event_to_raw_event(event,include_named_entities=False,source_id=source_id)
-    raw_event.content_text = redact_secrets(strip_invisible(raw_event.content_text))
-    raw_event.window_title = redact_secrets(strip_invisible(raw_event.window_title))
+    raw_event = canonical_material_projection(event, source_id=source_id)
     raw_event.bucket = resolve_for_event(conn,raw_event.source,raw_event.app_name,raw_event.process_name,
         metadata_json=raw_event.metadata_json,ts_start=raw_event.ts_start,window_title=raw_event.window_title)
     evidence_hash=hashlib.sha256((event.intent or "").encode("utf-8")).hexdigest()
@@ -362,8 +360,9 @@ def semantic_event_to_raw_event(
     *,
     include_named_entities: bool = True,
     source_id: int | None = None,
+    privacy_flags: dict[str, bool] | None = None,
 ) -> RawEvent:
-    event = redact_event(event)
+    event = redact_event(event, privacy_flags=privacy_flags)
     metadata = _metadata_payload(event, include_named_entities=include_named_entities)
     payload = json.dumps(metadata, ensure_ascii=False)
     session_id = metadata.get("entities", {}).get("session_id")
@@ -386,6 +385,16 @@ def semantic_event_to_raw_event(
         kind=event.kind or "semantic_event",
         provenance=ProvenanceObservation("source_record", declared_role(event.source_declared_role)),
     )
+
+
+def canonical_material_projection(event: SemanticEvent, *, source_id: int | None,
+                                  privacy_flags: dict[str, bool] | None = None) -> RawEvent:
+    """Canonical material before bucket assignment; shared by writer and read-only probe."""
+    raw = semantic_event_to_raw_event(event, include_named_entities=False, source_id=source_id,
+                                      privacy_flags=privacy_flags)
+    raw.content_text = redact_secrets(strip_invisible(raw.content_text))
+    raw.window_title = redact_secrets(strip_invisible(raw.window_title))
+    return raw
 
 
 def _metadata_payload(event: SemanticEvent, *, include_named_entities: bool) -> dict[str, Any]:

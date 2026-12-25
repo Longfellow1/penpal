@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+from contextvars import ContextVar
 import fcntl
 import logging
 import os
@@ -14,6 +15,7 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 _SECURED_DIRS: set[str] = set()
+_READ_ONLY_DATA_DIR = ContextVar("read_only_data_dir", default=False)
 
 _SENSITIVE_SUFFIXES = (
     ".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite-wal", ".sqlite-shm", ".bak", ".json",
@@ -237,9 +239,25 @@ def adopt_legacy_db(path: Path) -> Path:
     return resolve_database_path(path)
 
 
+@contextlib.contextmanager
+def read_only_data_dir_resolution():
+    """Resolve existing data paths without directory creation or permission changes.
+
+    An explicit read-only diagnostic opts in before importing source registries.
+    Normal application paths retain their initialization and security behavior.
+    """
+    token = _READ_ONLY_DATA_DIR.set(True)
+    try:
+        yield
+    finally:
+        _READ_ONLY_DATA_DIR.reset(token)
+
+
 def get_data_dir() -> Path:
     d = _guard_penpal_path(Path.home() / ".penpal")
     _check_unmigrated_legacy_dir(Path.home(), d)
+    if _READ_ONLY_DATA_DIR.get():
+        return d
     d.mkdir(parents=True, exist_ok=True, mode=0o700)
     if str(d) not in _SECURED_DIRS:  # once per process: callers resolve the data dir often
         _secure_dir(d)
