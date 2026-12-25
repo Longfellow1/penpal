@@ -7,14 +7,17 @@ import hashlib
 from penpal.store.native_relations import digest
 from penpal.store.recorded_relation_owner import installed
 
-TABLES=("recorded_receipt","recorded_node","recorded_edge","recorded_binding","recorded_cohort_state")
+TABLES=("recorded_receipt","recorded_node","recorded_edge","recorded_binding","recorded_cohort_state","recorded_named_entity")
 _AFFECTED="""SELECT enrollment FROM recorded_owner o WHERE
  ((? IS NULL OR source=?) AND (active=1 OR EXISTS
  (SELECT 1 FROM recorded_receipt r WHERE r.enrollment=o.enrollment)
  OR EXISTS (SELECT 1 FROM recorded_binding b WHERE b.enrollment=o.enrollment)
- OR EXISTS (SELECT 1 FROM recorded_cohort_state s WHERE s.enrollment=o.enrollment)))
+ OR EXISTS (SELECT 1 FROM recorded_cohort_state s WHERE s.enrollment=o.enrollment)
+ OR EXISTS (SELECT 1 FROM recorded_named_entity n WHERE n.enrollment=o.enrollment)))
  UNION SELECT enrollment FROM recorded_binding WHERE event_id IN (SELECT id FROM purge_event_ids)
  UNION SELECT enrollment FROM recorded_binding WHERE evidence_id IN (SELECT id FROM purge_evidence_ids)
+ UNION SELECT enrollment FROM recorded_named_entity WHERE event_id IN (SELECT id FROM purge_event_ids)
+ UNION SELECT enrollment FROM recorded_named_entity WHERE evidence_id IN (SELECT id FROM purge_evidence_ids)
  ORDER BY enrollment"""
 
 
@@ -33,6 +36,7 @@ def source_options(conn):
         WHERE active=1 OR EXISTS (SELECT 1 FROM recorded_receipt r WHERE r.enrollment=o.enrollment)
         OR EXISTS (SELECT 1 FROM recorded_binding b WHERE b.enrollment=o.enrollment)
         OR EXISTS (SELECT 1 FROM recorded_cohort_state s WHERE s.enrollment=o.enrollment)
+        OR EXISTS (SELECT 1 FROM recorded_named_entity n WHERE n.enrollment=o.enrollment)
         ORDER BY source"""))
 
 

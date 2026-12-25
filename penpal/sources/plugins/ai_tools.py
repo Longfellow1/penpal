@@ -195,7 +195,11 @@ class AiToolsSource(DataSource):
         if (os.environ.get("PENPAL_ISOLATED")!="1" or not self._use_cursor or self._pending_cursors
                 or sum(i.locator==instance_locator for i in self.discover())!=1):
             raise RecordingRefused("cohort adapter instance unavailable")
-        return recorder.capture_selected(enrollment,partition,expected_prior,instance_locator=instance_locator)
+        result=recorder.capture_selected(enrollment,partition,expected_prior,instance_locator=instance_locator)
+        from penpal.sources.recorded_entity_projection import complete
+        complete(recorder,result.projection_jobs)
+        from dataclasses import replace
+        return replace(result,projection_jobs=())
 
     def open_native_graph_fixture(self, instance: DataSourceInstance, request):
         """Explicit isolated graph session; never called by normal reader."""

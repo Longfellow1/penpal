@@ -57,7 +57,8 @@ def installed(conn: sqlite3.Connection) -> bool:
     # Earlier private staged candidate versions were never published and
     # require managed rollback/reprepare, not an implicit schema upgrade.
     if (not {"mode","partition_namespace","evidence_namespace","route_generation"}<={r[1] for r in conn.execute("PRAGMA table_info(recorded_owner)")}
-            or not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recorded_cohort_state'").fetchone()):
+            or not all(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(name,)).fetchone()
+                       for name in ('recorded_cohort_state','recorded_named_entity'))):
         raise RecordingRefused("incompatible recorded candidate schema")
     return True
 
@@ -104,6 +105,10 @@ def create_candidate_schema(conn: sqlite3.Connection) -> None:
           event_id INTEGER NOT NULL, evidence_id INTEGER NOT NULL, bucket TEXT NOT NULL,
           proof TEXT NOT NULL, ordinal INTEGER NOT NULL, first_seq INTEGER NOT NULL, stamp TEXT NOT NULL,
           PRIMARY KEY(enrollment,node), UNIQUE(evidence_id), UNIQUE(event_id))""",
+        """CREATE TABLE recorded_named_entity(enrollment TEXT NOT NULL,event_id INTEGER PRIMARY KEY,
+          evidence_id INTEGER NOT NULL UNIQUE,bucket TEXT NOT NULL,proof TEXT NOT NULL,metadata_digest TEXT NOT NULL,
+          generation INTEGER NOT NULL,payload TEXT CHECK(payload IS NULL OR length(CAST(payload AS BLOB))<=2048))""",
+        "CREATE INDEX recorded_named_entity_owner ON recorded_named_entity(enrollment)",
         "INSERT INTO recorded_lifetime SELECT id,lower(hex(randomblob(16))) FROM sources",
     )
     for statement in statements:
@@ -136,7 +141,8 @@ def create_candidate_schema(conn: sqlite3.Connection) -> None:
                 update = " OF " + ",".join(fields)
                 when = " WHEN " + " OR ".join(f"NEW.{f} IS NOT OLD.{f}" for f in fields)
             conn.execute(f"""CREATE TRIGGER recorded_{key}_{op.lower()} AFTER {op}{update} ON {table}{when}
-                BEGIN {purge_sql(f"SELECT enrollment FROM recorded_binding WHERE {key}={ref}.id")} END""")
+                BEGIN {purge_sql(f"SELECT enrollment FROM recorded_binding WHERE {key}={ref}.id")}
+                    DELETE FROM recorded_named_entity WHERE {key}={ref}.id; END""")
     for op in ("INSERT","UPDATE","DELETE"):
         conn.execute(f"""CREATE TRIGGER recorded_policy_{op.lower()} AFTER {op} ON policies
             BEGIN {purge_sql("SELECT enrollment FROM recorded_owner")} END""")
@@ -153,7 +159,7 @@ def purge_sql(selection: str) -> str:
     Retain only local refusal hashes, registration ids/lifetimes, source type,
     non-content enrollment id and inactive state. No native partition/descriptor.
     """
-    tables=("recorded_receipt","recorded_node","recorded_edge","recorded_cohort_state")
+    tables=("recorded_receipt","recorded_node","recorded_edge","recorded_cohort_state","recorded_named_entity")
     return "".join(f"DELETE FROM {t} WHERE enrollment IN ({selection});" for t in tables)+f"""
       UPDATE recorded_owner SET active=0,head=0,route_generation=route_generation+1,material_locator='',cursor_locator='',
         descriptor='',manifest='',partition='',policy='',epoch='' WHERE enrollment IN ({selection});

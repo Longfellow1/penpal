@@ -29,6 +29,7 @@ from penpal.store.native_relations import digest,RelationMaterial,material_diges
 from penpal.store.recorded_relation_owner import namespace,RecordingRefused,RecordingTicket
 from penpal.store.recorded_stage import require_private_connection
 from penpal.store.sync_repo import _save_cursor_rows,_now
+from penpal.sources import recorded_entity_projection as projection
 
 
 def _cursor_row(conn,sid):
@@ -73,6 +74,7 @@ class CohortCapture:
     events: int
     cursor: dict
     material_events: tuple = ()
+    projection_jobs: tuple = ()
 
 
 def _read_source(path,schema,enrollment):
@@ -287,10 +289,13 @@ class CohortRecorder(Recorder):
                     if not current or current[1]!=b["proof"] or b["node"] not in old_nodes:
                         raise RecordingRefused("old cohort material changed")
                 ticket=RecordingTicket(enrollment,a["material_id"],a["cursor_id"])
-                seq=a["head"]+1;added=[]
+                seq=a["head"]+1;added=[];jobs=[]
                 for k,event in events:
                     owned=k.scope.partition==partition
                     result=persist_semantic_event_material_receipt(event,conn=conn,recording_ticket=ticket if owned else None)
+                    if result.status=="new_exact":
+                        job=projection.plan(conn,enrollment,a["route_generation"],result)
+                        if job is not None:jobs.append(job)
                     if not owned:
                         if result.status not in ("new_exact","existing_exact"):
                             raise RecordingRefused("ordinary unowned coverage not exact")
@@ -342,4 +347,4 @@ class CohortRecorder(Recorder):
                              (json.dumps(census),json.dumps(current),candidate["watermark"],enrollment))
                 if _file_stamp(path)!=stamp or self.lineage.read()!=a["epoch"] or _policy(conn)!=a["policy"]:
                     raise RecordingRefused("coverage changed after cursor CAS")
-                return CohortCapture(receipt,len(events),candidate,tuple(e for _,e in events))
+                return CohortCapture(receipt,len(events),candidate,tuple(e for _,e in events),tuple(jobs))
