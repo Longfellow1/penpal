@@ -10,6 +10,7 @@ from time import monotonic
 from penpal.mcp.auth import check_access
 from penpal.search.engine import scoped_evidence
 from penpal.sources.recorded_relation_recorder import _policy, _registration
+from penpal.sources.recorded_entity_projection import visible
 from penpal.store.db import database_authority_stamp
 from penpal.store.native_relations import _current_material, digest
 from penpal.store.recorded_relation_owner import installed, RecordingRefused
@@ -184,10 +185,14 @@ def linked_recorded_preview(token,evidence_id,context_turns,max_chars,*,client,l
                         anchor=scoped_evidence(numeric,**scope,preview=True)
                         if anchor is None:
                             return decision,None,[],()
+                        def project(row):
+                            entities=visible(conn,row,epoch)
+                            return {**row,"named_entities":entities} if entities is not None else row
+                        anchor=project(anchor)
                         if not epoch or context_turns==0:
                             return decision,anchor,[],()
                         rows,proof=_linked(conn,anchor,scope,epoch,requested_seq,candidate_cap)
-                        return decision,anchor,rows,proof
+                        return decision,anchor,[project(row) for row in rows],proof
                     finally:
                         conn.rollback()
                 decision,anchor,candidates,proof=snapshot()
@@ -199,8 +204,13 @@ def linked_recorded_preview(token,evidence_id,context_turns,max_chars,*,client,l
                 if anchor is None:
                     return dict(api.EVIDENCE_NOT_FOUND)
                 # The proof is historical even when all original files exist.
-                payload=api._redact_payload({"status":"ok","anchor":api._preview_record(anchor),
-                    "context_candidates":[{**api._preview_record(r),"relation":r["recorded_relation"]} for r in candidates[:candidate_cap]],
+                def record(row):
+                    result=api._preview_record(row)
+                    if "named_entities" in row:
+                        result["named_entities"]=row["named_entities"]
+                    return result
+                payload=api._redact_payload({"status":"ok","anchor":record(anchor),
+                    "context_candidates":[{**record(r),"relation":r["recorded_relation"]} for r in candidates[:candidate_cap]],
                     "context_semantics":"recorded source declaration navigation; not verified event members",
                     "event_membership":"unknown","proof_state":"recorded_source_declaration" if candidates else "unknown",
                     "original_state":"unknown","truncated":len(candidates)>candidate_cap,"next_cursor":None,
@@ -212,6 +222,12 @@ def linked_recorded_preview(token,evidence_id,context_turns,max_chars,*,client,l
                         item["excerpt"]=item["excerpt"][:api.EXCERPT_CHARS]
                         payload["truncated"]=True
                 size=lambda:len(json.dumps(payload,ensure_ascii=False).encode("utf-8"))
+                # Optional projection must not displace a material witness
+                # that fits the original evidence budget.
+                for item in reversed([payload["anchor"],*payload["context_candidates"]]):
+                    if size()>max_chars and "named_entities" in item:
+                        item.pop("named_entities")
+                        payload["truncated"]=True
                 while size()>max_chars and payload["context_candidates"]:
                     payload["context_candidates"].pop()
                     payload["truncated"]=True
