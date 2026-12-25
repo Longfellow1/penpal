@@ -46,6 +46,7 @@ jobs:
           mkdir "$OUT/old-wheel"
           python -m pip download --only-binary=:all: --no-deps --dest "$OUT/old-wheel" penpal-mcp==0.6.0
           printf '%s  %s\n' '25b9d40bbb24166008062f04441d8eccd6ab292e66d644211ad29e587330af67' "$(find "$OUT/old-wheel" -name '*.whl')" | shasum -a 256 -c
+          shasum -a 256 "$OUT"/old-wheel/*.whl >> "$OUT/identity.txt"
           python -m venv "$OUT/old"
           python -m venv "$OUT/candidate"
           "$OUT/old/bin/python" -m pip install "$OUT"/old-wheel/*.whl pytest

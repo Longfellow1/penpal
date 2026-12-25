@@ -68,7 +68,8 @@ def staged_tests(python,old_python,tests):
                    M511_OLD_PYTHON=str(old_python))
         command=[str(python),"-m","pytest","-q","--basetemp",str(root/"pytest"),
                  "test_recorded_named_entity.py","test_recorded_cutover.py","test_recorded_cohort.py",
-                 "test_recorded_integrated_stage.py"]
+                 "test_recorded_integrated_stage.py","test_recorded_eligibility.py",
+                 "test_recorded_corroboration.py","test_recorded_observer.py"]
         if sys.platform=="darwin":
             command=["/usr/bin/time","-l",*command]
         child=subprocess.Popen(command,cwd=copied,env=env,start_new_session=True)
