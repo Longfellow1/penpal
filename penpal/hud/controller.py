@@ -228,27 +228,31 @@ class HudController:
             self._snap_at = time.monotonic()
         return self._snap
 
-    def _preview(self, snap: Snapshot) -> tuple[Optional[dict], Optional[dict]]:
-        """(counts, selector) for the chosen delete scope, only while the delete page is open. Counts come from
-        the same dry run as ``penpal purge --dry-run``."""
+    def _preview(self, snap: Snapshot):
+        """Preview exactly once for the open confirmation; otherwise read live scope."""
         if self.ui.page != "delete":
-            return None, None
+            return None
         from penpal.services import purge
 
+        confirm = self.ui.confirm
+        if confirm and confirm.get("kind") == "purge":
+            return confirm.get("preview")
         opt = next((o for o in delete_options(snap) if o.id == self.ui.delete_scope), None)
         if opt is None:
-            return None, None
+            return None
         selector = purge.purge_selector(**opt.kwargs, now=self._clock())
+        if selector is None:
+            return None
         try:
-            return dict(purge.run_purge(selector, dry_run=True)), selector
+            return purge.preview_purge(selector)
         except Exception as exc:
             LOGGER.warning("hud delete preview failed: %s", type(exc).__name__)
-            return None, selector
+            return None
 
     def model(self, *, fresh: bool = False) -> dict[str, Any]:
         snap = self.snapshot(fresh=fresh)
-        counts, _ = self._preview(snap)
-        return build_model(snap, self.ui, counts)
+        preview = self._preview(snap)
+        return build_model(snap, self.ui, dict(preview.counts) if preview else None)
 
     def popover_closed(self) -> None:
         """Forget anything transient (secret, open dialog, toast) when the popover closes."""
@@ -445,6 +449,8 @@ class HudController:
 
     # delete
     def _do_delete_pick(self, args: dict) -> bool:
+        if self.ui.confirm is not None:
+            return False
         scope = args.get("scope")
         if scope in {o.id for o in delete_options(self.snapshot())}:
             self.ui = replace(self.ui, delete_scope=scope)
@@ -458,9 +464,13 @@ class HudController:
             if any(h.client_id == client_id for h in self.snapshot().hosts):
                 self.ui = replace(self.ui, confirm={"kind": "revoke", "client_id": client_id})
         elif kind == "purge" and self.ui.page == "delete":
-            _, selector = self._preview(self.snapshot())
-            if selector is not None:  # the upper bound is fixed now, like `penpal purge`
-                self.ui = replace(self.ui, confirm={"kind": "purge", "selector": selector})
+            if self.ui.confirm is not None:
+                return False
+            snap = self.snapshot()
+            preview = self._preview(snap)
+            option = next((o for o in delete_options(snap) if o.id == self.ui.delete_scope), None)
+            if preview is not None and preview.has_effect and option is not None:
+                self.ui = replace(self.ui, confirm={"kind": "purge", "preview": preview, "label": option.label})
         return False
 
     def _do_confirm_cancel(self, args: dict) -> bool:
@@ -481,9 +491,20 @@ class HudController:
         if confirm.get("kind") == "purge":
             from penpal.services import purge
 
-            counts = purge.run_purge(confirm["selector"])
+            try:
+                result = purge.commit_purge(confirm["preview"])
+            except (purge.PurgeStale, purge.PurgeTransactionBusy):
+                self._say(T("删除范围已变化或数据库正忙；未删除，请重新预览确认。",
+                            "Selection changed or database busy; nothing deleted. Preview and confirm again."))
+                return True
+            counts = dict(result.counts)
             self.ui = replace(self.ui, page="", delete_scope="today")
-            self._say(T("已删除 {n} 条记录", "Deleted {n} records").format(n=counts.get('raw_events', 0)))
+            if not result.backup_cleanup_complete:
+                self._say(T("数据库删除成功，但升级备份未全部清除。", "Database deletion succeeded, but backup cleanup is incomplete."))
+            elif counts.get("raw_events", 0):
+                self._say(T("已删除 {n} 条记录", "Deleted {n} records").format(n=counts["raw_events"]))
+            else:
+                self._say(T("已清理派生数据或执行失效操作。", "Derived data removed or invalidation completed."))
             return True
         return False
 

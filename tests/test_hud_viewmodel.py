@@ -433,7 +433,7 @@ def test_delete_page_with_dry_run_counts_and_danger_button():
     assert chosen == ["Safari 历史（按来源）"]
     counts = next(s for s in m["sections"] if s.get("header") == "将删除")
     assert [(r["title"], r["value"]["text"]) for r in counts["rows"]] == [
-        ("记录原文", "128 条"), ("搜索索引", "128 条"), ("出处", "40 条"), ("相关 AI 查询记录", "3 条")]
+        ("记录原文", "128 条"), ("搜索索引", "128 条"), ("出处", "40 条"), ("AI 查询记录", "2 条"), ("AI 反馈", "1 条")]
     assert "不动原文件" in counts["footer"]
     btn = m["sections"][-1]
     assert (btn["label"], btn["tone"], btn["action"], btn["args"]) == ("删除 128 条记录", "danger", "confirm.ask", {"kind": "purge"})
@@ -457,7 +457,9 @@ def test_delete_options_map_to_purge_selectors():
 def test_confirm_dialog_only_for_revoke_and_delete():
     revoke = build_model(snap(), UiState(tab="access", page="host:claude", confirm={"kind": "revoke", "client_id": "claude"}))
     assert revoke["confirm"] == {"title": "撤销授权？", "body": "Claude Code 的下一次查询会被拒绝，之后可重新连接。", "ok": "撤销"}
-    purge = build_model(snap(), UiState(tab="privacy", page="delete", confirm={"kind": "purge"}), {"raw_events": 42})
+    from penpal.services.purge import PurgePreview, PurgeSelector
+    frozen = PurgePreview(PurgeSelector(since="now"), (("raw_events", 42),), "fixture", 0)
+    purge = build_model(snap(), UiState(tab="privacy", page="delete", confirm={"kind": "purge", "preview": frozen, "label": "今天的全部记录"}), {"raw_events": 99})
     assert purge["confirm"]["title"] == "删除「今天的全部记录」？" and "42 条" in purge["confirm"]["body"]
     assert purge["confirm"]["ok"] == "删除"
     assert build_model(snap(), UiState())["confirm"] is None

@@ -335,8 +335,9 @@ def test_delete_page_shows_dry_run_counts_then_deletes_after_confirm(hud, env):
 
 def test_purge_preview_and_run_use_the_cli_functions(hud, env, monkeypatch):
     calls = []
-    real = purge.run_purge
-    monkeypatch.setattr(purge, "run_purge", lambda selector, dry_run=False: calls.append((selector["source"], dry_run)) or real(selector, dry_run=dry_run))
+    preview, commit = purge.preview_purge, purge.commit_purge
+    monkeypatch.setattr(purge, "preview_purge", lambda selector: calls.append((selector.source, True)) or preview(selector))
+    monkeypatch.setattr(purge, "commit_purge", lambda plan: calls.append((plan.selector.source, False)) or commit(plan))
     _event(source="clipboard")
     hud.dispatch("nav.page", {"page": "delete"})
     hud.dispatch("delete.pick", {"scope": "source:clipboard"})
@@ -346,8 +347,7 @@ def test_purge_preview_and_run_use_the_cli_functions(hud, env, monkeypatch):
     CliRunner().invoke(main, ["purge", "--source", "clipboard", "--confirm"])
     dry = [c for c in calls if c[1]]
     runs = [c for c in calls if not c[1]]
-    assert dry and ("clipboard", False) in runs and len(runs) == 2  # one real run from the HUD, one from the CLI
-
+    assert dry and runs == [("clipboard", False), ("clipboard", False)]
 
 def test_purge_selector_is_the_clis(env, monkeypatch):
     import time
@@ -614,3 +614,38 @@ def test_language_set_action_updates_config_and_immediately_switches_model(hud, 
     assert len(changed) == 2
     assert m_same["title"] == "概览"
 
+
+
+def test_purge_confirmation_freezes_scope_counts_and_rejects_same_count_drift(hud, env):
+    first = _event(source="clipboard", app="Notes", text="before")
+    _event(source="safari_history", app="Safari")
+    hud.dispatch("nav.page", {"page": "delete"})
+    hud.dispatch("delete.pick", {"scope": "source:clipboard"})
+    ask = hud.dispatch("confirm.ask", {"kind": "purge"})["confirm"]
+    frozen = hud.ui.confirm["preview"]
+    assert dict(frozen.counts)["raw_events"] == 1
+    get_conn().execute("UPDATE raw_events SET content_text='changed' WHERE id=?", (first,))
+    get_conn().commit()
+    afterward = hud.dispatch("delete.pick", {"scope": "source:safari_history"})
+    assert afterward["confirm"] == ask and hud.ui.confirm["preview"] is frozen
+    assert hud.model(fresh=True)["confirm"] == ask
+    result = hud.dispatch("confirm.ok")
+    assert "未删除" in result["toast"]["text"]
+    assert get_conn().execute("SELECT COUNT(*) FROM raw_events").fetchone()[0] == 2
+
+
+def test_derived_only_memmy_is_visible_and_confirmable(hud, env):
+    conn = get_conn()
+    conn.execute("""INSERT INTO memories(type,content,scope,source_tool,evidence_ids,buckets,content_hash,
+                   valid_from,status,created_at,confidence,source) VALUES
+                   ('fact','fixture','global','fixture','[]','[]','digest','now','active','now',1,'memmy')""")
+    conn.commit()
+    hud.dispatch("nav.page", {"page": "delete"})
+    model = hud.dispatch("delete.pick", {"scope": "source:memmy"})
+    assert any(s.get("kind") == "button" for s in model["sections"])
+    ask = hud.dispatch("confirm.ask", {"kind": "purge"})
+    assert "无原始记录" in ask["confirm"]["body"]
+    assert "全部 Memmy" in ask["confirm"]["body"]
+    result = hud.dispatch("confirm.ok")
+    assert "派生数据" in result["toast"]["text"]
+    assert conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 0

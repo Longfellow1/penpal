@@ -72,7 +72,31 @@ DELETE_COUNT_ROWS = (
     ("raw_events_fts", ("搜索索引", "Search Index")),
     ("evidence", ("出处", "Evidence")),
     ("sessions", ("会话", "Sessions")),
+    ("sessions_rebuilt", ("重建会话", "Sessions rebuilt")),
+    ("memories", ("记忆", "Memories")),
+    ("mcp_returned_results", ("AI 查询记录", "AI query records")),
+    ("mcp_feedback", ("AI 反馈", "AI feedback")),
+    ("search_docs", ("搜索文档", "Search documents")),
+    ("judgment_assets", ("判断资产", "Judgment assets")),
+    ("native_relation_partition", ("关系分区", "Relation partitions")),
+    ("native_relation_member", ("关系成员", "Relation members")),
+    ("native_relation_edge", ("关系边", "Relation edges")),
+    ("event_time_projection", ("时间投影", "Time projections")),
+    ("event_time_pending", ("待处理时间投影", "Pending time projections")),
+    ("native_graph_forget_fence", ("图谱失效操作", "Graph invalidation action")),
 )
+
+
+def _purge_rows(preview: dict[str, int]):
+    known = dict(DELETE_COUNT_ROWS)
+    keys = [k for k, _ in DELETE_COUNT_ROWS] + sorted(preview.keys() - known.keys())
+    return [(T(*known[k]) if k in known else k, preview.get(k, 0)) for k in keys if preview.get(k, 0)]
+
+
+def _purge_broad(preview: dict[str, int]) -> bool:
+    return any(n for k, n in preview.items() if k.startswith(("native_relation_", "native_graph_")))
+
+
 NEW_HOST_CHOICES = ("claude", "codex", "cursor", "generic")
 
 
@@ -573,23 +597,23 @@ def page_exclude(snap: Snapshot) -> list[dict]:
 
 def page_delete(snap: Snapshot, ui: UiState, preview: Optional[dict[str, int]]) -> list[dict]:
     opts = delete_options(snap)
+    if ui.confirm and ui.confirm.get("kind") == "purge" and not any(o.id == ui.delete_scope for o in opts):
+        opts.append(DeleteOption(ui.delete_scope, ui.confirm["label"]))
     chosen = next((o for o in opts if o.id == ui.delete_scope), opts[0])
     sections = [lst([row(o.label, check=o.id == chosen.id, action="delete.pick", args={"scope": o.id}) for o in opts], T("删除范围", "Delete Scope"))]
     if preview is None:
         sections.append(lst([row(T("统计失败", "Stats failed"), sub=T("运行 penpal purge --dry-run 查看", "Run penpal purge --dry-run to preview"), sub_tone="red")], T("将删除", "Will Delete")))
         return sections
     n = preview.get("raw_events", 0)
-    shown = [row(T(pair[0], pair[1]), value=T("{n} 条", "{n}").format(n=preview.get(key, 0))) for key, pair in DELETE_COUNT_ROWS if preview.get(key, 0)]
-    related = preview.get("mcp_returned_results", 0) + preview.get("mcp_feedback", 0)
-    if related:
-        shown.append(row(T("相关 AI 查询记录", "Related AI queries"), value=T("{n} 条", "{n}").format(n=related)))
+    shown = [row(label, value=T("{n} 条", "{n}").format(n=count)) for label, count in _purge_rows(preview)]
     foot = T("只删 Penpal 里的副本，不动原文件；不想再导入，先在数据来源里关闭它。",
              "Deletes Penpal copies only, not original files. Disable source to stop re-importing.")
-    if n == 0:
+    if not any(preview.values()):
         sections.append(lst([row(T("没有可删除的内容", "Nothing to delete"))], T("将删除", "Will Delete"), foot))
     else:
         sections.append(lst(shown, T("将删除", "Will Delete"), foot))
-        sections.append(button(T("删除 {n} 条记录", "Delete {n} records").format(n=n), "confirm.ask", {"kind": "purge"}, "danger"))
+        label = T("删除 {n} 条记录", "Delete {n} records").format(n=n) if n else T("清理派生数据或失效", "Remove derived data or invalidate")
+        sections.append(button(label, "confirm.ask", {"kind": "purge"}, "danger"))
     return sections
 
 
@@ -611,14 +635,24 @@ def build_confirm(ui: UiState, snap: Snapshot, preview: Optional[dict[str, int]]
             "ok": T("撤销", "Revoke"),
         }
     if c.get("kind") == "purge":
-        chosen = next((o for o in delete_options(snap) if o.id == ui.delete_scope), None)
-        if chosen is None or not preview:
+        frozen = c.get("preview")
+        label = c.get("label")
+        if frozen is None or not frozen.has_effect or not label:
             return None
-        n = preview.get("raw_events", 0)
+        counts = dict(frozen.counts)
+        body = [T("共 {n} 条记录。删除后无法恢复。", "{n} records. Cannot be recovered after deletion.").format(n=counts.get("raw_events", 0))]
+        if not counts.get("raw_events", 0):
+            body.append(T("仅有派生数据或失效操作，无原始记录。", "Derived data or invalidation only; no raw records."))
+        body.extend(f"{name}: {count}" for name, count in _purge_rows(counts))
+        if _purge_broad(counts):
+            body.append(T("关系按完整分区清理，可能涉及保留记录。", "Relationships are removed by whole partition; retained records may be involved."))
+        if frozen.selector.source == "memmy" and counts.get("memories"):
+            body.append(T("全部 Memmy 记忆不按应用或时间细分。", "All Memmy memories, regardless of app or time."))
+        if frozen.backup_count:
+            body.append(T("全部 {n} 份升级备份也将删除。", "All {n} pre-migration backups will also be deleted.").format(n=frozen.backup_count))
         return {
-            "title": T("删除「{label}」？", "Delete '{label}'?").format(label=chosen.label),
-            "body": T("共 {n} 条记录。删除后无法恢复，AI 也查不到。",
-                      "{n} records. Cannot be recovered after deletion.").format(n=n),
+            "title": T("删除「{label}」？", "Delete '{label}'?").format(label=label),
+            "body": "\n".join(body),
             "ok": T("删除", "Delete"),
         }
     return None
