@@ -69,6 +69,7 @@ jobs:
         run: |
           set -euo pipefail
           OUT="$RUNNER_TEMP/recorded-native-scale"
+          env -u PYTHONPATH "$OUT/candidate/bin/python" scripts/bench/test_recorded_scale_monitor.py
           env -u PYTHONPATH "$OUT/candidate/bin/python" scripts/bench/recorded_scale_fixture.py \
             --old "$OUT/old/bin/python" --candidate "$OUT/candidate/bin/python" \
             --out "$OUT/scale" --require-darwin --records 128000 --partitions 1024 --reps 5 \

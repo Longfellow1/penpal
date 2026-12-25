@@ -9,6 +9,7 @@ import argparse
 import asyncio
 from contextlib import nullcontext
 from datetime import datetime, timezone
+from dataclasses import asdict
 import hashlib
 import json
 import math
@@ -24,6 +25,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from recorded_native_fixture import isolated_workspace, print_log_tail
@@ -31,6 +33,8 @@ from recorded_native_fixture import isolated_workspace, print_log_tail
 T=1770000000000
 MIB=2**20
 SCHEMA="opencode-v1-message-part"
+SAMPLE_WINDOW_SECONDS=.25
+SAMPLE_MAX_ATTEMPTS=3
 
 def write(path,data):
     path.write_text(json.dumps(data,sort_keys=True,indent=2))
@@ -288,7 +292,7 @@ def ordinary(work,count,partitions,staged):
         close()
         return report
 
-def pilot(work,count):
+def pilot(work,count,lifecycle_path):
     home,source,db=paths(work)
     setup_env(work)
     # Huge unrelated valid JSON in same native source; selected acquisition
@@ -301,12 +305,24 @@ def pilot(work,count):
     options=["--source",f"opencode#0@{source}","--schema",SCHEMA,"--partition","chosen","--client","scale-reader"]
     latency=[]
     registered=[]
+    def journal(event,**fields):
+        # Synthetic lifecycle boundaries only: never log command arguments,
+        # tokens, paths, or claim an unobserved process lifetime.
+        with lifecycle_path.open("a") as stream:
+            stream.write(json.dumps({"monotonic":time.monotonic(),"event":event,**fields})+"\n")
     def cli(*args,expected=0):
         start=time.monotonic()
-        result=subprocess.run([*prefix,*args],capture_output=True,text=True,timeout=5)
-        latency.append({"tool":args[0],"seconds":time.monotonic()-start,"status":result.returncode})
-        assert result.returncode==expected,(args[0],result.returncode)
-        return json.loads(result.stdout) if result.stdout else None
+        with subprocess.Popen([*prefix,*args],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True) as child:
+            journal("cli_child_started",operation=args[0],pid=child.pid)
+            try:stdout,_=child.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill();child.communicate()
+                raise
+            finally:
+                journal("cli_child_exit_observed",operation=args[0],pid=child.pid,returncode=child.poll())
+        latency.append({"tool":args[0],"seconds":time.monotonic()-start,"status":child.returncode})
+        assert child.returncode==expected,(args[0],child.returncode)
+        return json.loads(stdout) if stdout else None
     from penpal.utils.paths import read_only_data_dir_resolution
     with read_only_data_dir_resolution():
         from penpal.sources.recorded_relation_recorder import _schema
@@ -336,6 +352,7 @@ def pilot(work,count):
         from mcp.client.stdio import stdio_client
         params=StdioServerParameters(command=prefix[0],args=[*prefix[1:],"serve"],
               env={**os.environ,"PENPAL_TOKEN":token,"PENPAL_CLIENT":"scale-reader"})
+        journal("stdio_launch_requested")
         async with stdio_client(params) as (a,b):
             async with ClientSession(a,b) as client:
                 await client.initialize()
@@ -352,7 +369,10 @@ def pilot(work,count):
                 assert census["registered_identity_count"]==1
                 if sys.platform=="darwin":assert census["registered_footprint_complete"]
                 registered.append(census)
-                return len(search.content[0].text.encode())+len(preview.content[0].text.encode())
+                journal("stdio_registered_identity_observed",identities=[{"pid":r["pid"],"identity":r["identity"]} for r in census["observations"]])
+                byte_count=len(search.content[0].text.encode())+len(preview.content[0].text.encode())
+        journal("stdio_context_exited")
+        return byte_count
     text_bytes=asyncio.run(serve())
     with sqlite3.connect(db) as conn:
         before=signature(conn)
@@ -386,7 +406,7 @@ def worker(args):
     if args.arm=="seed":
         result=seed(args.work,args.records,args.partitions)
     elif args.arm=="D":
-        result=pilot(args.work,args.records)
+        result=pilot(args.work,args.records,args.report.with_suffix(".lifecycle.jsonl"))
     else:
         result=ordinary(args.work,args.records,args.partitions,args.arm=="C")
     result.update(arm=args.arm,worker_seconds=time.monotonic()-begin)
@@ -403,14 +423,20 @@ def workspace_bytes(root):
             continue
     return total
 
-def group_pids(pgid):
-    output=subprocess.check_output(["ps","-A","-o","pid=,pgid="],text=True)
-    return [int(p) for p,g in (line.split() for line in output.splitlines() if len(line.split())==2) if int(g)==pgid]
+def group_pids(pgid,timeout=2):
+    output=subprocess.check_output(["ps","-A","-o","pid=,pgid="],text=True,timeout=timeout)
+    return sorted(int(p) for p,g in (line.split() for line in output.splitlines() if len(line.split())==2) if int(g)==pgid)
+
+
+def _positive_identity_transition(reads):
+    births={r.get("birth") for r in reads if r.get("state")=="ok" and r.get("birth")}
+    return len(births)>1 or any(r.get("state")=="gone" for r in reads)
+
 
 def sample_group(pgid):
     from penpal.foundation.mcp_census import native_sample,boot_token
     boot=boot_token()
-    pids=group_pids(pgid)
+    pids=group_pids(pgid,timeout=.2)
     samples=[]
     for pid in pids:
         before=native_sample(pid)
@@ -418,54 +444,146 @@ def sample_group(pgid):
         after=native_sample(pid)
         stable=all(v.state=="ok" and v.birth and v.birth==s.birth for v in (before,s,after))
         samples.append({"pid":pid,"birth":s.birth if stable else None,"state":s.state if stable else "changed_or_unknown",
-                        "rss":s.rss if stable else None,"physical":s.footprint if stable else None})
+                        "rss":s.rss if stable else None,"physical":s.footprint if stable else None,
+                        "native_reads":[asdict(v) for v in (before,s,after)]})
     # Scope is owned product process group only (no unrelated account).
-    complete=bool(boot and samples and set(group_pids(pgid))==set(pids) and all(r["state"]=="ok" and r["birth"] and r["rss"] for r in samples))
+    try:final_pids=group_pids(pgid,timeout=.2)
+    except (OSError,ValueError,subprocess.SubprocessError):final_pids=None
+    changed=(final_pids is not None and final_pids!=pids) or any(_positive_identity_transition(r["native_reads"]) for r in samples)
+    complete=bool(boot and samples and final_pids is not None and not changed and all(r["state"]=="ok" and r["birth"] and r["rss"] for r in samples))
     physical_complete=complete and all(r["physical"] for r in samples)
-    return {"boot":boot,"processes":samples,"rss_complete":complete,"physical_complete":bool(physical_complete),
+    return {"boot":boot,"pids_before":pids,"pids_after":final_pids,"processes":samples,
+            "transition":changed,"rss_complete":complete,"physical_complete":bool(physical_complete),
             "rss_total":sum(r["rss"] for r in samples) if complete else None,
-            "physical_total":sum(r["physical"] for r in samples) if physical_complete else None}
+            "physical_total":sum(r["physical"] for r in samples) if physical_complete else None,
+            "reason":"group_identity_transition" if changed else None if complete else "group_sample_incomplete"}
+
+
+def observe_window(pgid,deadline,require_native,*,origin,sample_fn=sample_group,clock=time.monotonic):
+    """First stable complete sample in a fixed window; retain every attempt.
+
+    An expired or unresolved window remains incomplete, never a zero. Only
+    observed group/identity transitions qualify for a bounded re-observation.
+    Raw positive measurements remain safety evidence even if no sample fits.
+    """
+    attempts=[];selected=None
+    for _ in range(SAMPLE_MAX_ATTEMPTS):
+        began=clock()
+        if began>=deadline:break
+        try:sample=sample_fn(pgid)
+        except (OSError,ValueError,subprocess.SubprocessError):
+            sample={"boot":None,"pids_before":None,"pids_after":None,"processes":[],"transition":False,
+                    "rss_complete":False,"physical_complete":False,"rss_total":None,"physical_total":None,
+                    "reason":"group_sample_unavailable"}
+        ended=clock()
+        sample.update(start_elapsed=began-origin,end_elapsed=ended-origin,attempt_seconds=ended-began)
+        attempts.append(sample)
+        if ended<=deadline and sample["rss_complete"] and (sample["physical_complete"] or not require_native):
+            selected=len(attempts)-1;break
+        values,partial=_measured_values(sample)
+        if (any((rss or 0)>1024*MIB or (foot or 0)>2048*MIB for rss,foot in values)
+                or (partial["physical"] or 0)>2048*MIB):break
+        if ended>=deadline or not sample["transition"]:break
+    return {"attempts":attempts,"selected_attempt":selected,
+            "reason":None if selected is not None else "no_stable_sample_within_window"}
+
+
+def scheduled_window(pgid,nominal,origin,require_native,*,exit_observed,observe=observe_window):
+    """No omitted due window when the supervisor was late observing exit."""
+    if exit_observed is not None:
+        if exit_observed<=nominal:
+            return None  # exit already independently observed before this window
+        return {"attempts":[],"selected_attempt":None,"reason":"worker_exit_observed_after_nominal"}
+    return observe(pgid,nominal+SAMPLE_WINDOW_SECONDS,require_native,origin=origin)
+
+
+def _measured_values(attempt):
+    """Observed per-process maxima and measured group partial sums, not a peak between samples."""
+    names=("rss","physical")
+    per_process=[];partial={key:[] for key in names}
+    for row in attempt["processes"]:
+        reads=row.get("native_reads",[])
+        for read in reads:
+            if read.get("state")=="ok" and read.get("birth"):
+                per_process.append((read.get("rss"),read.get("footprint")))
+        # Only identity-stable rows contribute to the partial group sum.
+        for key in names:
+            if row.get(key) is not None:partial[key].append(row[key])
+    return per_process,{key:sum(v) if v else None for key,v in partial.items()}
+
 
 def execute(python,arm,work,workspace,out,records,partitions,timeout,require_native):
     env={k:v for k,v in os.environ.items() if k!="PYTHONPATH"}
     log=out.with_suffix(".log");samplefile=out.with_suffix(".samples.jsonl")
     start=time.monotonic();peak_rss=None;peak_physical=None;complete=0;physical=0;scheduled=0
-    maximum_disk=0;sustained=0;reason=None;residual=[]
+    peak_partial_rss=None;peak_partial_physical=None;raw_attempts=0;observed=set();peak_process_rss=None;peak_process_physical=None
+    maximum_disk=0;sustained=0;reason=None;residual=[];worker_exit_observed=None
     with log.open("w") as stream,samplefile.open("w") as samples:
         p=subprocess.Popen([str(python),str(Path(__file__).resolve()),"--worker",arm,
                             "--work",str(work),"--report",str(out),"--records",str(records),
                             "--partitions",str(partitions)],cwd=workspace,env=env,
                            stdout=stream,stderr=subprocess.STDOUT,start_new_session=True)
+        origin=time.monotonic()
+        exit_event=threading.Event();exit_times=[]
+        def await_exit():
+            p.wait()
+            exit_times.append(time.monotonic());exit_event.set()
+        waiter=threading.Thread(target=await_exit,daemon=True);waiter.start()
         try:
-            while p.poll() is None:
-                try:sample=sample_group(p.pid)
-                except (OSError,ValueError,subprocess.SubprocessError):
-                    sample={"boot":None,"processes":[],"rss_complete":False,"physical_complete":False,
-                            "rss_total":None,"physical_total":None,"reason":"group_sample_unavailable"}
+            while True:
+                nominal=origin+scheduled*SAMPLE_WINDOW_SECONDS
+                delay=nominal-time.monotonic()
+                if delay>0:exit_event.wait(delay)
+                observed_exit=exit_times[0] if exit_event.is_set() else None
+                window=scheduled_window(p.pid,nominal,origin,require_native,exit_observed=observed_exit)
+                if window is None:break
                 scheduled+=1
-                sample["elapsed"]=time.monotonic()-start
+                window.update(window=scheduled,nominal_elapsed=nominal-origin,deadline_elapsed=nominal-origin+SAMPLE_WINDOW_SECONDS,
+                              worker_exit_observed_after_attempts=exit_event.is_set())
+                raw_attempts+=len(window["attempts"])
+                window_over=False;immediate=False
+                for attempt in window["attempts"]:
+                    per_process,partial=_measured_values(attempt)
+                    for rss,foot in per_process:
+                        if rss is not None:peak_process_rss=max(peak_process_rss or 0,rss)
+                        if foot is not None:peak_process_physical=max(peak_process_physical or 0,foot)
+                        if rss is not None and rss>1024*MIB:immediate=True
+                        if foot is not None and foot>1536*MIB:window_over=True
+                        if foot is not None and foot>2048*MIB:immediate=True
+                    if partial["rss"] is not None:peak_partial_rss=max(peak_partial_rss or 0,partial["rss"])
+                    if partial["physical"] is not None:
+                        peak_partial_physical=max(peak_partial_physical or 0,partial["physical"])
+                        if partial["physical"]>1536*MIB:window_over=True
+                        if partial["physical"]>2048*MIB:immediate=True
+                    # Preserve coherent complete measurements even if late.
+                    if attempt["rss_complete"]:peak_rss=max(peak_rss or 0,attempt["rss_total"])
+                    if attempt["physical_complete"]:peak_physical=max(peak_physical or 0,attempt["physical_total"])
+                    for row in attempt["processes"]:
+                        for read in row.get("native_reads",[]):
+                            if attempt["boot"] and read.get("birth") and read.get("state")=="ok":
+                                observed.add((attempt["boot"],row["pid"],read["birth"]))
+                chosen=window["selected_attempt"]
+                if chosen is not None:
+                    sample=window["attempts"][chosen]
+                    complete+=int(sample["rss_complete"]);physical+=int(sample["physical_complete"])
+                sustained=sustained+1 if window_over else 0
                 maximum_disk=max(maximum_disk,workspace_bytes(workspace))
-                sample["workspace_bytes"]=maximum_disk
-                samples.write(json.dumps(sample)+"\n");samples.flush()
-                if sample["rss_complete"]:
-                    complete+=1
-                    peak_rss=max(peak_rss or 0,sample["rss_total"])
-                if sample["physical_complete"]:
-                    physical+=1
-                    peak_physical=max(peak_physical or 0,sample["physical_total"])
-                sustained=sustained+1 if sample["physical_total"] is not None and sample["physical_total"]>1536*MIB else 0
-                if (log.stat().st_size+samplefile.stat().st_size>16*MIB
-                        or any(r["rss"] is not None and r["rss"]>1024*MIB for r in sample["processes"])
-                        or sustained>=2 or (sample["physical_total"] or 0)>2048*MIB
-                        or maximum_disk>2048*MIB or time.monotonic()-start>timeout):
+                window["workspace_bytes"]=maximum_disk
+                samples.write(json.dumps(window)+"\n");samples.flush()
+                if (log.stat().st_size+samplefile.stat().st_size+(out.with_suffix(".lifecycle.jsonl").stat().st_size if out.with_suffix(".lifecycle.jsonl").exists() else 0)>16*MIB
+                        or immediate or sustained>=2 or maximum_disk>2048*MIB or time.monotonic()-start>timeout):
                     reason="resource_redline";break
-                time.sleep(.25)
         finally:
-            if p.poll() is None:
-                os.killpg(p.pid,signal.SIGTERM)
-                try:p.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    os.killpg(p.pid,signal.SIGKILL);p.wait()
+            if not exit_event.is_set():
+                try:os.killpg(p.pid,signal.SIGTERM)
+                except ProcessLookupError:pass
+                if not exit_event.wait(3):
+                    try:os.killpg(p.pid,signal.SIGKILL)
+                    except ProcessLookupError:pass
+                    p.wait()
+            waiter.join(timeout=3)
+            worker_exit_observed=exit_times[0]-origin if exit_times else None
+            if worker_exit_observed is None:reason="worker_exit_observation_unavailable"
             residual=group_pids(p.pid)
             if residual:
                 reason="residual_product_child"
@@ -476,20 +594,29 @@ def execute(python,arm,work,workspace,out,records,partitions,timeout,require_nat
                     try:os.killpg(p.pid,signal.SIGKILL)
                     except ProcessLookupError:pass
     maximum_disk=max(maximum_disk,workspace_bytes(workspace))
-    monitor={"scheduled":scheduled,"rss_complete":complete,"physical_complete":physical,"peak_group_rss":peak_rss,
-             "peak_group_physical":peak_physical,"peak_workspace_bytes":maximum_disk,
+    remaining=group_pids(p.pid)
+    monitor={"scheduled":scheduled,"rss_complete":complete,"physical_complete":physical,"raw_attempts":raw_attempts,
+             "peak_group_rss":peak_rss,"peak_group_physical":peak_physical,
+             "peak_measured_partial_rss":peak_partial_rss,"peak_measured_partial_physical":peak_partial_physical,
+             "peak_measured_process_rss":peak_process_rss,"peak_measured_process_physical":peak_process_physical,
+             "peak_workspace_bytes":maximum_disk,"worker_pid":p.pid,"worker_start_observed_monotonic":origin,
+             "worker_exit_observed_elapsed":worker_exit_observed,
+             "observed_process_identities":[list(identity) for identity in sorted(observed)],
+             "sampling_scope":"fixed scheduled windows; sampled identities only, not continuous peak or complete child lifetime coverage",
              "wall_seconds":time.monotonic()-start,"exit":p.returncode,"residual_after_worker":residual,
-             "residual_after_cleanup":group_pids(p.pid)}
-    if reason or p.returncode!=0 or not out.exists():
+             "residual_after_cleanup":remaining}
+    if reason or p.returncode!=0 or not out.exists() or remaining:
         write(out.with_suffix(".failed.json"),{**monitor,"reason":reason or "worker_failed"})
         print_log_tail(log);raise RuntimeError(f"{arm} measured run failed")
     report=json.loads(out.read_text());report["monitor"]=monitor
     write(out,report)
-    if (report["maxrss_bytes"]>1024*MIB or not complete or maximum_disk>2048*MIB
-            or (peak_physical is not None and peak_physical>1536*MIB)
-            or (require_native and (physical!=scheduled or complete!=scheduled))):
+    if (report["maxrss_bytes"]>1024*MIB or not complete or complete!=scheduled or maximum_disk>2048*MIB
+            or (peak_process_rss is not None and peak_process_rss>1024*MIB)
+            or any(v is not None and v>1536*MIB for v in (peak_physical,peak_partial_physical,peak_process_physical))
+            or (require_native and physical!=scheduled)):
         raise RuntimeError(f"{arm} resource coverage or absolute redline")
     return report
+
 
 def restore(seed_dir,work,db=True):
     if work.exists():shutil.rmtree(work)  # only orchestrator-owned fixture root
@@ -515,7 +642,9 @@ def compare(args):
           "relative":.2,"wall_cpu_noise_seconds":1,"rss_noise_mib":64,"worker_rss_mib":1024,
           "aggregate_physical_mib":1536,"hard_physical_mib":2048,"workspace_mib":2048,
           "request_timeout_seconds":5,"preview_p95_seconds":2,"seed_timeout_seconds":args.seed_timeout,
-          "worker_timeout_seconds":args.worker_timeout,"scope":"short synthetic; not 4h"})
+          "worker_timeout_seconds":args.worker_timeout,"sample_window_seconds":SAMPLE_WINDOW_SECONDS,
+          "sample_max_attempts":SAMPLE_MAX_ATTEMPTS,"sample_policy":"first complete stable in deadline; retry transitions only; retain all attempts and positive measurements",
+          "scope":"short synthetic; not 4h"})
     with isolated_workspace() as workspace:
         supervisor=workspace/"supervisor";supervisor.mkdir(mode=0o700)
         os.environ.update(HOME=str(supervisor),PENPAL_ISOLATED="1")
