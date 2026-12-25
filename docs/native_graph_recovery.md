@@ -1,5 +1,8 @@
 # Native graph v46 source seam · fresh post-reset candidate
 
+> **0.6.0 candidate boundary:** the entries below are historical fixture-research evidence. Later isolated source, read and partition-qualified material proofs do not enable a v46 migration or register a normal MCP graph reader/production capture path; global schema stays v45. An explicit fixture read is not installed-host authority, verified event membership or improved real-data recall.
+
+
 Base exact #256 fdb72d7d3bbeaa3a7c2c70396d1e5fcaf4d305b5, tree c605c71d4a7152096f841c4f87594350916c2f47 fetched and verified. Prior isolated cloud files lost during reset. This is a fresh reconstruction from prior verified mechanism/source commands, not a byte-identical recovery or reuse of old157 test results. It intentionally omits duplicate intermediate fixtures and the obsolete direct repository forget hook.
 
 ## Mechanism and containment

@@ -1,6 +1,6 @@
 # Experimental anchored trace rollup
 
-Opt in with `penpal mcp serve --experimental-trace-rollup`. Default tool registration and the existing `get_event_stats` contract remain unchanged. No migration or historical backfill is required.
+Opt in with `penpal mcp serve --experimental-trace-rollup`. The existing `get_event_stats` tool remains available without opting in. The 0.6.0 candidate globally migrates to schema v45 even when this option is off; turning on the rollup itself requires no additional migration or historical backfill. Pageable inventory also requires explicit owner-prepared projection lanes (below).
 
 `get_anchored_trace_rollup(start, end, sources, source_declared_roles?)` accepts inclusive ISO bounds, one to eight explicitly specified source names, and optional source-declared role filters. It returns counts and query-redacted character totals grouped jointly by source, source-declared role, UTC day, and redacted length band. The population is **only anchored searchable semantic records with recorded source-record provenance**: source and session IDs present, existing search exclusions, and an explicit source observation. Unknown roles are reported as unknown; capture-only records, unanchored imports, and unknown observation provenance are excluded. Neither a role claim nor an anchor proves human identity, typing, paste action, unique underlying events, or completeness of the source capture.
 

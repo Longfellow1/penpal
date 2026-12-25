@@ -2,7 +2,7 @@
 
 Opt in with `penpal mcp serve --experimental-judgment-assets`. The two tools
 are absent by default. The v43 empty-table/index/trigger migration is **not**
-opt-in; installing a newer binary upgrades the database.
+opt-in; initializing an older database with the 0.6.0 candidate globally upgrades it to v45, even if these tools remain off. See [candidate upgrade and rollback](releases/v0.6.0.md).
 
 - Read `get_evidence(full=true)` and optionally `validate_judgment_draft`. An
   explicit `create_judgment_asset` accepts the same declared kind (judgment,

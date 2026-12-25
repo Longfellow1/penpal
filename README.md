@@ -21,7 +21,7 @@ Penpal MCP 是面向 macOS AI Agent 的本地优先记忆层，也是 stdio MCP 
 
 你在 Claude Code 里问："上周我看过一个讲 MCP 鉴权的网页，在哪？" 它答不上来。它没见过你的浏览器；就算让它跑 bash 去翻，浏览器历史 90 天后会过期，剪贴板、切过的窗口、在网页输入框里打过的字，本来就没落盘，事后谁也找不回。
 
-装了 Penpal 之后，同一个问题，AI 调用 `search_context`，返回那条网页记录、你当时在哪个 App 里、前后在做什么，再用 `get_evidence` 打开原始出处，你自己核对是不是它。
+装了 Penpal 之后，同一个问题，AI 调用 `search_context`，返回那条网页记录、你当时在哪个 App 里、前后在做什么，再用 `get_evidence` 回读已存储证据；原始出处仍可用时可自行核对，失效时不假装已经读取原文。
 
 Penpal 不做聊天入口，也不内置大模型。你继续在自己常用的 AI 里提问，Penpal 只负责"记得"和"给得准"。
 
@@ -93,10 +93,12 @@ daemon 单独写入轮转的 `penpal.log`（5 MiB，最多 3 个备份）。laun
 |---|---|
 | `search_context` | 按关键词、时间、来源搜索，返回本次搜了哪些范围、每个关键词有没有命中 |
 | `get_timeline` | 按时间浏览某段时间做了什么 |
-| `get_evidence` | 打开某条结果的原始出处 |
+| `get_evidence` | 读取已存储证据；区分原始出处是否仍可用 |
 | `rate_result` | 对结果打分，用来改进排序 |
 
 默认只读：自动接入不授予记忆写入权限；只有用户明确允许写入的授权（如 `penpal connect --auto --allow-write`）才能使用 `commit_memory` / `update_memory`。`rate_result` 在本机记评分。Penpal 数据库保存在 Mac 本机，获准返回的内容会进入 AI Host 的对话，可能发送至该 Host 的云端模型服务。授权按分类（Work / Personal / Private / Financial）限定；`penpal mcp audit` 记录查询主体、时间和结果条数，不记录查询内容。
+
+**0.6.0 候选（Unreleased，未发布）：** `get_anchored_trace_rollup` / `list_anchored_trace_records`、`get_event_evidence_preview` 及 `create_judgment_asset` / `list_judgment_assets` 默认为关闭，分别使用 `--experimental-trace-rollup`、`--experimental-event-preview`、`--experimental-judgment-assets` 显式启用。列表还必须由本地所有者准备时间投影并提供 manifest；判断资产需读写授权、精确可见锚点且保持未审核，不自动编译或验证解释。关闭实验工具也会全局迁移数据库至 v45；v46 关系图仅隔离测试，不注册正式采集或读取工具。见 [0.6.0 候选范围与回滚须知](docs/releases/v0.6.0.md)。
 
 注意：Work 包含 Claude Code / Codex 里的全部对话，也可能包含私人项目。查看已导入的项目和当前分桶用 `penpal rules projects`；要把项目归到 Personal，按项目目录名执行 `penpal rules add --scope project --value <项目目录名> --bucket Personal`，再运行 `penpal rules rebucket` 更新已有记录。
 
@@ -143,7 +145,7 @@ daemon 单独写入轮转的 `penpal.log`（5 MiB，最多 3 个备份）。laun
 - **还没做到**：
   - 键盘片段目前只可靠覆盖英文，中文输入法上屏文字的采集还在试验。
   - 只支持 macOS。
-  - AI 只能读，不能写回长期记忆。
+  - 默认只读；长期记忆写入必须由用户显式授权，不自动确认 AI 写入的内容。
   - 桌面 App 目前只有菜单栏 HUD 一个界面，采用 ad-hoc 签名（无开发者证书）；旧日报、周报、Obsidian 导出和 LLM 报告链已从当前产品代码移除，不属于当前功能。
 
 ## 许可

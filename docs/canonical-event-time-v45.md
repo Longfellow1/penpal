@@ -1,4 +1,6 @@
-# Dormant canonical event-time projection (v45)
+# Canonical event-time projection (v45 initial design; historical)
+
+> **Current 0.6.0 candidate:** the design notes below describe the initial dormant schema, not the current activation path. The schema is globally migrated even with experimental tools off. The owner-only CLI can explicitly prepare selected lanes; the opt-in indexed rollup and pageable inventory use those prepared lanes only. See [current opt-in instructions and boundaries](anchored-trace-rollup-v0.md). There is still no automatic backfill or automatic activation, and no remote preparation tool.
 
 Migration creates three empty tables, their indexes and invalidation triggers.
 No historical raw rows are scanned, rewritten or activated. Existing raw stats

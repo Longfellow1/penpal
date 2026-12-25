@@ -23,7 +23,7 @@ Penpal MCP is a local-first memory layer and stdio MCP server for AI agents on m
 
 You ask Claude Code: "Last week I read a page about MCP auth. Where was it?" It can't answer. It has never seen your browser. Even if you let it run bash, browser history expires after 90 days, and the clipboard, the windows you switched through, and what you typed into web forms were never written to disk in the first place.
 
-With Penpal, the same question makes the AI call `search_context`. It gets back that page, which app you were in, and what you were doing before and after. Then `get_evidence` opens the original source so you can check it yourself.
+With Penpal, the same question makes the AI call `search_context`. It gets back that page, which app you were in, and what you were doing before and after. Then `get_evidence` returns the stored evidence and reports whether the original is still available, rather than pretending to have read an unavailable original.
 
 Penpal is not a chat interface and has no built-in model. You keep asking questions in the AI you already use. Penpal's job is to remember, and to hand over the right thing.
 
@@ -95,10 +95,12 @@ The daemon alone writes the rotating `penpal.log` (5 MiB with up to 3 backups). 
 |---|---|
 | `search_context` | Search by keyword, time and source; reports which scopes were searched and whether each keyword matched |
 | `get_timeline` | Browse what you did over a period of time |
-| `get_evidence` | Open the original source of a result |
+| `get_evidence` | Read stored evidence and distinguish whether its original is still available |
 | `rate_result` | Rate a result to improve ranking |
 
 Read-only by default: automatic connections do not grant memory-write access. Only an explicit user-approved write grant (e.g. `penpal connect --auto --allow-write`) permits `commit_memory` and `update_memory`. `rate_result` stores a rating locally. Penpal keeps its database on the Mac; authorized returned content enters the AI host's conversation and may be sent to that host's cloud model provider. Grants are scoped by category (Work / Personal / Private / Financial). `penpal mcp audit` reports the client, query time and result count, not the query content.
+
+**0.6.0 candidate (Unreleased):** `get_anchored_trace_rollup` / `list_anchored_trace_records`, `get_event_evidence_preview`, and `create_judgment_asset` / `list_judgment_assets` are off by default. Opt in with `--experimental-trace-rollup`, `--experimental-event-preview`, and `--experimental-judgment-assets`, respectively. The inventory also needs a local owner-prepared time-projection manifest; assets require read and write grants and exact visible anchors, remain unreviewed, and are not automatically compiled or verified. Database migration to v45 is global even with these tools off; the v46 graph remains isolated fixture research, not registered production capture or reads. See [candidate scope and rollback](docs/releases/v0.6.0.md).
 
 Note: Work includes every conversation in Claude Code and Codex, including private projects. Run `penpal rules projects` to see imported projects and their current buckets. To move a project to Personal, use its project folder name with `penpal rules add --scope project --value <project-folder> --bucket Personal`, then run `penpal rules rebucket` to update stored events.
 
@@ -145,7 +147,7 @@ Website blocking covers the host and its subdomains. After a change, run `penpal
 - **Not there yet**:
   - Keyboard snippets are reliable only for English; capturing committed text from Chinese input methods is still experimental.
   - macOS only.
-  - AIs can read but cannot write back to long-term memory.
+  - Read-only by default; writing long-term memory requires an explicit user-approved grant and does not automatically confirm the AI-written content.
   - The desktop app is the menu-bar HUD only for now, and is ad-hoc signed (no developer certificate). The former daily/weekly report, Obsidian export and LLM report pipeline were removed from the current product code and are not current features.
 
 ## License
