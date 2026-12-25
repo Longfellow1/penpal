@@ -249,6 +249,37 @@ def init_db(db_path: Path):
         _local.identity = fingerprint
 
 
+def bind_existing_compatible_v2(db_path: Path):
+    """Isolated read-serving attachment: never create or migrate a store."""
+    import pwd
+    from penpal.store.recorded_lifecycle import _actual_profile
+    global _db_path,_db_identity
+    home=Path.home().resolve();path=Path(db_path)
+    if (os.environ.get("PENPAL_ISOLATED")!="1" or home.is_relative_to(Path(pwd.getpwuid(os.getuid()).pw_dir).resolve())
+            or not path.is_absolute() or not path.is_relative_to(home) or path.resolve()!=path or not path.is_file()):
+        raise DatabasePathConflict("Existing isolated compatible store required.")
+    identity=_file_identity(path)
+    lock=db_lock_path(path)
+    if lock.is_symlink() or not lock.is_file():
+        raise DatabasePathConflict("Existing isolated store lock required.")
+    with _migration_lock(path,timeout=2):
+        _validate_identity(path,identity)
+        conn=_connect(path)
+        try:
+            _validate_identity(path,identity)
+            conn.row_factory=sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=15000")
+            if not _actual_profile(conn):
+                raise DatabasePathConflict("Existing compatible-v2 store required.")
+            _validate_identity(path,identity)
+        except BaseException:
+            conn.close();raise
+        previous=getattr(_local,"conn",None)
+        if previous is not None:previous.close()
+        _db_path=path;_db_identity=(path,identity)
+        _local.conn=conn;_local.path=path;_local.identity=identity
+
+
 def is_initialized() -> bool:
     return _db_path is not None
 

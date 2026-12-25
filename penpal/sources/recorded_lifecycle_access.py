@@ -9,7 +9,7 @@ import sqlite3
 import json
 from uuid import uuid4
 
-from penpal.mcp.auth import check_access,OPERATIONS
+from penpal.mcp.auth import check_access,OPERATIONS,Grant
 from penpal.sources.recorded_eligibility import _selected_registration,_descriptor_shape,_Refused
 from penpal.sources.recorded_relation_recorder import _schema,_policy
 from penpal.store import recorded_lifecycle as state
@@ -42,7 +42,7 @@ def _lineage(path):
     return path
 
 
-def _scope(conn,scope):
+def _scope(conn,scope,*,read_only=False):
     try:
         valid=_valid_scope(scope)
     except (ValueError,UnicodeError,TypeError):valid=False
@@ -58,7 +58,8 @@ def _scope(conn,scope):
         # Intent, not acquisition: bind actual selected registration/lifetime,
         # packaged recipe, policy and declared partition. No native file read.
         return digest([list(material),list(cursor),list(lifetimes),scope.schema_id,schema[2],
-                       scope.partition,scope.bucket,owner_state,_policy(conn)]),material[1]
+                       scope.partition,scope.bucket,owner_state,
+                       _policy(conn,read_only=True) if read_only else _policy(conn)]),material[1]
     except (_Refused,ValueError,TypeError,IndexError,UnicodeError,OSError,sqlite3.Error):
         raise RecordingRefused("selected registration intent unavailable") from None
 
@@ -73,9 +74,12 @@ def _valid_scope(scope):
 def _grant(conn,token,client,source,bucket):
     if not isinstance(token,str) or not token or not isinstance(client,str):
         raise RecordingRefused("approved exact grant unavailable")
-    decision=check_access(token,client,"read",conn=conn)
-    grant=decision.grant
-    if (grant is None or bucket not in grant.buckets or (grant.sources is not None and source not in grant.sources)
+    return _grant_identity(conn,check_access(token,client,"read",conn=conn).grant,source,bucket)
+
+
+def _grant_identity(conn,grant,source,bucket):
+    # In read publication this receives the actual snapshot AccessDecision.grant.
+    if (type(grant) is not Grant or bucket not in grant.buckets or (grant.sources is not None and source not in grant.sources)
             or not set(grant.operations)<=set(OPERATIONS)):
         raise RecordingRefused("approved exact grant unavailable")
     row=conn.execute("""SELECT g.created_at,w.approved_at FROM access_grants g JOIN client_whitelist w
@@ -101,6 +105,13 @@ def _store_hash(stamp):
 
 def check_intent(conn,lineage,selection,token,client):
     """Fresh exact intent under caller-owned transaction and matching lineage."""
+    if not isinstance(token,str) or not token or not isinstance(client,str):
+        raise RecordingRefused("approved exact grant unavailable")
+    return check_intent_grant(conn,lineage,selection,check_access(token,client,"read",conn=conn).grant)
+
+
+def check_intent_grant(conn,lineage,selection,grant,*,read_only=False):
+    """Use the actual authenticated grant from the caller's current snapshot."""
     if not conn.in_transaction:
         raise RecordingRefused("lifecycle authority requires transaction")
     if not isinstance(lineage,ManagedLineage):
@@ -113,8 +124,8 @@ def check_intent(conn,lineage,selection,token,client):
     if (item.state!="ON" or lineage.read()!=item.epoch or _lineage_namespace(lineage)!=item.lineage_namespace
             or _store_hash(stamp)!=item.store_hash):
         raise RecordingRefused("lifecycle authority unavailable")
-    scope_hash,source=_scope(conn,selection)
-    gid,cid,gscope=_grant(conn,token,client,source,selection.bucket)
+    scope_hash,source=_scope(conn,selection,read_only=read_only)
+    gid,cid,gscope=_grant_identity(conn,grant,source,selection.bucket)
     if ((scope_hash,gid,cid,gscope)!=(item.scope_hash,item.grant_id,item.client_id,item.grant_hash)
             or lineage.read()!=item.epoch):
         raise RecordingRefused("lifecycle authority unavailable")

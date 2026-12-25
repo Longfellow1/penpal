@@ -83,11 +83,11 @@ class ManagedLineage:
         return obj
 
     @contextmanager
-    def locked(self):
+    def locked(self,*,blocking=True):
         if not _regular(self.lock):
             raise RecordingRefused("lineage lock unavailable")
         with self.lock.open("rb") as handle:
-            fcntl.flock(handle,fcntl.LOCK_EX)
+            fcntl.flock(handle,fcntl.LOCK_EX|(0 if blocking else fcntl.LOCK_NB))
             try:
                 yield
             finally:

@@ -840,13 +840,19 @@ def _preview_record(row):
 
 
 def get_event_evidence_preview(token, evidence_id, context_turns=2, max_chars=6000, *, client=None,
-                               recorded_lineage=None, recorded_seq=None, recorded_gate=None):
+                               recorded_lineage=None, recorded_seq=None, recorded_gate=None,lifecycle_preview_lineage=None):
     """Internal evidence navigator. Bounded read-only snapshot; not event membership or outcome proof.
 
     No public MCP registration. Resource errors return a uniform body; this does not promise
     timing invariance with arbitrarily large hidden corpora. Actual session identity is required
     for candidate navigation. Already superseded anchor evidence is historical, not current truth.
     """
+    if lifecycle_preview_lineage is not None:
+        if recorded_lineage is not None or recorded_gate is not None:
+            return dict(EVIDENCE_NOT_FOUND)
+        from penpal.mcp.recorded_preview import linked_recorded_preview
+        return linked_recorded_preview(token,evidence_id,context_turns,max_chars,client=client,
+            lineage=lifecycle_preview_lineage,requested_seq=None,lifecycle=True)
     if recorded_lineage is not None:
         from penpal.mcp.recorded_preview import linked_recorded_preview
         return linked_recorded_preview(token,evidence_id,context_turns,max_chars,client=client,

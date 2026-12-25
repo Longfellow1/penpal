@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from typing import Annotated, Any, Callable, Optional
 
 from mcp.server.fastmcp import FastMCP
@@ -147,10 +148,23 @@ def build_server(
     projection_generations: dict | None = None,
     recorded_lineage=None,
     recorded_gate=None,
+    lifecycle_preview_lineage=None,
 ) -> FastMCP:
     """Token and client id are read at call time and checked against the DB on every call, so a
     revoked / rotated token takes effect immediately. The client id comes from env PENPAL_CLIENT
     in the Host config; over stdio it is self-declared, not proven (see penpal.mcp.auth)."""
+    if lifecycle_preview_lineage is not None:
+        from penpal.sources.recorded_lifecycle_access import _home,_lineage
+        from penpal.store.db import get_conn,database_authority_stamp
+        from penpal.store.recorded_stage import ManagedLineage,has_prepared_scope
+        from penpal.store.recorded_lifecycle import _actual_profile
+        from penpal.store.recorded_relation_owner import RecordingRefused
+        if (not experimental_event_preview or recorded_lineage is not None or recorded_gate is not None
+                or os.environ.get("PENPAL_DEV")=="1" or has_prepared_scope() or type(lifecycle_preview_lineage) is not ManagedLineage):
+            raise RecordingRefused("isolated lifecycle preview unavailable")
+        _lineage(lifecycle_preview_lineage.path)
+        if not database_authority_stamp()[0].is_relative_to(_home()) or not _actual_profile(get_conn()):
+            raise RecordingRefused("isolated lifecycle preview unavailable")
     if recorded_gate is not None and recorded_lineage is None:
         raise ValueError("recorded gate requires prepared lineage")
     if recorded_lineage is not None:
@@ -223,8 +237,10 @@ def build_server(
             "identity or outcomes. Missing context remains unknown; use get_evidence or get_timeline "
             "for original evidence or continuation. Read-only; no original-file probing. An explicit "
             "scoped context index is required for context expansion; without it returns anchor only."
-            if recorded_lineage is None else
-            "Private staged recorded source declaration navigator. Supply authorized captured evidence "
+            if recorded_lineage is None and lifecycle_preview_lineage is None else
+            ("Private staged recorded source declaration navigator. " if recorded_lineage is not None
+             else "Isolated lifecycle recorded source declaration navigator. ") +
+            "Supply authorized captured evidence "
             "handle. Shows only bounded exact captured relation witnesses and visible excerpts, not event "
             "membership, author identity, outcomes or current source state. Missing proof is unknown. "
             "No original file read; no source expansion."
@@ -235,6 +251,8 @@ def build_server(
             max_chars: Annotated[Any, Field(json_schema_extra={"type": "integer", "minimum": 1024, "maximum": 6000})] = 6000,
         ) -> CallToolResult:
             kwargs={"client":client_provider()}
+            if lifecycle_preview_lineage is not None:
+                kwargs["lifecycle_preview_lineage"]=lifecycle_preview_lineage
             if recorded_lineage is not None:
                 kwargs["recorded_lineage"]=recorded_lineage
                 if recorded_gate is not None:
@@ -439,7 +457,7 @@ def build_server(
 
 def serve_stdio(*, parent_pid: int | None = None, experimental_event_preview: bool = False,
                 experimental_judgment_assets: bool = False, experimental_trace_rollup: bool = False,
-                projection_generations: dict | None = None) -> None:
+                projection_generations: dict | None = None,lifecycle_preview_lineage=None) -> None:
     from penpal.mcp.transport import serve_stdio as run_stdio
 
     opts = {}
@@ -451,5 +469,7 @@ def serve_stdio(*, parent_pid: int | None = None, experimental_event_preview: bo
         opts["experimental_trace_rollup"] = True
     if projection_generations is not None:
         opts["projection_generations"] = projection_generations
+    if lifecycle_preview_lineage is not None:
+        opts["lifecycle_preview_lineage"]=lifecycle_preview_lineage
     server = build_server(**opts)
     run_stdio(server, parent_pid=parent_pid)

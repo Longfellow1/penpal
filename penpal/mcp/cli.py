@@ -148,6 +148,8 @@ def _older_daemon_holds_database(db_path) -> int | None:
 @mcp_group.command("serve", help="Run the MCP server over stdio (env PENPAL_TOKEN + PENPAL_CLIENT).")
 @click.option("--experimental-event-preview", is_flag=True, default=False,
               help="Opt in to the captured evidence navigator prototype (read-only, not verified event grouping).")
+@click.option("--recorded-event-preview-lineage",type=click.Path(path_type=Path),
+              help="Isolated existing compatible lifecycle declaration preview (read-only).")
 @click.option("--experimental-judgment-assets", is_flag=True, default=False,
               help="Opt in to explicit unreviewed judgment asset creation and listing.")
 @click.option("--experimental-trace-rollup", is_flag=True, default=False,
@@ -155,7 +157,30 @@ def _older_daemon_holds_database(db_path) -> int | None:
 @click.option("--experimental-time-projection-manifest", type=click.Path(path_type=Path),
               help="Explicit local owner manifest for indexed trace rollup.")
 def serve_command(experimental_event_preview: bool = False, experimental_judgment_assets: bool = False,
-                  experimental_trace_rollup: bool = False, experimental_time_projection_manifest=None) -> None:
+                  experimental_trace_rollup: bool = False, experimental_time_projection_manifest=None,
+                  recorded_event_preview_lineage=None) -> None:
+    if recorded_event_preview_lineage is not None:
+        if (experimental_event_preview or experimental_judgment_assets or experimental_trace_rollup
+                or experimental_time_projection_manifest is not None):
+            raise click.ClickException("Use one isolated recorded preview opt-in.")
+        from penpal.sources.recorded_lifecycle_access import _home,_lineage
+        from penpal.store.recorded_stage import ManagedLineage
+        from penpal.store.db import bind_existing_compatible_v2
+        from penpal.mcp import tools
+        from penpal.mcp.server import serve_stdio
+        try:
+            _home()
+            if os.environ.get("PENPAL_DEV")=="1":raise ValueError("isolated preview requires stable config path")
+            handle=ManagedLineage.retirement_handle(_lineage(recorded_event_preview_lineage))
+            from penpal.utils.paths import read_only_data_dir_resolution
+            with read_only_data_dir_resolution():
+                cfg=Config.load(rewrite_legacy=False)
+                bind_existing_compatible_v2(cfg.db_path_expanded)
+            tools.configure(mask_emails=cfg.privacy.redact_emails,mask_phones=cfg.privacy.redact_phones)
+        except (OSError,RuntimeError,ValueError,sqlite3.Error):
+            raise click.ClickException("Existing isolated compatible lifecycle store required.") from None
+        serve_stdio(parent_pid=os.getppid(),experimental_event_preview=True,lifecycle_preview_lineage=handle)
+        return
     if experimental_time_projection_manifest is not None and not experimental_trace_rollup:
         raise click.ClickException("The projection requires --experimental-trace-rollup.")
     parent_pid = os.getppid()

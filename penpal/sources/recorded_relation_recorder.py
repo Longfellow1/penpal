@@ -37,8 +37,13 @@ MAX_RAW_BYTES = 2 * 1024 * 1024
 MAX_FIELD_BYTES = 65536
 
 
-def _policy(conn):
-    config = Config.load()
+def _policy(conn,*,read_only=False):
+    if read_only:
+        from penpal.utils.paths import read_only_data_dir_resolution
+        with read_only_data_dir_resolution():
+            config=Config.load(rewrite_legacy=False)
+    else:
+        config=Config.load()
     # Bounded policy payload; no admission if a policy cannot be represented.
     fields=("scope_type","scope_value","mode","config_json","created_at","updated_at")
     if conn.execute("SELECT count(*) FROM (SELECT 1 FROM policies LIMIT 129)").fetchone()[0]>128:
@@ -48,8 +53,11 @@ def _policy(conn):
     rows = conn.execute("SELECT * FROM policies ORDER BY id LIMIT 129").fetchall()
     if len(rows)>128:
         raise RecordingRefused("policy bound exceeded")
+    if read_only:
+        with read_only_data_dir_resolution():cleaning=load_cleaning_config()
+    else:cleaning=load_cleaning_config()
     return digest([config.privacy.model_dump(mode="json"), config.buckets.model_dump(mode="json"),
-                   asdict(load_cleaning_config()), [tuple(r) for r in rows]])
+                   asdict(cleaning), [tuple(r) for r in rows]])
 
 
 def _registration(conn, sid):
