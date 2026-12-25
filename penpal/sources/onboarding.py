@@ -181,6 +181,8 @@ def format_import_result(result: ImportResult) -> str:
     resumed = "；从上次游标续传" if result.resumed else ""
     if result.status == "done":
         return f"完成：{result.batches} 批，本次 {result.events} 条{resumed}。"
+    if result.status == "failed" and result.reason == "material_conflict":
+        return "存储身份冲突：未覆盖已有记录，已保留游标；请核查来源后重试。"
     if result.status == "failed" and result.reason == "read_error":
         return f"读取失败：本次已入库 {result.events} 条，重新运行即可重试{resumed}。"
     if result.status == "failed":

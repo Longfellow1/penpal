@@ -24,7 +24,7 @@ from penpal.sources.plugins.zsh_history import ZshHistorySource
 from penpal.capture.capture_control import source_writes_allowed
 from penpal.foundation.capture_hygiene import host_matches_denylist
 from penpal.config import Config
-from penpal.sources.sink import persist_semantic_event
+from penpal.sources.sink import SourceMaterialConflict, persist_semantic_event
 from penpal.sources.types import DataSource, DataSourceInstance, SemanticEvent
 from penpal.utils.logging import get_logger
 
@@ -129,6 +129,14 @@ def discover_all(source: str | None = None) -> dict[str, list[DataSourceInstance
     return discovered
 
 
+class ScanFailures(set[str]):
+    """Set-compatible scan result with a distinct nontransient material-conflict lane."""
+
+    def __init__(self):
+        super().__init__()
+        self.material_conflicts: set[str] = set()
+
+
 def read_all(
     since: datetime,
     until: datetime,
@@ -183,6 +191,11 @@ def read_all(
         if persist_raw_events:
             try:
                 persist_semantic_event(event, raise_when_blocked=True)
+            except SourceMaterialConflict:
+                persist_failed.add(event.source)
+                if isinstance(failures, ScanFailures):
+                    failures.material_conflicts.add(event.source)
+                LOGGER.warning("source incomplete: canonical material conflict source=%s; cursor retained", event.source)
             except Exception as exc:
                 persist_failed.add(event.source)
                 LOGGER.warning("persist semantic event failed source=%s ref=%s: %s", event.source, event.raw_ref, exc)
