@@ -198,6 +198,28 @@ def _verify_source_and_evidence(conn, raw, event, row_id, evidence_hash):
     return None
 
 
+def verify_existing_semantic_material(event: SemanticEvent, conn: sqlite3.Connection) -> bool:
+    """Read-only exact ordinary material/evidence comparability, no legacy attachment."""
+    event=redact_event(event)
+    source=conn.execute("SELECT id FROM sources WHERE type=? AND locator=?",
+                        (event.source,event.source_locator or event.source)).fetchone()
+    if source is None:
+        return False
+    raw=canonical_material_projection(event,source_id=source[0])
+    raw.bucket=resolve_for_event(conn,raw.source,raw.app_name,raw.process_name,
+        metadata_json=raw.metadata_json,ts_start=raw.ts_start,window_title=raw.window_title)
+    collisions=_collision_rows(conn,raw)
+    if len(collisions)!=1:
+        return False
+    row=next(iter(collisions.values()))
+    if not _exact_replay_material(row,raw,event):
+        return False
+    try:
+        return _verify_source_and_evidence(conn,raw,event,row["id"],hashlib.sha256((event.intent or "").encode()).hexdigest()) is not None
+    except SourceMaterialConflict:
+        return False
+
+
 def _write_material_candidate(event: SemanticEvent, conn: sqlite3.Connection) -> _MaterialWrite:
     event = redact_event(event)
     source_id = None
@@ -244,7 +266,7 @@ def _write_material(
     if not conn.in_transaction:
         raise RuntimeError("material persistence requires an active caller-owned transaction")
     from penpal.store.recorded_relation_owner import guard_material
-    guard_material(conn, event.source, event.source_locator or event.source, recording_ticket)
+    guard_material(conn, event.source, event.source_locator or event.source, recording_ticket, event.native_partition_ref, event.evidence_locator, event.external_id)
     # Candidate scope only. Never commit/rollback the caller's outer transaction.
     conn.execute("SAVEPOINT source_material_candidate")
     try:

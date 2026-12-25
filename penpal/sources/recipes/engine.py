@@ -5,6 +5,7 @@ import glob
 import hashlib
 import io
 import json
+import os
 import shutil
 import sqlite3
 import tempfile
@@ -52,6 +53,32 @@ def _parse_observed_json(text: str, observe_role: bool) -> tuple[Any, bool | Non
         return float(value)
 
     return json.loads(text, object_pairs_hook=object_hook, parse_constant=constant), unambiguous
+
+
+@lru_cache(maxsize=128)
+def _packaged_partition_pin(tool_id,history_index,projection_fingerprint):
+    """Match exact bundled declarative structure, never a user recipe or IDE name rule."""
+    from penpal.sources.recipes.native_sql_fixture import _package
+    root=Path(__file__).resolve().parent.parent/"structural_catalog"
+    for path in sorted(root.glob("*.json")):
+        _,projection,pin=_package(path.stem)
+        if (projection["tool_id"],projection["history_index"],projection["query_fingerprint"])==(tool_id,history_index,projection_fingerprint):
+            return pin
+    return None
+
+
+def _native_partition_ref(tool,history,conv_raw,msg_raw,root,file_path):
+    if (os.environ.get("PENPAL_ISOLATED")!="1" or tool.user_recipe or history.format!="sqlite" or type(conv_raw) is not str or type(msg_raw) is not str
+            or not conv_raw or not msg_raw or len(conv_raw)>4096 or len(msg_raw)>4096
+            or conv_raw.strip()!=conv_raw or msg_raw.strip()!=msg_raw):
+        return None
+    from penpal.sources.recipes.native_sql_fixture import _projection_fingerprint
+    from penpal.sources.types import NativePartitionRef
+    try:
+        pin=_packaged_partition_pin(tool.id,tool.history.index(history),_projection_fingerprint(history))
+    except (OSError,ValueError,KeyError):
+        return None
+    return NativePartitionRef(pin,conv_raw,msg_raw,str(root.resolve()),str(file_path.resolve())) if pin else None
 
 
 def _file_role_claim(tool: ToolRecipe, history: HistoryRecipe, record: dict, role: str) -> str | None:
@@ -883,5 +910,6 @@ class RecipeEngine:
             evidence_line=record_idx_or_line,
             kind="message",
             source_declared_role=_file_role_claim(tool, history, record, role),
+            native_partition_ref=_native_partition_ref(tool,history,conv_raw,msg_raw,root,file_path) if history.format=="sqlite" else None,
         )
         return event, is_recognized, False, True

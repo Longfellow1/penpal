@@ -206,12 +206,20 @@ def read_all(
 
     # Incremental plugins advance their resume cursor only after storage.
     if persist_raw_events:
+        from penpal.store.recorded_relation_owner import RecordingRefused
         for plugin in selected:
             commit = getattr(plugin, "commit_cursors", None)
             if commit is None:
                 continue
             try:
                 commit(failed=plugin.name in persist_failed)
+            except RecordingRefused:
+                # Explicitly staged cohort owns the cursor. Ordinary data
+                # may have been stored, but the scan cannot report complete.
+                persist_failed.add(plugin.name)
+                if failures is not None:
+                    failures.add(plugin.name)
+                LOGGER.warning("recorded cohort owns ordinary cursor for %s",plugin.name)
             except Exception as exc:  # pragma: no cover - defensive
                 LOGGER.warning("cursor commit failed for %s: %s", plugin.name, exc)
 

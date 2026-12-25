@@ -62,6 +62,16 @@ def confidence_from_categories(num_categories: int) -> str:
     return "low"
 
 
+@dataclass(frozen=True)
+class NativePartitionRef:
+    """Transient packaged-parser partition declaration, not external attestation."""
+    manifest: str
+    partition: str
+    native_id: str
+    material_locator: str
+    evidence_locator: str
+
+
 @dataclass
 class SemanticEvent:
     time: datetime
@@ -79,6 +89,7 @@ class SemanticEvent:
     evidence_line: int | None = None     # line / offset inside evidence_locator
     kind: str | None = None              # e.g. "message", "commit"
     source_declared_role: str | None = None  # explicit structured role claim; never default
+    native_partition_ref: NativePartitionRef | None = field(default=None,repr=False,compare=False)
 
     def __post_init__(self) -> None:
         if self.time.tzinfo is None or self.time.utcoffset() is None:

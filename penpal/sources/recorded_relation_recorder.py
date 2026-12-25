@@ -84,10 +84,14 @@ def _preflight(conn, manifest, projection, partition):
     root_cols=conn.execute("SELECT name,pk FROM pragma_table_info(?) LIMIT 33",(root["table"],)).fetchall()
     if not root_type or root_type[0]!="table" or not 1<=len(root_cols)<=32 or [r[0] for r in root_cols if r[1]]!=[root["key"]]:
         raise RecordingRefused("unqualified partition root")
-    roots = conn.execute(f"SELECT CASE WHEN length(CAST({key} AS BLOB))<=4096 THEN {key} END FROM {table} LIMIT 2").fetchall()
-    if [r[0] for r in roots] != [partition]:
+    partitions=(partition,) if isinstance(partition,str) else tuple(partition)
+    if not 1<=len(partitions)<=8:
+        raise RecordingRefused("partition bound exceeded")
+    roots = conn.execute(f"SELECT CASE WHEN length(CAST({key} AS BLOB))<=4096 THEN {key} END FROM {table} LIMIT ?",(len(partitions)+1,)).fetchall()
+    if len(roots)!=len(partitions) or {r[0] for r in roots}!=set(partitions):
         raise RecordingRefused("not exclusive bounded partition")
-    root_sizes=conn.execute("SELECT "+",".join(f"length(CAST({ident(c[0])} AS BLOB))" for c in root_cols)+f" FROM {table} LIMIT 2").fetchone()
+    root_rows=conn.execute("SELECT "+",".join(f"length(CAST({ident(c[0])} AS BLOB))" for c in root_cols)+f" FROM {table} LIMIT ?",(len(partitions)+1,)).fetchall()
+    root_sizes=[n for row in root_rows for n in row]
     if any(n is not None and n>MAX_FIELD_BYTES for n in root_sizes):
         raise RecordingRefused("root field bound")
     if any(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(t,)).fetchone()
@@ -116,11 +120,13 @@ def _preflight(conn, manifest, projection, partition):
         # ordering fields, without fetching any unprojected body into Python.
         projection_sql = ",".join(f"length(CAST({ident(f)} AS BLOB))" for f,_ in columns)
         q = f"SELECT {projection_sql} FROM {table} INDEXED BY {index} WHERE {part}=? LIMIT ?"
-        args = (partition,remaining+1)
-        if not any("SEARCH" in r[3] and entity.partition_index in r[3]
+        sizes=[]
+        for native_partition in partitions:
+            args=(native_partition,remaining-len(sizes)+1)
+            if args[1]<=0 or not any("SEARCH" in r[3] and entity.partition_index in r[3]
                    for r in conn.execute("EXPLAIN QUERY PLAN "+q,args)):
-            raise RecordingRefused("nonindexed partition")
-        sizes = conn.execute(q,args).fetchall()
+                raise RecordingRefused("nonindexed or oversized partition")
+            sizes.extend(conn.execute(q,args).fetchall())
         if total != len(sizes) or total > remaining:
             raise RecordingRefused("partial or oversized partition")
         remaining -= total
@@ -246,9 +252,9 @@ class Recorder:
             if _policy(conn)!=policy or self.lineage.read()!=epoch or _file_stamp(path)!=stamp:
                 raise RecordingRefused("admission observation changed")
             descriptor=json.dumps([str(path),*stamp[0][:2],schema_id])
-            conn.execute("""INSERT INTO recorded_owner VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1,0,?,?)""",
+            conn.execute("""INSERT INTO recorded_owner VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1,0,?, ?,'whole','',?)""",
                 (enrollment,"ai_tools",material[2],cursor[2],material_id,cursor_id,material[3],cursor[3],
-                 descriptor,pin,partition,policy,epoch,namespace("ai_tools",material[2]),namespace("ai_tools",cursor[2])))
+                 descriptor,pin,partition,policy,epoch,namespace("ai_tools",material[2]),namespace("ai_tools",cursor[2]),digest(["native-evidence-file",str(path)])))
             return enrollment
 
     def _owner(self,conn,enrollment):

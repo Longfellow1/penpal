@@ -171,6 +171,14 @@ class AiToolsSource(DataSource):
 
         return _iter()
 
+    def record_cohort(self, recorder, enrollment, partition, expected_prior, instance_locator):
+        """Explicit staged whole-source coverage handoff, no default dispatch."""
+        from penpal.store.recorded_relation_owner import RecordingRefused
+        if (os.environ.get("PENPAL_ISOLATED")!="1" or not self._use_cursor or self._pending_cursors
+                or sum(i.locator==instance_locator for i in self.discover())!=1):
+            raise RecordingRefused("cohort adapter instance unavailable")
+        return recorder.capture_selected(enrollment,partition,expected_prior,instance_locator=instance_locator)
+
     def open_native_graph_fixture(self, instance: DataSourceInstance, request):
         """Explicit isolated graph session; never called by normal reader."""
         from penpal.sources.recipes.native_sql_graph_capture import open_fixture_session

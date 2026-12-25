@@ -43,6 +43,11 @@ def installed(conn: sqlite3.Connection) -> bool:
         raise RecordingRefused("incomplete recorded schema") from exc
     if row is None or row[0]!=_schema_digest(conn):
         raise RecordingRefused("recorded schema seal mismatch")
+    # Earlier private staged candidate versions were never published and
+    # require managed rollback/reprepare, not an implicit schema upgrade.
+    if (not {"mode","partition_namespace","evidence_namespace"}<={r[1] for r in conn.execute("PRAGMA table_info(recorded_owner)")}
+            or not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recorded_cohort_state'").fetchone()):
+        raise RecordingRefused("incompatible recorded candidate schema")
     return True
 
 
@@ -67,8 +72,11 @@ def create_candidate_schema(conn: sqlite3.Connection) -> None:
           material_life TEXT NOT NULL, cursor_life TEXT NOT NULL, descriptor TEXT NOT NULL,
           manifest TEXT NOT NULL, partition TEXT NOT NULL, policy TEXT NOT NULL,
           epoch TEXT NOT NULL, active INTEGER NOT NULL, head INTEGER NOT NULL DEFAULT 0,
-          material_namespace TEXT NOT NULL UNIQUE, cursor_namespace TEXT NOT NULL UNIQUE)""",
+          material_namespace TEXT NOT NULL UNIQUE, cursor_namespace TEXT NOT NULL UNIQUE,
+          mode TEXT NOT NULL DEFAULT 'whole', partition_namespace TEXT NOT NULL DEFAULT '',
+          evidence_namespace TEXT NOT NULL DEFAULT '')""",
         "CREATE INDEX recorded_owner_cursor_id ON recorded_owner(cursor_id)",
+        "CREATE TABLE recorded_cohort_state(enrollment TEXT PRIMARY KEY,census TEXT NOT NULL,cursor_row TEXT NOT NULL,watermark INTEGER NOT NULL)",
         "CREATE TABLE recorded_schema_seal(singleton INTEGER PRIMARY KEY CHECK(singleton=1),definition TEXT NOT NULL)",
         "CREATE TABLE recorded_stage_authority(singleton INTEGER PRIMARY KEY CHECK(singleton=1),external_epoch TEXT NOT NULL,lineage_namespace TEXT NOT NULL)",
         """CREATE TABLE recorded_receipt(enrollment TEXT NOT NULL, seq INTEGER NOT NULL,
@@ -134,7 +142,7 @@ def purge_sql(selection: str) -> str:
     Retain only local refusal hashes, registration ids/lifetimes, source type,
     non-content enrollment id and inactive state. No native partition/descriptor.
     """
-    tables=("recorded_receipt","recorded_node","recorded_edge")
+    tables=("recorded_receipt","recorded_node","recorded_edge","recorded_cohort_state")
     return "".join(f"DELETE FROM {t} WHERE enrollment IN ({selection});" for t in tables)+f"""
       UPDATE recorded_owner SET active=0,head=0,material_locator='',cursor_locator='',
         descriptor='',manifest='',partition='',policy='',epoch='' WHERE enrollment IN ({selection});
@@ -142,7 +150,7 @@ def purge_sql(selection: str) -> str:
 
 
 def guard_material(conn: sqlite3.Connection, source: str, locator: str,
-                   ticket: RecordingTicket | None = None) -> None:
+                   ticket: RecordingTicket | None = None, partition_ref=None, evidence_locator=None, external_id=None) -> None:
     """Called inside the actual owning material transaction before canonical writes."""
     if not conn.in_transaction:
         raise RecordingRefused("owner fence requires writer transaction")
@@ -150,13 +158,30 @@ def guard_material(conn: sqlite3.Connection, source: str, locator: str,
         if ticket is not None:
             raise RecordingRefused("candidate schema unavailable")
         return
-    row = conn.execute("""SELECT enrollment,material_id,cursor_id,active FROM recorded_owner
+    row = conn.execute("""SELECT enrollment,material_id,cursor_id,active,mode,partition_namespace,manifest,evidence_namespace FROM recorded_owner
                           WHERE material_namespace=?""", (namespace(source,locator),)).fetchone()
     if row is None:
         if ticket is not None:
             raise RecordingRefused("recording not admitted")
         return
-    if ticket is None or tuple(row) != (ticket.enrollment,ticket.material_id,ticket.cursor_id,1):
+    enrollment,material_id,cursor_id,active,mode,part_namespace,manifest,evidence_namespace=tuple(row)
+    if mode=="pending":
+        if ticket is not None:
+            raise RecordingRefused("cohort not selected")
+        return
+    if mode=="cohort":
+        if (partition_ref is None or partition_ref.material_locator!=locator
+                or partition_ref.evidence_locator!=evidence_locator
+                or digest(["native-evidence-file",evidence_locator])!=evidence_namespace
+                or f"{partition_ref.partition}:{partition_ref.native_id}"!=external_id
+                or (active and partition_ref.manifest!=manifest)):
+            raise RecordingRefused("unqualified partition on owned source")
+        selected=digest(["native-partition",partition_ref.partition])==part_namespace
+        if not selected:
+            if ticket is not None:
+                raise RecordingRefused("not selected cohort")
+            return
+    if ticket is None or (enrollment,material_id,cursor_id,active)!=(ticket.enrollment,ticket.material_id,ticket.cursor_id,1):
         raise RecordingRefused("ordinary material owner unavailable")
 
 
@@ -166,6 +191,6 @@ def guard_cursor(conn: sqlite3.Connection, source_id: int) -> None:
         raise RecordingRefused("cursor fence requires writer transaction")
     if installed(conn):
         current=conn.execute("SELECT type,locator FROM sources WHERE id=?",(source_id,)).fetchone()
-        row=conn.execute("SELECT 1 FROM recorded_owner WHERE cursor_namespace=? LIMIT 1",(namespace(*current),)).fetchone() if current else None
-        if row is not None or conn.execute("SELECT 1 FROM recorded_owner WHERE cursor_id=? LIMIT 1",(source_id,)).fetchone():
+        row=conn.execute("SELECT 1 FROM recorded_owner WHERE cursor_namespace=? AND mode<>'pending' LIMIT 1",(namespace(*current),)).fetchone() if current else None
+        if row is not None or conn.execute("SELECT 1 FROM recorded_owner WHERE cursor_id=? AND mode<>'pending' LIMIT 1",(source_id,)).fetchone():
             raise RecordingRefused("ordinary cursor owner unavailable")

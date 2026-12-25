@@ -79,13 +79,27 @@ def _save_cursor_rows(conn,source_id,cursor,now):
 
 def record_sync_error(source_id: int, message: str) -> None:
     conn = get_conn()
+    from penpal.store.recorded_relation_owner import installed, guard_cursor
+    if installed(conn):
+        # A queued ordinary error must not poison the cohort's exact CAS row.
+        if conn.in_transaction:
+            raise RuntimeError("recorded cursor requires independent writer")
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            guard_cursor(conn,source_id)
+            _record_sync_error_rows(conn,source_id,message)
+    else:
+        _record_sync_error_rows(conn,source_id,message)
+        conn.commit()
+
+
+def _record_sync_error_rows(conn,source_id,message):
     conn.execute(
         """INSERT INTO sync_cursors(source_id, cursor, last_error) VALUES (?,NULL,?)
            ON CONFLICT(source_id) DO UPDATE SET last_error=excluded.last_error""",
         (source_id, message[:500]),
     )
     conn.execute("UPDATE sources SET health = 'error' WHERE id = ?", (source_id,))
-    conn.commit()
 
 
 @dataclass(frozen=True)
