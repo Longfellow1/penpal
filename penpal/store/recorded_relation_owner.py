@@ -168,6 +168,26 @@ def purge_sql(selection: str) -> str:
       DELETE FROM recorded_binding WHERE enrollment IN ({selection});"""
 
 
+def _compatible_lifecycle(conn):
+    # Unversioned isolated graph fixtures are not compatible-v2 profiles.
+    from penpal.store.recorded_lifecycle import _actual_profile
+    try:return _actual_profile(conn)
+    except sqlite3.Error:return False
+
+
+def retire_passive_observer(conn,enrollment):
+    """Lifecycle tombstone: exact selected passive row, shared purge contract."""
+    if not conn.in_transaction or not _compatible_lifecycle(conn):
+        raise RecordingRefused("compatible lifecycle transaction required")
+    owner=conn.execute("SELECT mode FROM recorded_owner WHERE enrollment=?",(enrollment,)).fetchone()
+    if not owner or owner[0]!="observing":return
+    # Same SQL body as existing source/forget/policy triggers, with one bound
+    # enrollment per statement. No executescript (would commit caller txn).
+    for statement in purge_sql("SELECT enrollment FROM recorded_owner WHERE enrollment=?").split(";"):
+        if statement.strip():conn.execute(statement,(enrollment,))
+    conn.execute("UPDATE recorded_owner SET mode='observer_released' WHERE enrollment=?",(enrollment,))
+
+
 def guard_material(conn: sqlite3.Connection, source: str, locator: str,
                    ticket: RecordingTicket | None = None, partition_ref=None, evidence_locator=None, external_id=None, ordinary_stamp=None) -> None:
     """Called inside the actual owning material transaction before canonical writes."""
@@ -176,6 +196,9 @@ def guard_material(conn: sqlite3.Connection, source: str, locator: str,
     if not installed(conn):
         if ticket is not None:
             raise RecordingRefused("candidate schema unavailable")
+        return
+    if _compatible_lifecycle(conn):
+        if ticket is not None:raise RecordingRefused("compatible lifecycle never owns material")
         return
     row = conn.execute("""SELECT enrollment,material_id,cursor_id,active,mode,partition_namespace,manifest,evidence_namespace,route_generation,cursor_namespace FROM recorded_owner
                           WHERE material_namespace=?""", (namespace(source,locator),)).fetchone()
@@ -229,6 +252,7 @@ def ordinary_admission(conn,source_id,material_locator=None):
     prior=_cursor_tuple(conn,source_id)
     if current is None or not installed(conn):
         return prior,None
+    if _compatible_lifecycle(conn):return prior,None
     row=conn.execute("SELECT enrollment,route_generation,mode,material_namespace FROM recorded_owner WHERE cursor_namespace=?",
                      (namespace(current[1],current[2]),)).fetchone()
     if row is None:
@@ -265,6 +289,7 @@ def guard_cursor(conn: sqlite3.Connection, source_id: int, ordinary_stamp=None) 
     if not conn.in_transaction:
         raise RecordingRefused("cursor fence requires writer transaction")
     if installed(conn):
+        if _compatible_lifecycle(conn):return
         current=conn.execute("SELECT type,locator FROM sources WHERE id=?",(source_id,)).fetchone()
         row=conn.execute("SELECT enrollment,route_generation,mode,cursor_namespace,material_namespace FROM recorded_owner WHERE cursor_namespace=?",
                          (namespace(*current),)).fetchone() if current else None

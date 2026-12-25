@@ -26,6 +26,21 @@ from penpal.store.migrations import SUPPORTED_SCHEMA_VERSION
 
 STAGED_VERSION=SUPPORTED_SCHEMA_VERSION
 _STAGE=ContextVar("recorded_stage_scope",default=None)
+_PASSIVE_CAPTURE=ContextVar("recorded_lifecycle_capture",default=None)
+
+
+def current_passive_capture():
+    return _PASSIVE_CAPTURE.get()
+
+
+@contextmanager
+def passive_capture(access):
+    _isolated()
+    if _STAGE.get() is not None or _PASSIVE_CAPTURE.get() is not None:
+        raise RecordingRefused("overlapping staged capture scopes")
+    token=_PASSIVE_CAPTURE.set(access)
+    try:yield
+    finally:_PASSIVE_CAPTURE.reset(token)
 
 
 def _isolated():
@@ -147,6 +162,7 @@ def require_private_connection(conn,lineage):
 def prepared_scope(path: Path,lineage: ManagedLineage):
     """Private explicit opening of a sealed staged candidate. No default bypass."""
     _isolated()
+    if _PASSIVE_CAPTURE.get() is not None:raise RecordingRefused("overlapping recorded capture scopes")
     epoch=lineage.read()
     if epoch is None or path.resolve()!=path or not path.is_file():
         raise RecordingRefused("staged scope unavailable")

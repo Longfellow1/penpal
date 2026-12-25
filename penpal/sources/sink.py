@@ -348,9 +348,9 @@ def persist_semantic_event(
     conn=get_conn()
     if conn.in_transaction:
         raise RuntimeError("persist_semantic_event cannot own an already-active transaction")
-    from penpal.store.recorded_stage import has_prepared_scope
+    from penpal.store.recorded_stage import has_prepared_scope,current_passive_capture
     staged=has_prepared_scope()
-    recorded=False;job=None;recorder=None
+    recorded=False;job=None;recorder=None;capture=None;pre_enriched=False
     try:
         with ExitStack() as stack:
             # Lineage lock BEFORE owning writer BEGIN, never inside the graph
@@ -366,14 +366,43 @@ def persist_semantic_event(
                         recorder=candidate
                 except Exception as exc:
                     LOGGER.warning("recorded observer authority unavailable: %s",type(exc).__name__)
+            elif not staged and event.recorded_observation is not None:
+                from penpal.sources.recorded_lifecycle_access import CaptureAccess
+                candidate=current_passive_capture()
+                if type(candidate) is CaptureAccess and candidate.live and getattr(event.recorded_observation,"lifecycle_nonce",None)==candidate.nonce:
+                    try:
+                        stack.enter_context(candidate.lineage.locked())
+                        capture=candidate
+                    except (OSError,RuntimeError,ValueError):
+                        LOGGER.debug("lifecycle observer lock unavailable")
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
                 material=_write_material(event,conn=conn,raise_when_blocked=raise_when_blocked)
-                if recorder is not None and material is not None and material.raw_write.disposition is RawEventDisposition.INSERTED:
+                if capture is not None and material is not None and material.raw_write.disposition is RawEventDisposition.INSERTED:
+                    # Finalize the very same ordinary metadata before optional
+                    # graph binding. A later metadata update would purge the
+                    # proof; skipping ordinary backfill would change canonical
+                    # data. Failed enrichment leaves normal postcommit fallback.
+                    conn.execute("SAVEPOINT lifecycle_canonical_metadata")
+                    try:
+                        capture.check(conn)
+                        bucket=conn.execute("SELECT bucket FROM raw_events WHERE id=?",(material.raw_write.row_id,)).fetchone()[0]
+                        if bucket!=capture.selection.bucket:raise RuntimeError("lifecycle bucket mismatch")
+                        values=_dedupe_keep_order(extract_named_entities(material.event))
+                        if values:_write_named_entities(conn,material.raw_write.row_id,values)
+                        conn.execute("RELEASE lifecycle_canonical_metadata")
+                        pre_enriched=True
+                    except Exception as exc:
+                        conn.execute("ROLLBACK TO lifecycle_canonical_metadata")
+                        conn.execute("RELEASE lifecycle_canonical_metadata")
+                        LOGGER.debug("lifecycle canonical metadata unavailable: %s",type(exc).__name__)
+                if ((recorder is not None or (capture is not None and pre_enriched))
+                        and material is not None and material.raw_write.disposition is RawEventDisposition.INSERTED):
                     from penpal.sources.recorded_observer import record_observed
                     conn.execute("SAVEPOINT optional_recorded_observation")
                     try:
-                        job=record_observed(conn,recorder,event,_receipt_from_material(material))
+                        job=(record_observed(conn,recorder,event,_receipt_from_material(material))
+                             if capture is None else record_observed(conn,None,event,_receipt_from_material(material),capture=capture))
                         conn.execute("RELEASE optional_recorded_observation")
                         recorded=True
                     except Exception as exc:
@@ -402,6 +431,10 @@ def persist_semantic_event(
                     complete(recorder,(job,))
                 except Exception as exc:
                     LOGGER.warning("recorded postcommit enrichment unavailable: %s",type(exc).__name__)
+        elif pre_enriched:
+            # Lifecycle graph failure after ordinary metadata success does
+            # not schedule duplicate postcommit mutation.
+            pass
         elif staged:
             # Prepared stage authority is context-local, not inherited by
             # existing ordinary background thread. Unbound material only.
@@ -554,9 +587,15 @@ def _backfill_named_entities(row_id: int, event: SemanticEvent) -> None:
         return
 
     conn = get_conn()
+    if _write_named_entities(conn,row_id,named_entities):
+        conn.commit()
+
+
+def _write_named_entities(conn,row_id,named_entities):
+    """Same ordinary canonical metadata writer; caller owns commit."""
     row = conn.execute("SELECT metadata_json FROM raw_events WHERE id = ?", (row_id,)).fetchone()
     if row is None:
-        return
+        return False
 
     raw_metadata = row["metadata_json"]
     payload: dict[str, Any] = {}
@@ -585,7 +624,7 @@ def _backfill_named_entities(row_id: int, event: SemanticEvent) -> None:
         "UPDATE raw_events SET metadata_json = ? WHERE id = ?",
         (json.dumps(payload, ensure_ascii=False), row_id),
     )
-    conn.commit()
+    return True
 
 
 def _extract_commit_hash(event: SemanticEvent, metadata: dict[str, Any]) -> str | None:

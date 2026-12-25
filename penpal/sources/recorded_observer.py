@@ -29,7 +29,7 @@ from penpal.sources.recorded_relation_recorder import (
 )
 from penpal.store.native_relations import RelationMaterial, _current_material, material_digest
 from penpal.store.recorded_relation_owner import RecordingRefused, namespace
-from penpal.store.recorded_stage import active_route_lineage, has_prepared_scope, require_private_connection
+from penpal.store.recorded_stage import active_route_lineage, has_prepared_scope, require_private_connection,current_passive_capture
 
 
 def _require(value):
@@ -119,6 +119,10 @@ class Authority:
 
 def _authority(conn,lineage,enrollment):
     require_private_connection(conn,lineage)
+    return _owner_authority(conn,lineage,enrollment)
+
+
+def _owner_authority(conn,lineage,enrollment):
     a=conn.execute("SELECT * FROM recorded_owner WHERE enrollment=?",(enrollment,)).fetchone()
     _require(a is not None and a["active"] and a["mode"]=="observing")
     m,c=(_registration(conn,a[key]) for key in ("material_id","cursor_id"))
@@ -141,21 +145,87 @@ class Witness:
     snapshot:Snapshot
     native_id:str
     source_stamp:tuple
+    lifecycle_nonce:str|None=None
+
+
+def _verify_lifecycle_graph(conn,a):
+    """Bounded exact prior receipt/row integrity; never a coverage assertion."""
+    head=conn.execute("SELECT head FROM recorded_owner WHERE enrollment=?",(a.enrollment,)).fetchone()[0]
+    _require(type(head) is int and 0<=head<=MAX_NODES)
+    # Refuse oversized mutable payloads before fetching bounded row sets.
+    for table,limit,fields in (
+        ("recorded_receipt",MAX_NODES,("seq","prior","receipt_id","snapshot")),
+        ("recorded_binding",MAX_NODES,("node","event_id","evidence_id","bucket","proof","ordinal","first_seq","stamp")),
+        ("recorded_node",MAX_NODES,("node","entity","revision","projection","first_seq","stamp")),
+        ("recorded_edge",MAX_NODES*4,("child","parent","kind","first_seq","stamp")),
+    ):
+        _require(conn.execute(f"SELECT count(*) FROM (SELECT 1 FROM {table} WHERE enrollment=? LIMIT ?)",
+                              (a.enrollment,limit+1)).fetchone()[0]<=limit)
+        _require(not conn.execute(f"SELECT 1 FROM {table} WHERE enrollment=? AND ("+
+            " OR ".join(f"length(CAST({f} AS BLOB))>256" for f in fields)+") LIMIT 1",(a.enrollment,)).fetchone())
+    receipts=conn.execute("SELECT * FROM recorded_receipt WHERE enrollment=? ORDER BY seq LIMIT ?",(a.enrollment,MAX_NODES+1)).fetchall()
+    bindings=conn.execute("SELECT * FROM recorded_binding WHERE enrollment=? LIMIT ?",(a.enrollment,MAX_NODES+1)).fetchall()
+    _require(len(receipts)==len(bindings)==head)
+    by_seq={r["first_seq"]:tuple(r) for r in bindings}
+    _require(len(by_seq)==head)
+    stamps={};prior=None
+    for seq,row in enumerate(receipts,1):
+        b=by_seq.get(seq)
+        _require(b and row["seq"]==seq and row["prior"]==prior)
+        rid=digest([a.enrollment,seq,prior,row["snapshot"],a.policy,a.epoch,[b[:-1]]])
+        _require(row["receipt_id"]==rid and b[-1]==digest([rid,"binding",b[:-1]]))
+        stamps[seq]=rid;prior=rid
+    node_ids=set()
+    for table,kind,limit in (("recorded_node","node",MAX_NODES),("recorded_edge","edge",MAX_NODES*4)):
+        rows=conn.execute(f"SELECT * FROM {table} WHERE enrollment=? LIMIT ?",(a.enrollment,limit+1)).fetchall()
+        _require(len(rows)<=limit)
+        for row in rows:
+            rid=stamps.get(row["first_seq"]);body=tuple(row)[:-1]
+            _require(rid and row["stamp"]==digest([rid,kind,body]))
+            if kind=="node":node_ids.add(row["node"])
+            else:_require(row["child"] in node_ids and row["parent"] in node_ids)
+    _require(all(r["node"] in node_ids for r in bindings))
+    census=conn.execute("SELECT census,cursor_row,watermark FROM recorded_cohort_state WHERE enrollment=? AND length(CAST(census AS BLOB))<=32768",(a.enrollment,)).fetchone()
+    _require(census and census[1] is None and census[2] is None)
+    body=json.loads(census[0]);excluded=body.get("excluded")
+    _require(body.get("mode")=="observer-v1" and isinstance(excluded,list) and len(excluded)<=MAX_NODES
+             and all(isinstance(v,str) and len(v)==64 for v in excluded)
+             and body.get("lifecycle_baseline")==digest([a.enrollment,a.epoch,a.manifest,excluded]))
+
+
+def _lifecycle_authority(conn,capture,enrollment):
+    from penpal.sources.recorded_lifecycle_access import CaptureAccess
+    _require(type(capture) is CaptureAccess and current_passive_capture() is capture and capture.enrollment==enrollment)
+    capture.check(conn)
+    a=_owner_authority(conn,capture.lineage,enrollment)
+    _verify_lifecycle_graph(conn,a)
+    return a
 
 
 class ObserverProbe:
     """RecipeEngine probe hook, same ordinary SQLite query snapshot."""
     skip_unchanged=True
 
-    def __init__(self,lineage,enrollment,tool,history,path):
+    def __init__(self,lineage,enrollment,tool,history,path,capture=None):
         self.lineage=lineage;self.enrollment=enrollment;self.tool=tool;self.history=history;self.path=path
+        self.capture=capture
         self.observation=None
 
     def begin(self):
         self.observation=None
         try:
             from penpal.store.db import get_conn
-            authority=_authority(get_conn(),self.lineage,self.enrollment)
+            if self.capture is None:
+                authority=_authority(get_conn(),self.lineage,self.enrollment)
+            else:
+                from penpal.store.db import database_authority_stamp
+                from penpal.sources.recorded_lifecycle_access import _home
+                _require(database_authority_stamp()[0].is_relative_to(_home()))
+                destination=get_conn()
+                _require(not destination.in_transaction)
+                with self.lineage.locked(),destination:
+                    destination.execute("BEGIN")
+                    authority=_lifecycle_authority(destination,self.capture,self.enrollment)
             path,dev,ino,schema_id,_=json.loads(authority.descriptor)
             schema=_schema(schema_id);stamp=_file_stamp(self.path)
             _require(self.path.resolve()==self.path and str(self.path)==path and stamp[0][:2]==(dev,ino)
@@ -197,12 +267,19 @@ class ObserverProbe:
                      and ref.evidence_locator==str(self.path) and ref.material_locator==str(self.path.parent)
                      and event.external_id==f"{ref.partition}:{ref.native_id}")
             native,_,_=_material(snapshot,schema,ref.native_id,event)
-            event.recorded_observation=Witness(authority,snapshot,native.key.native_id,stamp)
+            event.recorded_observation=Witness(authority,snapshot,native.key.native_id,stamp,
+                                                self.capture.nonce if self.capture is not None else None)
         except (RecordingRefused,ValueError,TypeError,AttributeError):
             return
 
 
 def resolve_observer(tool,history,instance,source_id,path):
+    capture=current_passive_capture()
+    if capture is not None:
+        from penpal.sources.recorded_lifecycle_access import CaptureAccess
+        if type(capture) is not CaptureAccess or not capture.live or source_id!=capture.selection.cursor_id:
+            return None
+        return ObserverProbe(capture.lineage,capture.enrollment,tool,history,path,capture=capture)
     if not has_prepared_scope():
         return None
     from penpal.store.db import get_conn
@@ -231,12 +308,18 @@ def _material(snapshot,schema,native_id,event):
     return native,owner,owners[0]
 
 
-def record_observed(conn,recorder,event,receipt):
+def record_observed(conn,recorder,event,receipt,*,capture=None):
     """Caller owns lineage lock + writer transaction/savepoint; no ordinary cursor."""
     witness=event.recorded_observation
     _require(isinstance(witness,Witness) and receipt.status=="new_exact" and receipt.identity is not None)
     a=witness.authority
-    _require(_authority(conn,recorder.lineage,a.enrollment)==a)
+    if capture is None:
+        _require(witness.lifecycle_nonce is None)
+        authority=lambda:_authority(conn,recorder.lineage,a.enrollment)
+    else:
+        _require(witness.lifecycle_nonce==capture.nonce and receipt.redacted_event.intent==event.intent)
+        authority=lambda:_lifecycle_authority(conn,capture,a.enrollment)
+    _require(authority()==a)
     path_text,_,_,schema_id,_=json.loads(a.descriptor);path=Path(path_text);schema=_schema(schema_id)
     _require(path.resolve()==path and _file_stamp(path)==witness.source_stamp and schema[2]==a.manifest)
     count=event.metadata.get("dedup_count",1)
@@ -261,6 +344,7 @@ def record_observed(conn,recorder,event,receipt):
         _require(current and current[1]==b["proof"] and b["node"] in old_nodes)
     material=RelationMaterial(**asdict(receipt.identity))
     bucket=conn.execute("SELECT bucket FROM raw_events WHERE id=?",(material.event_id,)).fetchone()[0]
+    if capture is not None:_require(bucket==capture.selection.bucket)
     proof=material_digest(conn,material,bucket);_require(proof)
     chosen={_node(native.key),_node(owner.key)}
     chosen_edges={(_node(part_edge.child),_node(part_edge.parent),part_edge.relation_type)}
@@ -283,6 +367,6 @@ def record_observed(conn,recorder,event,receipt):
     conn.execute("INSERT INTO recorded_binding VALUES(?,?,?,?,?,?,?,?,?)",stamped("binding",binding))
     conn.execute("INSERT INTO recorded_receipt VALUES(?,?,?,?,?)",(a.enrollment,seq,prior,receipt_id,snap_digest))
     conn.execute("UPDATE recorded_owner SET head=? WHERE enrollment=?",(seq,a.enrollment))
-    job=projection.plan(conn,a.enrollment,a.generation,receipt)
-    _require(_authority(conn,recorder.lineage,a.enrollment)==a and _file_stamp(path)==witness.source_stamp)
+    job=projection.plan(conn,a.enrollment,a.generation,receipt) if capture is None else None
+    _require(authority()==a and _file_stamp(path)==witness.source_stamp)
     return job

@@ -2,30 +2,15 @@
 from __future__ import annotations
 from contextlib import ExitStack,contextmanager
 from dataclasses import dataclass
-from datetime import datetime,timezone
-import os
-from pathlib import Path
-import pwd
 import sqlite3
 
-from penpal.mcp.auth import check_access,OPERATIONS
-from penpal.sources.recorded_eligibility import _selected_registration,_descriptor_shape,_Refused
-from penpal.sources.recorded_relation_recorder import _schema,_policy
 from penpal.store import recorded_lifecycle as state
-from penpal.store.buckets import normalize_bucket
 from penpal.store.db import database_authority_stamp,get_conn
-from penpal.store.native_relations import digest
 from penpal.store.recorded_relation_owner import RecordingRefused
-from penpal.store.recorded_stage import ManagedLineage,_lineage_namespace
-
-
-@dataclass(frozen=True,repr=False)
-class Selection:
-    material_id:int
-    cursor_id:int
-    schema_id:str
-    partition:str
-    bucket:str
+from penpal.store.recorded_stage import ManagedLineage,_lineage_namespace,passive_capture
+from penpal.sources.recorded_lifecycle_access import (
+    Selection as Selection,_home,_lineage,_scope,_grant,_store_hash,check_intent,enrollment_id,CaptureAccess,graph_owner,
+)
 
 
 @dataclass(frozen=True,repr=False)
@@ -48,20 +33,6 @@ class Retirement:
     epoch_invalidated:bool
 
 
-def _home():
-    home=Path.home().resolve()
-    if (os.environ.get("PENPAL_ISOLATED")!="1"
-            or home.is_relative_to(Path(pwd.getpwuid(os.getuid()).pw_dir).resolve())):
-        raise RecordingRefused("isolated lifecycle owner required")
-    return home
-
-
-def _lineage(path):
-    if not isinstance(path,Path) or not path.is_absolute() or not path.is_relative_to(_home()) or path.resolve()!=path:
-        raise RecordingRefused("isolated lifecycle lineage required")
-    return path
-
-
 @contextmanager
 def _transaction():
     home=_home();stamp=database_authority_stamp()
@@ -77,62 +48,6 @@ def _transaction():
         conn.commit()
     except BaseException:
         conn.rollback();raise
-
-
-def _scope(conn,scope):
-    try:
-        valid=_valid_scope(scope)
-    except (ValueError,UnicodeError,TypeError):valid=False
-    if not valid:raise RecordingRefused("selected registration intent unavailable")
-    try:
-        material,cursor,_,owner_state=_selected_registration(conn,scope.material_id,scope.cursor_id)
-        schema=_schema(scope.schema_id)
-        _descriptor_shape(_home(),material[2],cursor[2],schema)
-        lifetimes=tuple(conn.execute("SELECT nonce FROM recorded_lifetime WHERE id=?",(sid,)).fetchone()[0]
-                        for sid in (scope.material_id,scope.cursor_id))
-        if any(not isinstance(v,str) or not state._EPOCH.fullmatch(v) for v in lifetimes):
-            raise RecordingRefused("selected registration lifetime unavailable")
-        # Intent, not acquisition: bind actual selected registration/lifetime,
-        # packaged recipe, policy and declared partition. No native file read.
-        return digest([list(material),list(cursor),list(lifetimes),scope.schema_id,schema[2],
-                       scope.partition,scope.bucket,owner_state,_policy(conn)]),material[1]
-    except (_Refused,ValueError,TypeError,IndexError,UnicodeError,OSError,sqlite3.Error):
-        raise RecordingRefused("selected registration intent unavailable") from None
-
-
-def _valid_scope(scope):
-    return not (not isinstance(scope,Selection) or type(scope.material_id) is not int or type(scope.cursor_id) is not int
-            or not 1<=scope.material_id<=2**63-1 or not 1<=scope.cursor_id<=2**63-1
-            or not isinstance(scope.partition,str) or not 1<=len(scope.partition.encode("utf-8"))<=4096
-            or not isinstance(scope.schema_id,str) or not 1<=len(scope.schema_id)<=128
-            or normalize_bucket(scope.bucket)!=scope.bucket)
-
-def _grant(conn,token,client,source,bucket):
-    if not isinstance(token,str) or not token or not isinstance(client,str):
-        raise RecordingRefused("approved exact grant unavailable")
-    decision=check_access(token,client,"read",conn=conn)
-    grant=decision.grant
-    if (grant is None or bucket not in grant.buckets or (grant.sources is not None and source not in grant.sources)
-            or not set(grant.operations)<=set(OPERATIONS)):
-        raise RecordingRefused("approved exact grant unavailable")
-    row=conn.execute("""SELECT g.created_at,w.approved_at FROM access_grants g JOIN client_whitelist w
-        ON w.client_id=g.client_id WHERE g.id=? AND g.client_id=? AND g.revoked_at IS NULL""",
-        (grant.id,grant.client_id)).fetchone()
-    if not row or any(not isinstance(v,str) or not v for v in row):
-        raise RecordingRefused("approved exact grant unavailable")
-    expiry=grant.expires_at
-    if expiry:
-        when=datetime.fromisoformat(expiry)
-        expiry=(when if when.tzinfo else when.replace(tzinfo=timezone.utc)).astimezone(timezone.utc).isoformat()
-    # Token rotation on the same grant is supported; token bytes/hash never
-    # enter this lifecycle digest. Exact issued row and whitelist approval do.
-    fingerprint=digest([grant.id,grant.client_id,*tuple(row),sorted(set(grant.buckets)),
-        None if grant.sources is None else sorted(set(grant.sources)),sorted(set(grant.operations)),grant.purpose,expiry])
-    return grant.id,grant.client_id,fingerprint
-
-
-def _store_hash(stamp):
-    return digest([str(stamp[0]),list(stamp[1])])
 
 
 def _witness(conn,stamp,lineage,selection,token,client):
@@ -224,5 +139,71 @@ def retire(lineage_path,*,expected_generation):
                     after=lineage.read()
                     invalidated=bool(after and after!=before and after!=registered_epoch)
                 except (OSError,RecordingRefused):invalidated=False
+            try:
+                item=state.lifecycle_row(conn)
+            except RecordingRefused:
+                item=None
+            if item is not None and item.state=="ON":
+                from penpal.store.recorded_relation_owner import retire_passive_observer
+                retire_passive_observer(conn,enrollment_id(item))
             result=state.transition_retire(conn)
             return Retirement(result.state,result.generation,invalidated)
+
+def enroll_passive_observer(lineage,selection,token,client):
+    """Explicit baseline of existing material, never backfill or source takeover."""
+    import json
+    from penpal.store.native_relations import digest
+    from penpal.sources.recorded_observer import _baseline,_insert_observer,_owner_authority,_verify_lifecycle_graph
+    from penpal.sources.recorded_eligibility import _selected_registration,_descriptor
+    from penpal.sources.recorded_relation_recorder import _registration,_schema,_policy
+    from penpal.sources.recipes.native_sql_fixture import _file_stamp
+    _lineage(lineage.path)
+    with lineage.locked(),_transaction() as (conn,_):
+        item=check_intent(conn,lineage,selection,token,client)
+        eid=enrollment_id(item)
+        if conn.execute("SELECT 1 FROM recorded_owner WHERE enrollment=?",(eid,)).fetchone():
+            graph_owner(conn,eid,selection,item.epoch)
+            a=_owner_authority(conn,lineage,eid)
+            _verify_lifecycle_graph(conn,a)
+            return eid
+        if not state._clean_graph(conn):raise RecordingRefused("lifecycle graph unavailable")
+        selected=_selected_registration(conn,selection.material_id,selection.cursor_id)
+        m,c=(_registration(conn,key) for key in (selection.material_id,selection.cursor_id))
+        schema=_schema(selection.schema_id)
+        path=_descriptor(_home(),selected,schema)
+        policy=_policy(conn)
+        snapshot,stamp=_baseline(path,schema,selection.partition,eid)
+        if (check_intent(conn,lineage,selection,token,client)!=item or _policy(conn)!=policy
+                or _selected_registration(conn,selection.material_id,selection.cursor_id)!=selected
+                or (_registration(conn,selection.material_id),_registration(conn,selection.cursor_id))!=(m,c)
+                or _file_stamp(path)!=stamp):
+            raise RecordingRefused("observer baseline changed")
+        _insert_observer(conn,_home(),m,c,schema,selection.partition,eid,item.epoch,policy,snapshot,stamp,path)
+        census=json.loads(conn.execute("SELECT census FROM recorded_cohort_state WHERE enrollment=?",(eid,)).fetchone()[0])
+        census["lifecycle_baseline"]=digest([eid,item.epoch,schema[2],census["excluded"]])
+        conn.execute("UPDATE recorded_cohort_state SET census=? WHERE enrollment=?",(json.dumps(census),eid))
+        graph_owner(conn,eid,selection,item.epoch)
+        a=_owner_authority(conn,lineage,eid)
+        _verify_lifecycle_graph(conn,a)
+        return eid
+
+
+@contextmanager
+def passive_capture_scope(lineage,selection,token,client):
+    """Isolated explicit importer call context only; no daemon auto-dispatch."""
+    from penpal.sources.recorded_observer import _owner_authority,_verify_lifecycle_graph
+    _lineage(lineage.path)
+    try:
+        with lineage.locked(),_transaction() as (conn,_):
+            item=check_intent(conn,lineage,selection,token,client)
+            access=CaptureAccess.create(lineage,selection,token,client,enrollment_id(item))
+            access.check(conn)
+            a=_owner_authority(conn,lineage,access.enrollment)
+            _verify_lifecycle_graph(conn,a)
+    except (OSError,ValueError,TypeError,IndexError,RuntimeError,sqlite3.Error,AttributeError):
+        raise RecordingRefused("lifecycle capture unavailable") from None
+    try:
+        with passive_capture(access):
+            yield
+    finally:
+        access.close()

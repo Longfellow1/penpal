@@ -163,8 +163,8 @@ class AiToolsSource(DataSource):
                 self._native_sql_fixture,tool,history,history_idx,instance,self.discover,source_id,root_path,
             )
         elif history.format=="sqlite" and source_id is not None:
-            from penpal.store.recorded_stage import has_prepared_scope
-            if has_prepared_scope():
+            from penpal.store.recorded_stage import has_prepared_scope,current_passive_capture
+            if has_prepared_scope() or current_passive_capture() is not None:
                 from penpal.sources.recorded_observer import resolve_observer
                 try:
                     probe=resolve_observer(tool,history,instance,source_id,root_path)
