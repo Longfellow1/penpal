@@ -145,7 +145,7 @@ def _linked(conn,anchor,scope,epoch,requested_seq,candidate_cap):
     return selected,(tuple(owner),tuple(r),anchor_proof,anchor_edge,tuple(witness))
 
 
-def linked_recorded_preview(token,evidence_id,context_turns,max_chars,*,client,lineage,requested_seq):
+def linked_recorded_preview(token,evidence_id,context_turns,max_chars,*,client,lineage,requested_seq,feature_gate=None):
     from penpal.mcp import tools as api
     if os.environ.get("PENPAL_ISOLATED")!="1":
         return dict(api.EVIDENCE_NOT_FOUND)
@@ -177,6 +177,9 @@ def linked_recorded_preview(token,evidence_id,context_turns,max_chars,*,client,l
                         database_authority_stamp(conn,expected=stamp)
                         require_private_connection(conn,lineage)
                         decision=check_access(token,client,"read",conn=conn)
+                        if feature_gate is not None and not feature_gate(conn,client):
+                            from penpal.mcp.auth import AccessDecision
+                            return AccessDecision(None,"feature_disabled",decision.client,decision.scope),None,[],()
                         grant=decision.grant
                         if grant is None:
                             return decision,None,[],()

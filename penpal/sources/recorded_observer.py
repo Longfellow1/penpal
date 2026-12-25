@@ -81,19 +81,26 @@ def enroll_observer(recorder:Recorder,home:Path,material_id:int,cursor_id:int,sc
                  and (_registration(conn,material_id),_registration(conn,cursor_id))==(m,c)
                  and _policy(conn)==policy and recorder.lineage.read()==epoch and _file_stamp(path)==stamp
                  and _descriptor(home,selected,schema)==path)
-        excluded=sorted(_node(n.key) for n in snapshot.rows if n.key.entity==schema[1]["text_entity"])
-        descriptor=json.dumps([str(path),*stamp[0][:2],schema_id,str(home)])
-        values=dict(enrollment=enrollment,source=m[1],material_locator=m[2],cursor_locator=c[2],
-                    material_id=material_id,cursor_id=cursor_id,material_life=m[3],cursor_life=c[3],
-                    descriptor=descriptor,manifest=schema[2],partition=partition,policy=policy,epoch=epoch,
-                    active=1,head=0,material_namespace=mat_namespace,cursor_namespace=cur_namespace,
-                    mode="observing",partition_namespace=digest(["native-partition",partition]),
-                    evidence_namespace=digest(["native-evidence-file",str(path)]),route_generation=0)
-        conn.execute("INSERT INTO recorded_owner("+",".join(values)+") VALUES("+",".join("?" for _ in values)+")",tuple(values.values()))
-        conn.execute("INSERT INTO recorded_cohort_state VALUES(?,?,NULL,NULL)",
-                     (enrollment,json.dumps({"mode":"observer-v1","excluded":excluded})))
-        return enrollment
+        return _insert_observer(conn,home,m,c,schema,partition,enrollment,epoch,policy,snapshot,stamp,path)
 
+
+def _insert_observer(conn,home,m,c,schema,partition,enrollment,epoch,policy,snapshot,stamp,path):
+    """Caller owns verified selection and destination transaction."""
+    material_id,cursor_id=m[0],c[0]
+    schema_id=schema[0].schema_id
+    mat_namespace,cur_namespace=namespace(m[1],m[2]),namespace(c[1],c[2])
+    excluded=sorted(_node(n.key) for n in snapshot.rows if n.key.entity==schema[1]["text_entity"])
+    descriptor=json.dumps([str(path),*stamp[0][:2],schema_id,str(home)])
+    values=dict(enrollment=enrollment,source=m[1],material_locator=m[2],cursor_locator=c[2],
+                material_id=material_id,cursor_id=cursor_id,material_life=m[3],cursor_life=c[3],
+                descriptor=descriptor,manifest=schema[2],partition=partition,policy=policy,epoch=epoch,
+                active=1,head=0,material_namespace=mat_namespace,cursor_namespace=cur_namespace,
+                mode="observing",partition_namespace=digest(["native-partition",partition]),
+                evidence_namespace=digest(["native-evidence-file",str(path)]),route_generation=0)
+    conn.execute("INSERT INTO recorded_owner("+",".join(values)+") VALUES("+",".join("?" for _ in values)+")",tuple(values.values()))
+    conn.execute("INSERT INTO recorded_cohort_state VALUES(?,?,NULL,NULL)",
+                 (enrollment,json.dumps({"mode":"observer-v1","excluded":excluded})))
+    return enrollment
 
 @dataclass(frozen=True)
 class Authority:

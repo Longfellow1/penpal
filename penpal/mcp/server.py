@@ -146,10 +146,13 @@ def build_server(
     experimental_trace_rollup: bool = False,
     projection_generations: dict | None = None,
     recorded_lineage=None,
+    recorded_gate=None,
 ) -> FastMCP:
     """Token and client id are read at call time and checked against the DB on every call, so a
     revoked / rotated token takes effect immediately. The client id comes from env PENPAL_CLIENT
     in the Host config; over stdio it is self-declared, not proven (see penpal.mcp.auth)."""
+    if recorded_gate is not None and recorded_lineage is None:
+        raise ValueError("recorded gate requires prepared lineage")
     if recorded_lineage is not None:
         from penpal.store.db import get_conn
         from penpal.store.recorded_stage import active_route_lineage,has_prepared_scope
@@ -234,6 +237,8 @@ def build_server(
             kwargs={"client":client_provider()}
             if recorded_lineage is not None:
                 kwargs["recorded_lineage"]=recorded_lineage
+                if recorded_gate is not None:
+                    kwargs["recorded_gate"]=recorded_gate
             payload = tools.get_event_evidence_preview(token_provider(), evidence_id, context_turns, max_chars,**kwargs)
             # Preserve the explicit JSON payload cap and no extra global health context.
             return _result(payload, include_capture_health=False)

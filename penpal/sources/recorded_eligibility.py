@@ -196,17 +196,21 @@ def _selected_registration(conn,material_id,cursor_id):
 
 
 def _descriptor(home,registration,schema):
-    _,projection,_,tool,history=schema
     material,cursor,*_=registration
+    return _descriptor_shape(home,material[2],cursor[2],schema)
+
+
+def _descriptor_shape(home,material_locator,cursor_locator,schema):
+    _,projection,_,tool,history=schema
     # A locally overridden or disabled packaged recipe is not this capability.
     _load_tool(home,tool.id)
     prefix=f"{projection['tool_id']}#{projection['history_index']}@"
-    if not cursor[2].startswith(prefix):
+    if not cursor_locator.startswith(prefix):
         _deny("unsupported","native_descriptor")
-    path=Path(cursor[2][len(prefix):])
+    path=Path(cursor_locator[len(prefix):])
     pattern=Path(expand_vars_and_tilde(history.glob,{"HOME":str(home)}))
     if (not history.glob.startswith("~/") or "**" in history.glob or not path.is_absolute()
-            or str(path.parent)!=material[2] or not path.is_relative_to(home)
+            or str(path.parent)!=material_locator or not path.is_relative_to(home)
             or len(pattern.parts)!=len(path.parts)
             or not all(fnmatchcase(p,g) for p,g in zip(path.parts,pattern.parts,strict=True))):
         _deny("unsupported","native_descriptor")
