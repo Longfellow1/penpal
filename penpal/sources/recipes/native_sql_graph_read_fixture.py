@@ -10,7 +10,7 @@ import hashlib
 import os
 import sqlite3
 
-from penpal.sources.native_graph_capture import Validation
+from penpal.sources.native_graph_capture import Validation,fixture_pin_matches
 from penpal.sources.recipes.native_sql_graph_capture import SqlGraphFixtureSession,_root_coverage
 from penpal.sources.recipes.native_sql_fixture import _file_stamp
 from penpal.sources.sink import redact_event,semantic_event_to_raw_event
@@ -40,6 +40,7 @@ class FixtureSourceReadOracle(FixtureReadOracle):
             if current is None or s._authority(dest,current)!=s.authority:
                 return None
             a=s.authority
+            if not fixture_pin_matches(dest,s.instance_pin):return None
             if a.bucket not in grant.buckets or (grant.sources is not None and a.source_type not in grant.sources):
                 return None
             uri=s.probe.path.resolve().as_uri()+"?mode=ro"
@@ -50,7 +51,8 @@ class FixtureSourceReadOracle(FixtureReadOracle):
                 src.execute("BEGIN")
                 try:
                     packet=(s.probe._acquire_material(src,current,raise_sqlite_errors=True)
-                            if _root_coverage(src,current[0],current[1],s.request.partition) else None)
+                            if _root_coverage(src,current[0],current[1],s.request.partition,
+                                              whole_cursor_scope=s.request.cursor_scope=="whole_source") else None)
                 finally:
                     src.rollback()
                 if (packet is None or s._source_path_state() is not Validation.VALID

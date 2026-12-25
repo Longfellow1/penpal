@@ -12,7 +12,7 @@ from time import monotonic
 from typing import Callable
 
 from penpal.capture.capture_control import source_writes_allowed
-from penpal.sources.native_graph_capture import CaptureOutcome,GraphPacket,Validation,commit_graph,invalidate_unknown,ticket
+from penpal.sources.native_graph_capture import CaptureOutcome,ObservationEnvelope,Validation,commit_graph,invalidate_unknown,ticket,fixture_instance_pin,fixture_pin_matches
 from penpal.sources.recipes.native_sql_fixture import FixtureProbe,NativeSqlFixtureRequest,_file_stamp,_package
 from penpal.sources.recipes.native_sql_observation import ident,digest
 from penpal.sources.recipes.catalog import load_combined_catalog
@@ -29,9 +29,10 @@ class GraphFixtureRequest:
     partition: str
     generation: Callable[[],str]
     bucket: str="Work"
+    cursor_scope: str="whole_source"
 
 
-def _root_coverage(c,manifest,projection,partition):
+def _root_coverage(c,manifest,projection,partition,*,whole_cursor_scope=True):
     """Positive root plus complete source-global cursor scope, same read txn.
 
     Missing/renamed tables and columns are confirmed incompatibility.
@@ -52,7 +53,10 @@ def _root_coverage(c,manifest,projection,partition):
         info=c.execute(f"PRAGMA table_info({ident(table)})").fetchall()
         if not table_type or table_type[0]!="table" or [r[1] for r in info if r[5]]!=[key]:
             return False
-        roots=c.execute(f"SELECT {ident(key)} FROM {ident(table)} LIMIT 2").fetchall()
+        if whole_cursor_scope:
+            roots=c.execute(f"SELECT {ident(key)} FROM {ident(table)} LIMIT 2").fetchall()
+        else:
+            roots=c.execute(f"SELECT {ident(key)} FROM {ident(table)} WHERE {ident(key)}=? LIMIT 2",(partition,)).fetchall()
         if len(roots)!=1 or roots[0][0]!=partition:
             return False
         for entity in manifest.entities:
@@ -63,7 +67,7 @@ def _root_coverage(c,manifest,projection,partition):
             if not et or et[0]!="table" or not required<={r[1] for r in cols} or [r[1] for r in cols if r[5]]!=[entity.key]:
                 return False
             q=ident(entity.partition)
-            if c.execute(f"SELECT 1 FROM {ident(entity.table)} WHERE {q} IS NULL OR {q}<>? LIMIT 1",(partition,)).fetchone():
+            if whole_cursor_scope and c.execute(f"SELECT 1 FROM {ident(entity.table)} WHERE {q} IS NULL OR {q}<>? LIMIT 1",(partition,)).fetchone():
                 return False
         if monotonic()>=deadline:
             raise TimeoutError("source root verification deadline")
@@ -99,6 +103,7 @@ class SqlGraphFixtureSession:
         self.probe=probe;self.adapter=adapter;self.request=request;self.destination=destination
         self.source_identity=initial[-1][0][:2];self.generation=initial_gen
         self.initial=initial;self.authority=self._authority(c,initial)
+        self.instance_pin=fixture_instance_pin(self.authority,self.probe.path,self.source_identity)
 
     def _generation_valid(self):
         return bool(self.generation) and self.request.generation()==self.generation
@@ -164,7 +169,8 @@ class SqlGraphFixtureSession:
                 src.execute("BEGIN")
                 try:
                     packet=(self.probe._acquire_material(src,current,raise_sqlite_errors=True)
-                            if _root_coverage(src,current[0],current[1],self.request.partition) else None)
+                            if _root_coverage(src,current[0],current[1],self.request.partition,
+                                 whole_cursor_scope=self.request.cursor_scope=="whole_source") else None)
                 finally:
                     src.rollback()
                 def current_source(dest):
@@ -188,7 +194,8 @@ class SqlGraphFixtureSession:
                                  node_key(auth.scope,e.parent.entity,e.parent.native_id),e.relation_type)
                             for e in obs.snapshot.edges)
                 transient=tuple((node_key(auth.scope,key.entity,key.native_id),event) for key,event in material)
-                return commit_graph(GraphPacket(t,nodes,edges,transient,_candidate_cursor(t,current,self.probe.history,rows),True),
+                cursor=_candidate_cursor(t,current,self.probe.history,rows) if self.request.cursor_scope=="whole_source" else None
+                return commit_graph(ObservationEnvelope(t,nodes,edges,transient,"complete",self.request.cursor_scope,cursor,self.instance_pin),
                                     current_source,invalidate=invalidate)
         except (sqlite3.Error,RuntimeError,ValueError,OSError,TypeError):
             if t is not None and invalidate is not None and self._source_path_state() is Validation.STALE:
@@ -197,7 +204,8 @@ class SqlGraphFixtureSession:
 
 
 def open_fixture_session(adapter,instance,request,tool,history,history_idx):
-    if os.environ.get("PENPAL_ISOLATED")!="1" or type(request) is not GraphFixtureRequest:
+    if (os.environ.get("PENPAL_ISOLATED")!="1" or type(request) is not GraphFixtureRequest
+            or request.cursor_scope not in ("whole_source","partition_only")):
         return None
     try:
         c=get_conn()
@@ -219,8 +227,9 @@ def open_fixture_session(adapter,instance,request,tool,history,history_idx):
         destination=database_authority_stamp(c);initial=probe._authority(c)
         if initial is None or request.generation()!=initial_gen:return None
         session=SqlGraphFixtureSession(probe,request,destination,initial,initial_gen,c,adapter)
+        if not fixture_pin_matches(c,session.instance_pin,allow_new=True):return None
         rows=c.execute("SELECT id,generation FROM native_graph_partition WHERE cursor_source_id=?",(sid,)).fetchall()
-        if any(tuple(row)!=(session.authority.scope.key,initial_gen) for row in rows):return None
+        if request.cursor_scope=="whole_source" and any(tuple(row)!=(session.authority.scope.key,initial_gen) for row in rows):return None
         return session
     except (ValueError,RuntimeError,sqlite3.Error,OSError,TypeError):
         return None

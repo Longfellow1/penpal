@@ -16,7 +16,7 @@ from penpal.sources.types import SemanticEvent
 from penpal.store.db import database_authority_stamp
 from penpal.store.buckets import resolve_for_event
 from penpal.store.native_graph_v46 import Authority,Binding,Edge,Node,authority_epoch,mark_unknown,prior_binding,publish,schema_valid
-from penpal.store.native_relations import RelationMaterial,material_digest
+from penpal.store.native_relations import RelationMaterial,material_digest,digest
 
 
 @dataclass(frozen=True)
@@ -30,13 +30,44 @@ class GraphTicket:
 
 
 @dataclass(frozen=True,repr=False)
-class GraphPacket:
+class FixtureInstancePin:
+    """Non-content fixture-owner path/incarnation fence, not real host attestation.
+
+    Stable path key excludes source inode, header, partition and producer
+    version. The fingerprint includes actual descriptor identity + manifest.
+    An existing pin is never replaced automatically, even for a new generation.
+    """
+    key: str
+    fingerprint: str
+    generation: str
+
+
+def fixture_instance_pin(a,path,identity):
+    return FixtureInstancePin(digest([str(path.resolve()),a.scope.source_lifetime,a.scope.cursor_lifetime]),
+                              digest([tuple(identity),a.manifest]),a.generation)
+
+
+def fixture_pin_matches(c,pin,*,allow_new=False):
+    row=c.execute("SELECT fingerprint,generation FROM native_graph_fixture_instance_pin WHERE instance_key=?",(pin.key,)).fetchone()
+    return bool((row is None and allow_new) or (row is not None and tuple(row)==(pin.fingerprint,pin.generation)))
+
+
+@dataclass(frozen=True,repr=False)
+class ObservationEnvelope:
+    """Trusted in-process observation, never a grant or source credential.
+
+    Scope/generation/manifest/policy come from the ticket's reviewed host
+    authority. Complete covers the declared partition, NOT the cursor scope.
+    Only positive whole_source coverage permits global cursor advancement.
+    """
     ticket: GraphTicket
     nodes: tuple[Node,...]
     edges: tuple[Edge,...]
     material: tuple[tuple[str,SemanticEvent],...]
-    candidate_cursor: dict
-    whole_cursor_scope: bool
+    coverage: Literal["complete","unknown"]
+    cursor_scope: Literal["whole_source","partition_only"]
+    candidate_cursor: dict|None=None
+    instance_pin: FixtureInstancePin|None=None
 
 
 @dataclass(frozen=True)
@@ -156,9 +187,15 @@ def _bind(c,p):
     return tuple(bindings)
 
 
-def commit_graph(packet:GraphPacket,revalidate:Revalidate,*,invalidate:InvalidateAuthority):
+def commit_graph(packet:ObservationEnvelope,revalidate:Revalidate,*,invalidate:InvalidateAuthority):
     t=packet.ticket;a=t.authority
-    if not packet.whole_cursor_scope:
+    if (packet.coverage not in ("complete","unknown") or packet.cursor_scope not in ("whole_source","partition_only")
+        or (packet.cursor_scope=="whole_source" and packet.coverage=="complete" and type(packet.candidate_cursor) is not dict)
+        or (packet.cursor_scope=="partition_only" and packet.candidate_cursor is not None)
+        or type(packet.instance_pin) is not FixtureInstancePin
+        or packet.instance_pin.generation!=a.generation):
+        return CaptureOutcome("unsupported","invalid_observation_envelope")
+    if packet.coverage=="unknown":
         return invalidate_unknown(t,invalidate)
     try:
         database_authority_stamp(expected=t.destination)
@@ -168,6 +205,11 @@ def commit_graph(packet:GraphPacket,revalidate:Revalidate,*,invalidate:Invalidat
             if not _matches(c,t):
                 return CaptureOutcome("stale","precommit_ticket_changed")
             _require_current(c,revalidate)
+            pin=packet.instance_pin
+            if not fixture_pin_matches(c,pin,allow_new=True):
+                return CaptureOutcome("stale","fixture_instance_adoption_required")
+            c.execute("INSERT OR IGNORE INTO native_graph_fixture_instance_pin VALUES(?,?,?)",
+                      (pin.key,pin.fingerprint,pin.generation))
             if not source_writes_allowed(a.source_type,conn=c):
                 raise _ObservedStale("capture gate changed")
             if not packet.material and resolve_for_event(c,a.source_type,None)!=a.bucket:
@@ -175,16 +217,17 @@ def commit_graph(packet:GraphPacket,revalidate:Revalidate,*,invalidate:Invalidat
             bindings=_bind(c,packet)
             publish(c,a,expected_iteration=t.iteration,expected_attempt=t.attempt,expected_epoch=t.epoch,
                     nodes=packet.nodes,edges=packet.edges,bindings=bindings)
-            now=datetime.now(timezone.utc).isoformat()
-            c.execute("""INSERT INTO sync_cursors(source_id,cursor,last_success,last_error) VALUES(?,?,?,NULL)
+            if packet.cursor_scope=="whole_source":
+                now=datetime.now(timezone.utc).isoformat()
+                c.execute("""INSERT INTO sync_cursors(source_id,cursor,last_success,last_error) VALUES(?,?,?,NULL)
                 ON CONFLICT(source_id) DO UPDATE SET cursor=excluded.cursor,last_success=excluded.last_success,last_error=NULL""",
                 (a.cursor_source_id,json.dumps(packet.candidate_cursor,sort_keys=True),now))
-            c.execute("UPDATE sources SET last_sync=?,health='ok' WHERE id=?",(now,a.cursor_source_id))
+                c.execute("UPDATE sources SET last_sync=?,health='ok' WHERE id=?",(now,a.cursor_source_id))
             database_authority_stamp(c,expected=t.destination)
             _require_current(c,revalidate)
             if not source_writes_allowed(a.source_type,conn=c):
                 raise _ObservedStale("capture gate changed")
-            return CaptureOutcome("committed","exact_graph_and_cursor")
+            return CaptureOutcome("committed","exact_graph_and_cursor" if packet.cursor_scope=="whole_source" else "exact_graph_cursor_unchanged")
     except _ObservedStale:
         return invalidate_unknown(t,invalidate)
     except _SourceUnavailable:

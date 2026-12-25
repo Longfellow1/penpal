@@ -5,7 +5,7 @@ from penpal.store.native_graph_v46 import authority_epoch, schema_valid
 from penpal.store.native_relations import digest
 
 GRAPH_TABLES=("native_graph_partition","native_graph_node","native_graph_edge","native_graph_binding",
-              "native_graph_authority_clock","native_graph_source_lifetime","native_graph_schema_seal")
+              "native_graph_authority_clock","native_graph_source_lifetime","native_graph_schema_seal","native_graph_fixture_instance_pin")
 FENCE_KEY="native_graph_forget_fence"
 _AFFECTED="""SELECT id FROM native_graph_partition WHERE (? IS NULL OR source_type=?)
  UNION SELECT partition_id FROM native_graph_binding WHERE event_id IN (SELECT id FROM purge_event_ids)

@@ -118,6 +118,8 @@ def create_graph_tables(c):
         "CREATE TABLE native_graph_schema_seal(singleton INTEGER PRIMARY KEY CHECK(singleton=1),definition_digest TEXT NOT NULL)",
         "CREATE TABLE native_graph_source_lifetime(source_id INTEGER PRIMARY KEY,lifetime TEXT NOT NULL UNIQUE)",
         "INSERT INTO native_graph_source_lifetime SELECT id,lower(hex(randomblob(16))) FROM sources",
+        """CREATE TABLE native_graph_fixture_instance_pin(instance_key TEXT PRIMARY KEY,
+        fingerprint TEXT NOT NULL,generation TEXT NOT NULL)""",
         """CREATE TABLE native_graph_partition(id TEXT PRIMARY KEY,source_id INTEGER NOT NULL,cursor_source_id INTEGER NOT NULL,
         source_type TEXT NOT NULL,bucket TEXT NOT NULL,generation TEXT NOT NULL,policy TEXT NOT NULL,manifest TEXT NOT NULL,
         iteration INTEGER NOT NULL,coverage TEXT NOT NULL CHECK(coverage IN ('complete','unknown')),revision TEXT NOT NULL,attempt TEXT NOT NULL)""",
