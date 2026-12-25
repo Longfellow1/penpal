@@ -3,25 +3,7 @@ name: upgrade-drill
 on:
   workflow_dispatch:
   pull_request:
-    paths:
-      - install.sh
-      - README.md
-      - README.en.md
-      - scripts/upgrade-drill.sh
-      - tests/read_only_commands.txt
-      - pyproject.toml
-      - penpal/capture/**
-      - penpal/health/**
-      - penpal/runtime/**
-      - penpal/cli/**
-      - penpal/app.py
-      - penpal/foundation/**
-      - penpal/store/**
-      - penpal/config.py
-      - penpal/permissions.py
-      - penpal/utils/**
-      - penpal/__main__.py
-      - .github/workflows/upgrade-drill.yml
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   push:
     branches: [main]
     paths:
@@ -47,8 +29,14 @@ on:
 permissions:
   contents: read
 
+# Superseded work only: each PR owns its queue; main/manual runs are independent.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   upgrade-drill:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: macos-latest
     timeout-minutes: 45
     strategy:

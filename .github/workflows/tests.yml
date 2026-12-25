@@ -7,9 +7,16 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+
+# Superseded work only: each PR owns its queue; main/manual runs are independent.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   pytest:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     # macOS runner: the suite imports pyobjc-backed capture code.
     runs-on: macos-latest
     steps:
@@ -54,6 +61,7 @@ jobs:
         run: python -m pytest -q -rs
 
   py311-import:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     # requires-python is >=3.11 but the suite runs on 3.12; catch 3.12-only syntax cheaply.
     runs-on: macos-latest
     steps:

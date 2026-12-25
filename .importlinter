@@ -2,14 +2,6 @@
 include_external_packages = True
 root_packages =
     penpal
-    AppKit
-    Foundation
-    Quartz
-    objc
-    ApplicationServices
-    CoreFoundation
-    Vision
-    WebKit
 
 [importlinter:contract:macos-libs-only-in-platform-layers]
 name = macOS-only libs (pyobjc) only in capture / hud / startup layers
