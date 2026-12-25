@@ -49,6 +49,22 @@ def get_cursor(source_id: int) -> dict[str, Any]:
 def save_cursor(source_id: int, cursor: dict[str, Any]) -> None:
     now = _now()
     conn = get_conn()
+    from penpal.store.recorded_relation_owner import installed, guard_cursor
+    if installed(conn):
+        # Qualified candidate: guard and entire cursor write share the owned
+        # transaction, including rollback if either statement fails.
+        if conn.in_transaction:
+            raise RuntimeError("recorded cursor requires independent writer")
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            guard_cursor(conn, source_id)
+            _save_cursor_rows(conn,source_id,cursor,now)
+    else:
+        _save_cursor_rows(conn,source_id,cursor,now)
+        conn.commit()
+
+
+def _save_cursor_rows(conn,source_id,cursor,now):
     conn.execute(
         """INSERT INTO sync_cursors(source_id, cursor, last_success, last_error)
            VALUES (?,?,?,NULL)
@@ -57,9 +73,8 @@ def save_cursor(source_id: int, cursor: dict[str, Any]) -> None:
         (source_id, json.dumps(cursor, sort_keys=True), now),
     )
     conn.execute(
-        "UPDATE sources SET last_sync = ?, health = 'ok' WHERE id = ?", (now, source_id)
+        "UPDATE sources SET last_sync=?, health='ok' WHERE id=?", (now, source_id)
     )
-    conn.commit()
 
 
 def record_sync_error(source_id: int, message: str) -> None:

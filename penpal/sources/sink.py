@@ -237,12 +237,14 @@ def _write_material_candidate(event: SemanticEvent, conn: sqlite3.Connection) ->
 
 
 def _write_material(
-    event: SemanticEvent, *, conn: sqlite3.Connection, raise_when_blocked: bool
+    event: SemanticEvent, *, conn: sqlite3.Connection, raise_when_blocked: bool, recording_ticket=None
 ) -> _MaterialWrite | None:
     if not _source_write_permitted(event,raise_when_blocked,conn=conn):
         return None
     if not conn.in_transaction:
         raise RuntimeError("material persistence requires an active caller-owned transaction")
+    from penpal.store.recorded_relation_owner import guard_material
+    guard_material(conn, event.source, event.source_locator or event.source, recording_ticket)
     # Candidate scope only. Never commit/rollback the caller's outer transaction.
     conn.execute("SAVEPOINT source_material_candidate")
     try:
@@ -256,7 +258,7 @@ def _write_material(
 
 
 def persist_semantic_event_material_receipt(
-    event: SemanticEvent, *, conn: sqlite3.Connection, raise_when_blocked: bool = False
+    event: SemanticEvent, *, conn: sqlite3.Connection, raise_when_blocked: bool = False, recording_ticket=None
 ) -> MaterialReceipt:
     """Persist material in the caller's active write transaction, without committing or backfill.
 
@@ -269,7 +271,7 @@ def persist_semantic_event_material_receipt(
     reverify references, authority and commit state before using a receipt.
     """
     try:
-        material = _write_material(event, conn=conn, raise_when_blocked=raise_when_blocked)
+        material = _write_material(event, conn=conn, raise_when_blocked=raise_when_blocked, recording_ticket=recording_ticket)
     except SourceMaterialConflict:
         return MaterialReceipt(0,None,None,None,"mismatch")
     if material is None:
