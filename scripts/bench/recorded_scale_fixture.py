@@ -33,7 +33,7 @@ from recorded_native_fixture import isolated_workspace, print_log_tail
 T=1770000000000
 MIB=2**20
 SCHEMA="opencode-v1-message-part"
-SAMPLE_WINDOW_SECONDS=.25
+SAMPLE_WINDOW_SECONDS=1.0
 SAMPLE_MAX_ATTEMPTS=3
 
 def write(path,data):
@@ -310,12 +310,21 @@ def pilot(work,count,lifecycle_path):
         # tokens, paths, or claim an unobserved process lifetime.
         with lifecycle_path.open("a") as stream:
             stream.write(json.dumps({"monotonic":time.monotonic(),"event":event,**fields})+"\n")
+    def boundary(operation,pid):
+        evidence=sample_boundary(pid)
+        journal("child_resource_boundary",operation=operation,**evidence)
+        if any((rss or 0)>1024*MIB or (foot or 0)>2048*MIB
+               for rss,foot in boundary_values(evidence)):
+            raise RuntimeError("child boundary hard resource redline")
+
     def cli(*args,expected=0):
         start=time.monotonic()
         with subprocess.Popen([*prefix,*args],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True) as child:
             journal("cli_child_started",operation=args[0],pid=child.pid)
-            try:stdout,_=child.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
+            try:
+                boundary(args[0],child.pid)
+                stdout,_=child.communicate(timeout=5)
+            except (subprocess.TimeoutExpired,RuntimeError):
                 child.kill();child.communicate()
                 raise
             finally:
@@ -369,9 +378,22 @@ def pilot(work,count,lifecycle_path):
                 assert census["registered_identity_count"]==1
                 if sys.platform=="darwin":assert census["registered_footprint_complete"]
                 registered.append(census)
-                journal("stdio_registered_identity_observed",identities=[{"pid":r["pid"],"identity":r["identity"]} for r in census["observations"]])
+                journal("stdio_registered_identity_observed",identities=census["observations"])
+                if any(r.get("bytes",0)>(2048 if r["state"]=="footprint" else 1024)*MIB
+                       for r in census["observations"] if r["state"] in ("footprint","rss")):
+                    raise RuntimeError("registered child hard resource redline")
+                row=census["observations"][0]
+                registered_boundary=sample_registered_boundary(row)
+                journal("child_resource_boundary",operation="stdio_registered",**registered_boundary)
+                if any((rss or 0)>1024*MIB or (foot or 0)>2048*MIB
+                       for rss,foot in boundary_values(registered_boundary)):
+                    raise RuntimeError("registered child direct hard resource redline")
+                assert registered_boundary["point_status"]=="measured","registered child identity unknown"
                 byte_count=len(search.content[0].text.encode())+len(preview.content[0].text.encode())
         journal("stdio_context_exited")
+        reap=verify_registered_exit(registered_boundary)
+        journal("stdio_registered_exit_verified",**reap)
+        assert reap["status"]=="gone_or_replaced","registered child exit unknown"
         return byte_count
     text_bytes=asyncio.run(serve())
     with sqlite3.connect(db) as conn:
@@ -497,6 +519,89 @@ def scheduled_window(pgid,nominal,origin,require_native,*,exit_observed,observe=
     return observe(pgid,nominal+SAMPLE_WINDOW_SECONDS,require_native,origin=origin)
 
 
+def classify_interval(nominal,deadline,exit_observed,supervisor_stopped):
+    # An exact-deadline exit still requires the full preceding window.
+    return ("terminal_partial" if not supervisor_stopped and exit_observed is not None
+            and nominal<exit_observed<deadline else "full")
+
+
+def sample_boundary(pid):
+    """Point observation of an owned child: not lifetime or group completeness."""
+    from penpal.foundation.mcp_census import native_sample,boot_token
+    boot=boot_token()
+    try:
+        before=os.getpgid(pid)==os.getpgrp()
+    except OSError:before=False
+    reads=[asdict(native_sample(pid)) for _ in range(3)] if before else []
+    after_gone=False
+    try:
+        after=os.getpgid(pid)==os.getpgrp()
+    except ProcessLookupError:
+        after=False;after_gone=True
+    except OSError:after=False
+    births={r.get("birth") for r in reads if r.get("state")=="ok" and r.get("birth")}
+    attributed=bool(boot and before and (after or after_gone) and len(births)==1)
+    measured=attributed and len(reads)==3 and all(
+        r.get("state")=="ok" and r.get("birth") and r.get("birth")==reads[0].get("birth")
+        and r.get("rss") and (sys.platform!="darwin" or r.get("footprint")) for r in reads)
+    return {"pid":pid,"boot":boot,"reads":reads,"attributed":attributed,
+            "group_before":before,"group_after":after,"exit_observed_after_read":after_gone,
+            "point_status":"measured" if measured else "unknown","lifetime_status":"unknown"}
+
+
+def registered_identity(boot,pid,birth):
+    return hashlib.sha256(f"{boot}:{pid}:{birth}".encode("ascii")).hexdigest()
+
+
+def sample_registered_boundary(row):
+    """Registration digest joins the detached server to a positive native birth."""
+    from penpal.foundation.mcp_census import native_sample,boot_token
+    pid=row["pid"];boot=boot_token()
+    reads=[asdict(native_sample(pid)) for _ in range(3)]
+    matched=[r for r in reads if boot and r.get("state")=="ok" and r.get("birth")
+             and registered_identity(boot,pid,r["birth"])==row["identity"]]
+    measured=len(matched)==3 and all(r.get("rss") and (sys.platform!="darwin" or r.get("footprint")) for r in matched)
+    try:inside_group=os.getpgid(pid)==os.getpgrp()
+    except OSError:inside_group=None
+    return {"pid":pid,"boot":boot,"reads":reads,"registered_identity":row["identity"],
+            "attributed":bool(matched),"point_status":"measured" if measured else "unknown",
+            "inside_worker_group":inside_group,"lifetime_status":"unknown"}
+
+
+def verify_registered_exit(evidence,*,probe=None,signal_probe=os.kill,sleep=time.sleep):
+    """Verify the same registered identity no longer exists, not just context exit."""
+    from penpal.foundation.mcp_census import native_sample,boot_token
+    probe=probe or native_sample
+    pid=evidence["pid"];boot=evidence["boot"];identity=evidence["registered_identity"]
+    attempts=[]
+    if boot_token()!=boot or evidence["point_status"]!="measured":
+        return {"pid":pid,"identity":identity,"status":"unknown","attempts":attempts}
+    for _ in range(10):
+        read=asdict(probe(pid));absent=False
+        if read["state"]=="gone":
+            try:signal_probe(pid,0)
+            except ProcessLookupError:absent=True
+            except OSError:absent=False
+        replaced=read["state"]=="ok" and bool(read["birth"]) and registered_identity(boot,pid,read["birth"])!=identity
+        attempts.append({"read":read,"pid_absent":absent,"identity_replaced":replaced})
+        if absent or replaced:
+            return {"pid":pid,"identity":identity,"status":"gone_or_replaced","attempts":attempts}
+        sleep(.05)
+    return {"pid":pid,"identity":identity,"status":"unknown","attempts":attempts}
+
+
+def boundary_values(evidence):
+    return [(r.get("rss"),r.get("footprint")) for r in evidence["reads"]
+            if evidence["attributed"] and r.get("state")=="ok" and r.get("birth")
+            and ("registered_identity" not in evidence or registered_identity(
+                evidence["boot"],evidence["pid"],r["birth"])==evidence["registered_identity"])]
+
+
+def conservative_observed_sum(group,partial,registered):
+    worker=max(v for v in (group,partial,0) if v is not None)
+    return worker+registered if worker and registered is not None else None
+
+
 def _measured_values(attempt):
     """Observed per-process maxima and measured group partial sums, not a peak between samples."""
     names=("rss","physical")
@@ -518,6 +623,7 @@ def execute(python,arm,work,workspace,out,records,partitions,timeout,require_nat
     start=time.monotonic();peak_rss=None;peak_physical=None;complete=0;physical=0;scheduled=0
     peak_partial_rss=None;peak_partial_physical=None;raw_attempts=0;observed=set();peak_process_rss=None;peak_process_physical=None
     maximum_disk=0;sustained=0;reason=None;residual=[];worker_exit_observed=None
+    full_windows=0;terminal_partials=0;boundary_count=0;boundary_unknown=0
     with log.open("w") as stream,samplefile.open("w") as samples:
         p=subprocess.Popen([str(python),str(Path(__file__).resolve()),"--worker",arm,
                             "--work",str(work),"--report",str(out),"--records",str(records),
@@ -562,16 +668,26 @@ def execute(python,arm,work,workspace,out,records,partitions,timeout,require_nat
                         for read in row.get("native_reads",[]):
                             if attempt["boot"] and read.get("birth") and read.get("state")=="ok":
                                 observed.add((attempt["boot"],row["pid"],read["birth"]))
-                chosen=window["selected_attempt"]
-                if chosen is not None:
-                    sample=window["attempts"][chosen]
-                    complete+=int(sample["rss_complete"]);physical+=int(sample["physical_complete"])
                 sustained=sustained+1 if window_over else 0
                 maximum_disk=max(maximum_disk,workspace_bytes(workspace))
                 window["workspace_bytes"]=maximum_disk
+                stop=(log.stat().st_size+samplefile.stat().st_size+(out.with_suffix(".lifecycle.jsonl").stat().st_size if out.with_suffix(".lifecycle.jsonl").exists() else 0)>16*MIB
+                        or immediate or sustained>=2 or maximum_disk>2048*MIB or time.monotonic()-start>timeout)
+                if not stop:
+                    delay=nominal+SAMPLE_WINDOW_SECONDS-time.monotonic()
+                    if delay>0:exit_event.wait(delay)
+                positive_exit=exit_times[0] if exit_event.is_set() else None
+                kind=classify_interval(nominal,nominal+SAMPLE_WINDOW_SECONDS,positive_exit,stop)
+                window.update(interval_kind=kind,worker_exit_observed_elapsed=positive_exit-origin if positive_exit is not None else None)
+                if kind=="full":
+                    full_windows+=1
+                    chosen=window["selected_attempt"]
+                    if chosen is not None:
+                        sample=window["attempts"][chosen]
+                        complete+=int(sample["rss_complete"]);physical+=int(sample["physical_complete"])
+                else:terminal_partials+=1
                 samples.write(json.dumps(window)+"\n");samples.flush()
-                if (log.stat().st_size+samplefile.stat().st_size+(out.with_suffix(".lifecycle.jsonl").stat().st_size if out.with_suffix(".lifecycle.jsonl").exists() else 0)>16*MIB
-                        or immediate or sustained>=2 or maximum_disk>2048*MIB or time.monotonic()-start>timeout):
+                if stop:
                     reason="resource_redline";break
         finally:
             if not exit_event.is_set():
@@ -584,36 +700,84 @@ def execute(python,arm,work,workspace,out,records,partitions,timeout,require_nat
             waiter.join(timeout=3)
             worker_exit_observed=exit_times[0]-origin if exit_times else None
             if worker_exit_observed is None:reason="worker_exit_observation_unavailable"
-            residual=group_pids(p.pid)
-            if residual:
+            try:residual=group_pids(p.pid)
+            except (OSError,ValueError,subprocess.SubprocessError):residual=None
+            if residual is None:reason="residual_product_child_unknown"
+            elif residual:
                 reason="residual_product_child"
                 try:os.killpg(p.pid,signal.SIGTERM)
                 except ProcessLookupError:pass
                 time.sleep(.25)
-                if group_pids(p.pid):
+                try:remaining_before_kill=group_pids(p.pid)
+                except (OSError,ValueError,subprocess.SubprocessError):remaining_before_kill=None
+                if remaining_before_kill:
                     try:os.killpg(p.pid,signal.SIGKILL)
                     except ProcessLookupError:pass
     maximum_disk=max(maximum_disk,workspace_bytes(workspace))
-    remaining=group_pids(p.pid)
-    monitor={"scheduled":scheduled,"rss_complete":complete,"physical_complete":physical,"raw_attempts":raw_attempts,
+    try:remaining=group_pids(p.pid)
+    except (OSError,ValueError,subprocess.SubprocessError):remaining=None
+    lifecycle=out.with_suffix(".lifecycle.jsonl")
+    final_evidence_bytes=sum(path.stat().st_size for path in (log,samplefile,lifecycle) if path.exists())
+    if final_evidence_bytes>16*MIB:reason="resource_redline"
+    detached_peak=None;registered_exit_confirmed=0;registered_exit_unknown=0
+    if lifecycle.exists() and final_evidence_bytes<=16*MIB:
+        for line in lifecycle.read_text().splitlines():
+            event=json.loads(line)
+            if event["event"]=="stdio_registered_identity_observed":
+                # The private product census validates its registered identity and
+                # reports only positive verified native observations.
+                for row in event["identities"]:
+                    if row["state"]=="footprint":
+                        peak_process_physical=max(peak_process_physical or 0,row["bytes"])
+                        # Conservative: count every registered server separately,
+                        # even where it happened to be in the worker group.
+                        detached_peak=max(detached_peak or 0,row["bytes"])
+                    elif row["state"]=="rss":peak_process_rss=max(peak_process_rss or 0,row["bytes"])
+                continue
+            if event["event"]=="stdio_registered_exit_verified":
+                registered_exit_confirmed+=int(event["status"]=="gone_or_replaced")
+                registered_exit_unknown+=int(event["status"]!="gone_or_replaced")
+                continue
+            if event["event"]!="child_resource_boundary":continue
+            boundary_count+=1
+            boundary_unknown+=int(event["point_status"]!="measured")
+            for read in event["reads"]:
+                if event["attributed"] and read.get("state")=="ok" and read.get("birth") and (
+                        "registered_identity" not in event or registered_identity(event["boot"],event["pid"],read["birth"])==event["registered_identity"]):
+                    observed.add((event["boot"],event["pid"],read["birth"]))
+            for rss,foot in boundary_values(event):
+                if rss is not None:peak_process_rss=max(peak_process_rss or 0,rss)
+                if foot is not None:
+                    peak_process_physical=max(peak_process_physical or 0,foot)
+                    if "registered_identity" in event:detached_peak=max(detached_peak or 0,foot)
+    conservative_combined_peak=conservative_observed_sum(peak_physical,peak_partial_physical,detached_peak)
+    monitor={"scheduled":scheduled,"full_scheduled":full_windows,"terminal_partial_intervals":terminal_partials,
+             "rss_complete":complete,"physical_complete":physical,"raw_attempts":raw_attempts,
+             "child_boundary_samples":boundary_count,"child_boundary_unknown":boundary_unknown,
+             "child_lifetime_coverage":"unknown","evidence_bytes":final_evidence_bytes,
+             "registered_server_exit_confirmed":registered_exit_confirmed,"registered_server_exit_unknown":registered_exit_unknown,
+             "peak_registered_server_physical":detached_peak,"conservative_group_plus_server_physical":conservative_combined_peak,
+             "aggregate_scope":"worker process group; registered server separately sampled; sum of separate observed maxima not simultaneous or continuous coverage",
              "peak_group_rss":peak_rss,"peak_group_physical":peak_physical,
              "peak_measured_partial_rss":peak_partial_rss,"peak_measured_partial_physical":peak_partial_physical,
              "peak_measured_process_rss":peak_process_rss,"peak_measured_process_physical":peak_process_physical,
              "peak_workspace_bytes":maximum_disk,"worker_pid":p.pid,"worker_start_observed_monotonic":origin,
              "worker_exit_observed_elapsed":worker_exit_observed,
              "observed_process_identities":[list(identity) for identity in sorted(observed)],
-             "sampling_scope":"fixed scheduled windows; sampled identities only, not continuous peak or complete child lifetime coverage",
+             "sampling_scope":"1s full fixed windows plus separate terminal interval and D child boundary points; not continuous peak or complete child lifetime coverage",
              "wall_seconds":time.monotonic()-start,"exit":p.returncode,"residual_after_worker":residual,
              "residual_after_cleanup":remaining}
-    if reason or p.returncode!=0 or not out.exists() or remaining:
+    if reason or p.returncode!=0 or not out.exists() or remaining!=[]:
         write(out.with_suffix(".failed.json"),{**monitor,"reason":reason or "worker_failed"})
         print_log_tail(log);raise RuntimeError(f"{arm} measured run failed")
     report=json.loads(out.read_text());report["monitor"]=monitor
     write(out,report)
-    if (report["maxrss_bytes"]>1024*MIB or not complete or complete!=scheduled or maximum_disk>2048*MIB
+    if (report["maxrss_bytes"]>1024*MIB or not complete or complete!=full_windows or maximum_disk>2048*MIB
             or (peak_process_rss is not None and peak_process_rss>1024*MIB)
-            or any(v is not None and v>1536*MIB for v in (peak_physical,peak_partial_physical,peak_process_physical))
-            or (require_native and physical!=scheduled)):
+            or any(v is not None and v>1536*MIB for v in (peak_physical,peak_partial_physical,peak_process_physical,conservative_combined_peak))
+            or (arm=="D" and (registered_exit_confirmed!=2 or registered_exit_unknown
+                or (require_native and conservative_combined_peak is None)))
+            or (require_native and physical!=full_windows)):
         raise RuntimeError(f"{arm} resource coverage or absolute redline")
     return report
 
@@ -643,7 +807,9 @@ def compare(args):
           "aggregate_physical_mib":1536,"hard_physical_mib":2048,"workspace_mib":2048,
           "request_timeout_seconds":5,"preview_p95_seconds":2,"seed_timeout_seconds":args.seed_timeout,
           "worker_timeout_seconds":args.worker_timeout,"sample_window_seconds":SAMPLE_WINDOW_SECONDS,
-          "sample_max_attempts":SAMPLE_MAX_ATTEMPTS,"sample_policy":"first complete stable in deadline; retry transitions only; retain all attempts and positive measurements",
+          "sample_max_attempts":SAMPLE_MAX_ATTEMPTS,"sample_protocol":3,
+          "sample_policy":"first complete stable in each full 1s deadline; retry transitions only; terminal partial only after positive natural exit before deadline; separate child boundary points; retain all attempts and positive measurements",
+          "sustained_limit_distinct_windows":2,"continuous_peak_or_lifetime_certified":False,
           "scope":"short synthetic; not 4h"})
     with isolated_workspace() as workspace:
         supervisor=workspace/"supervisor";supervisor.mkdir(mode=0o700)
