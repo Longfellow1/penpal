@@ -74,9 +74,8 @@ class CleaningConfigError(RuntimeError):
     """The cleaning rules could not be loaded safely, so source import must stop."""
 
 
-def load_cleaning_config() -> CleaningConfig:
-    defaults = CleaningConfig()
-    path = config_io.get_data_dir() / "cleaning.toml"
+def load_cleaning_config(path: Path | None = None) -> CleaningConfig:
+    path = path if path is not None else config_io.get_data_dir() / "cleaning.toml"
     try:
         parsed = config_io.read_cleaning_config(path)
     except OSError as exc:
@@ -86,6 +85,12 @@ def load_cleaning_config() -> CleaningConfig:
     except tomllib.TOMLDecodeError as exc:
         _raise_cleaning_config_error(path, "TOML 格式无效", exc)
 
+    return cleaning_config_from_mapping(parsed)
+
+
+def cleaning_config_from_mapping(parsed: dict) -> CleaningConfig:
+    """Validate one loaded cleaning config snapshot without reopening it."""
+    defaults = CleaningConfig()
     path_patterns = _read_str_list(parsed, "path_exclude_patterns") or list(defaults.path_exclude_patterns)
     short_commands = _read_str_list(parsed, "short_command_blacklist") or list(defaults.short_command_blacklist)
     dedup_window = _read_int(parsed, "dedup_time_window_minutes", defaults.dedup_time_window_minutes)

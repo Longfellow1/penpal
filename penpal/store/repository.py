@@ -254,24 +254,37 @@ def purge_derived_sources() -> tuple[str, ...]:
 
 def _purge_effect_source_options(conn: sqlite3.Connection) -> tuple[str, ...]:
     from penpal.store.native_graph_forget_v46 import source_options
+    from penpal.store.recorded_relation_forget import source_options as recorded_options
 
-    return source_options(conn)
+    return tuple(sorted(set(source_options(conn)) | set(recorded_options(conn))))
 
 
 def _purge_additional_effect(conn: sqlite3.Connection, selector: PurgeSelector) -> PurgeEffect:
-    """Dormant graph effect; no schema installation or source capture here."""
+    """Compose dormant proof stores in one confirmed owning transaction."""
     from penpal.store.native_graph_forget_v46 import installed, plan_forget, apply_forget
+    from penpal.store.recorded_relation_owner import installed as recorded_installed
+    from penpal.store.recorded_relation_forget import plan_forget as recorded_plan, apply_forget as recorded_apply
 
-    if not installed(conn):
+    plans=[]
+    if installed(conn):
+        plan=plan_forget(conn,source=selector.source)
+        plans.append((tuple(sorted(plan.counts().items())),plan.revision,lambda owned,plan=plan:apply_forget(owned,plan)))
+    if recorded_installed(conn):
+        plan=recorded_plan(conn,selector.source)
+        if any(v for _,v in plan.counts):
+            plans.append((plan.counts,plan.revision,lambda owned,plan=plan:recorded_apply(owned,plan)))
+    if not plans:
         return PurgeEffect()
-    plan = plan_forget(conn, source=selector.source)
 
     def apply(owned):
         if owned is not conn or not owned.in_transaction:
-            raise RuntimeError("Graph forget must share the confirmed purge transaction")
-        apply_forget(owned, plan)
+            raise RuntimeError("Proof forget must share the confirmed purge transaction")
+        for _,_,action in plans:
+            action(owned)
 
-    return PurgeEffect(tuple(sorted(plan.counts().items())), plan.revision, apply)
+    counts=tuple(sorted(item for group,_,_ in plans for item in group))
+    revision=plans[0][1] if len(plans)==1 else hashlib.sha256(repr(tuple(p[1] for p in plans)).encode()).hexdigest()
+    return PurgeEffect(counts,revision,apply)
 
 
 def _purge_revision(conn, selector, counts, selected_memories, ev, doc, affected_relations, effect):

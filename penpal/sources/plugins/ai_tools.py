@@ -42,6 +42,8 @@ class AiToolsSource(DataSource):
         self._native_sql_fixture = native_sql_fixture
         self._engine = RecipeEngine(env=env)
         self._pending_cursors: dict[int, dict[str, Any]] = {}
+        self._pending_route_stamps = {}
+        self._recorded_selection=None
 
     def discover(self) -> list[DataSourceInstance]:
         recipes = load_combined_catalog(self._catalog_dir)
@@ -97,7 +99,20 @@ class AiToolsSource(DataSource):
                             )
                         )
 
-        return instances
+        return [i for i in instances if i.locator==self._recorded_selection] if self._recorded_selection else instances
+
+    def select_recorded_instance(self,locator):
+        """Explicit owner-scoped isolated adapter selection, never default discovery."""
+        from penpal.store.recorded_relation_owner import RecordingRefused
+        if os.environ.get("PENPAL_ISOLATED")!="1" or self._pending_cursors:
+            raise RecordingRefused("owner instance selection unavailable")
+        if self._recorded_selection is not None and self._recorded_selection!=locator:
+            raise RecordingRefused("owner instance selection already bound")
+        matches=[i for i in self.discover() if i.locator==locator]
+        if len(matches)!=1:
+            raise RecordingRefused("chosen instance not uniquely discovered")
+        self._recorded_selection=locator
+        return matches[0]
 
     def read(
         self,
@@ -133,12 +148,13 @@ class AiToolsSource(DataSource):
         root_path = Path(raw_root).expanduser()
 
         source_id = None
+        ordinary_stamp=None
         initial_cursor: dict[str, Any] = {}
         if self._use_cursor:
-            from penpal.store.sync_repo import ensure_source, get_cursor
+            from penpal.store.sync_repo import ensure_source, read_cursor_admission
 
             source_id = ensure_source(self.name, instance.locator)
-            initial_cursor = get_cursor(source_id)
+            initial_cursor,ordinary_stamp = read_cursor_admission(source_id,material_locator=str(root_path.parent.resolve()) if history.format=="sqlite" else None)
 
         options = {}
         if self._native_sql_fixture is not None and history.format == "sqlite" and source_id is not None:
@@ -146,6 +162,17 @@ class AiToolsSource(DataSource):
             options["fixture_probe"] = FixtureProbe(
                 self._native_sql_fixture,tool,history,history_idx,instance,self.discover,source_id,root_path,
             )
+        elif history.format=="sqlite" and source_id is not None:
+            from penpal.store.recorded_stage import has_prepared_scope,current_passive_capture
+            if has_prepared_scope() or current_passive_capture() is not None:
+                from penpal.sources.recorded_observer import resolve_observer
+                try:
+                    probe=resolve_observer(tool,history,instance,source_id,root_path)
+                except Exception:
+                    LOGGER.debug("passive native observer unavailable")
+                    probe=None
+                if probe is not None:
+                    options["fixture_probe"]=probe
         stream = self._engine.stream_recipe(
             tool,
             history,
@@ -159,17 +186,31 @@ class AiToolsSource(DataSource):
             for event in stream:
                 if not self._use_cursor and (event.time < since or event.time > until):
                     continue
+                event.ordinary_route_stamp=ordinary_stamp
                 yield event
 
             if self._use_cursor and source_id is not None:
                 if self._engine.last_cursor is not None:
                     self._pending_cursors[source_id] = self._engine.last_cursor
+                    self._pending_route_stamps[source_id]=ordinary_stamp
                 elif self._engine.last_error:
                     from penpal.store.sync_repo import record_sync_error
 
-                    record_sync_error(source_id, self._engine.last_error)
+                    record_sync_error(source_id, self._engine.last_error,ordinary_stamp=ordinary_stamp)
 
         return _iter()
+
+    def record_cohort(self, recorder, enrollment, partition, expected_prior, instance_locator):
+        """Explicit staged whole-source coverage handoff, no default dispatch."""
+        from penpal.store.recorded_relation_owner import RecordingRefused
+        if (os.environ.get("PENPAL_ISOLATED")!="1" or not self._use_cursor or self._pending_cursors
+                or sum(i.locator==instance_locator for i in self.discover())!=1):
+            raise RecordingRefused("cohort adapter instance unavailable")
+        result=recorder.capture_selected(enrollment,partition,expected_prior,instance_locator=instance_locator)
+        from penpal.sources.recorded_entity_projection import complete
+        complete(recorder,result.projection_jobs)
+        from dataclasses import replace
+        return replace(result,projection_jobs=())
 
     def open_native_graph_fixture(self, instance: DataSourceInstance, request):
         """Explicit isolated graph session; never called by normal reader."""
@@ -192,8 +233,9 @@ class AiToolsSource(DataSource):
         from penpal.store.sync_repo import record_sync_error, save_cursor
 
         pending, self._pending_cursors = self._pending_cursors, {}
+        stamps,self._pending_route_stamps=self._pending_route_stamps,{}
         for source_id, cursor in pending.items():
             if failed:
-                record_sync_error(source_id, "persist failed; cursor not advanced")
+                record_sync_error(source_id, "persist failed; cursor not advanced",ordinary_stamp=stamps.get(source_id))
             else:
-                save_cursor(source_id, cursor)
+                save_cursor(source_id, cursor,ordinary_stamp=stamps.get(source_id))

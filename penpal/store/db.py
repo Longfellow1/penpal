@@ -125,6 +125,27 @@ def read_app_state(db_path: Path, key: str) -> str | None:
             conn.close()
 
 
+def canonical_supported_schema(db_path: Path, recorded: int | None = None) -> int:
+    """Default target is 45; only shipped sealed compatible profiles are ordinary 46."""
+    if recorded is None:
+        recorded=read_schema_version(db_path)
+    if recorded is not None and recorded>SCHEMA_VERSION:
+        from penpal.store.recorded_compatibility import compatible_path_allowed
+        if compatible_path_allowed(_resolve_read_authority(db_path),recorded):
+            return recorded
+    return SCHEMA_VERSION
+
+
+def _connection_schema_allowed(conn,recorded):
+    if recorded<=SCHEMA_VERSION:
+        return True
+    from penpal.store.recorded_compatibility import compatible_connection_allowed
+    if compatible_connection_allowed(conn,recorded):
+        return True
+    from penpal.store.recorded_stage import candidate_connection_allowed
+    return candidate_connection_allowed(conn,recorded)
+
+
 def _raise_if_schema_too_new(conn: sqlite3.Connection) -> None:
     exists = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_schema_version'"
@@ -133,7 +154,7 @@ def _raise_if_schema_too_new(conn: sqlite3.Connection) -> None:
         return
     row = conn.execute("SELECT MAX(version) FROM _schema_version").fetchone()
     recorded = int(row[0] or 0) if row else 0
-    if recorded > SCHEMA_VERSION:
+    if not _connection_schema_allowed(conn,recorded):
         raise DatabaseSchemaTooNewError(recorded)
 
 
@@ -195,7 +216,10 @@ def init_db(db_path: Path):
                 _validate_identity(bound, fingerprint)
         recorded_schema = read_schema_version(target)
         if recorded_schema is not None and recorded_schema > SCHEMA_VERSION:
-            raise DatabaseSchemaTooNewError(recorded_schema)
+            from penpal.store.recorded_stage import candidate_path_allowed
+            if (canonical_supported_schema(target,recorded_schema)<recorded_schema
+                    and not candidate_path_allowed(target,recorded_schema)):
+                raise DatabaseSchemaTooNewError(recorded_schema)
         if not target.exists():
             # Only the locked authority selection may create a database. Ordinary connections never do.
             fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -209,7 +233,8 @@ def init_db(db_path: Path):
             conn.execute("PRAGMA busy_timeout=15000")
             conn.row_factory = sqlite3.Row
             _raise_if_schema_too_new(conn)
-            run_migrations(conn)
+            if recorded_schema is None or recorded_schema <= SCHEMA_VERSION:
+                run_migrations(conn)
             _validate_identity(target, fingerprint)
         except BaseException:
             if not reuse:
@@ -222,6 +247,37 @@ def init_db(db_path: Path):
         _local.conn = conn
         _local.path = target
         _local.identity = fingerprint
+
+
+def bind_existing_compatible_v2(db_path: Path):
+    """Isolated read-serving attachment: never create or migrate a store."""
+    import pwd
+    from penpal.store.recorded_lifecycle import _actual_profile
+    global _db_path,_db_identity
+    home=Path.home().resolve();path=Path(db_path)
+    if (os.environ.get("PENPAL_ISOLATED")!="1" or home.is_relative_to(Path(pwd.getpwuid(os.getuid()).pw_dir).resolve())
+            or not path.is_absolute() or not path.is_relative_to(home) or path.resolve()!=path or not path.is_file()):
+        raise DatabasePathConflict("Existing isolated compatible store required.")
+    identity=_file_identity(path)
+    lock=db_lock_path(path)
+    if lock.is_symlink() or not lock.is_file():
+        raise DatabasePathConflict("Existing isolated store lock required.")
+    with _migration_lock(path,timeout=2):
+        _validate_identity(path,identity)
+        conn=_connect(path)
+        try:
+            _validate_identity(path,identity)
+            conn.row_factory=sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=15000")
+            if not _actual_profile(conn):
+                raise DatabasePathConflict("Existing compatible-v2 store required.")
+            _validate_identity(path,identity)
+        except BaseException:
+            conn.close();raise
+        previous=getattr(_local,"conn",None)
+        if previous is not None:previous.close()
+        _db_path=path;_db_identity=(path,identity)
+        _local.conn=conn;_local.path=path;_local.identity=identity
 
 
 def is_initialized() -> bool:
@@ -271,7 +327,7 @@ def get_conn() -> sqlite3.Connection:
     conn = _get_conn()
     row = conn.execute("SELECT MAX(version) FROM _schema_version").fetchone()
     recorded_schema = int(row[0] or 0)
-    if recorded_schema > SCHEMA_VERSION:
+    if not _connection_schema_allowed(conn,recorded_schema):
         raise DatabaseSchemaTooNewError(recorded_schema)
     return conn
 

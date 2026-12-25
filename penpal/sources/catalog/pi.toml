@@ -17,6 +17,7 @@ declared_role_field = "message.role"
 declared_role_record_type = "message"
 timestamp = "auto"
 cursor = "file_offset"
+retained_line_read = true
 keep_roles = ["user", "assistant"]
 min_parse_rate = 0.9
 

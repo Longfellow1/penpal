@@ -5,6 +5,7 @@ import glob
 import hashlib
 import io
 import json
+import os
 import shutil
 import sqlite3
 import tempfile
@@ -52,6 +53,32 @@ def _parse_observed_json(text: str, observe_role: bool) -> tuple[Any, bool | Non
         return float(value)
 
     return json.loads(text, object_pairs_hook=object_hook, parse_constant=constant), unambiguous
+
+
+@lru_cache(maxsize=128)
+def _packaged_partition_pin(tool_id,history_index,projection_fingerprint):
+    """Match exact bundled declarative structure, never a user recipe or IDE name rule."""
+    from penpal.sources.recipes.native_sql_fixture import _package
+    root=Path(__file__).resolve().parent.parent/"structural_catalog"
+    for path in sorted(root.glob("*.json")):
+        _,projection,pin=_package(path.stem)
+        if (projection["tool_id"],projection["history_index"],projection["query_fingerprint"])==(tool_id,history_index,projection_fingerprint):
+            return pin
+    return None
+
+
+def _native_partition_ref(tool,history,conv_raw,msg_raw,root,file_path):
+    if (os.environ.get("PENPAL_ISOLATED")!="1" or tool.user_recipe or history.format!="sqlite" or type(conv_raw) is not str or type(msg_raw) is not str
+            or not conv_raw or not msg_raw or len(conv_raw)>4096 or len(msg_raw)>4096
+            or conv_raw.strip()!=conv_raw or msg_raw.strip()!=msg_raw):
+        return None
+    from penpal.sources.recipes.native_sql_fixture import _projection_fingerprint
+    from penpal.sources.types import NativePartitionRef
+    try:
+        pin=_packaged_partition_pin(tool.id,tool.history.index(history),_projection_fingerprint(history))
+    except (OSError,ValueError,KeyError):
+        return None
+    return NativePartitionRef(pin,conv_raw,msg_raw,str(root.resolve()),str(file_path.resolve())) if pin else None
 
 
 def _file_role_claim(tool: ToolRecipe, history: HistoryRecipe, record: dict, role: str) -> str | None:
@@ -597,7 +624,7 @@ class RecipeEngine:
         prior_wal_mtime = initial_cursor.get("wal_mtime")
 
         if (
-            fixture_probe is None
+            (fixture_probe is None or getattr(fixture_probe,"skip_unchanged",False))
             and prior_db_size == db_stat.st_size
             and prior_db_mtime == db_stat.st_mtime
             and prior_wal_size == wal_size
@@ -627,6 +654,13 @@ class RecipeEngine:
             event, is_recognized, is_failed, has_content = self._evaluate_record(
                 tool, history, row_dict, rel, root_path.parent, root_path, idx + 1
             )
+            if event is not None and fixture_probe is not None and hasattr(fixture_probe,"annotate_event"):
+                try:
+                    fixture_probe.annotate_event(event)
+                except Exception:
+                    # Optional passive declaration must not suppress ordinary row.
+                    event.recorded_observation=None
+                    LOGGER.debug("passive native annotation unavailable")
             yield from tracker.observe(event, is_recognized, is_failed, has_content)
             if tracker.drift_error is not None:
                 self.last_error = tracker.drift_error
@@ -692,7 +726,14 @@ class RecipeEngine:
         shm_file = db_path.with_name(db_path.name + "-shm")
         is_wal = (wal_file.is_file() and wal_file.stat().st_size > 0) or shm_file.is_file()
 
-        authority = fixture_probe.begin() if fixture_probe is not None else None
+        passive=fixture_probe is not None and getattr(fixture_probe,"skip_unchanged",False)
+        try:
+            authority = fixture_probe.begin() if fixture_probe is not None else None
+        except Exception:
+            if not passive:
+                raise
+            authority=None
+            LOGGER.debug("passive native authority unavailable")
         uri = f"file:{db_path.resolve()}?mode=ro" if is_wal or authority is not None else f"file:{db_path.resolve()}?mode=ro&immutable=1"
         try:
             conn = sqlite3.connect(uri, uri=True, timeout=2.0)
@@ -701,8 +742,16 @@ class RecipeEngine:
                     conn.execute("PRAGMA query_only=1;")
                 conn.row_factory = sqlite3.Row
                 if authority is not None:
-                    before_version = conn.execute("PRAGMA data_version").fetchone()[0]
-                    conn.execute("BEGIN")
+                    try:
+                        before_version = conn.execute("PRAGMA data_version").fetchone()[0]
+                        conn.execute("BEGIN")
+                    except sqlite3.Error:
+                        if not passive:
+                            raise
+                        if conn.in_transaction:
+                            conn.rollback()
+                        authority=None
+                        LOGGER.debug("passive native snapshot unavailable")
                 cursor = conn.execute(wrapped_q, params)
                 rows = [dict(r) for r in cursor.fetchall()]
                 cols = [col[0] for col in cursor.description] if cursor.description else []
@@ -712,9 +761,17 @@ class RecipeEngine:
                         observation = fixture_probe.acquire(conn, authority)
                     except Exception:
                         LOGGER.debug("native SQL fixture observation unavailable")
-                    conn.rollback()
-                    unchanged = conn.execute("PRAGMA data_version").fetchone()[0] == before_version
-                    fixture_probe.finish(authority, observation, unchanged)
+                    try:
+                        conn.rollback()
+                        unchanged = conn.execute("PRAGMA data_version").fetchone()[0] == before_version
+                        fixture_probe.finish(authority, observation, unchanged)
+                    except Exception:
+                        if not passive:
+                            raise
+                        # The ordinary query already read its material rows;
+                        # only optional structural attestation is unavailable.
+                        LOGGER.debug("passive native declaration unavailable")
+                        fixture_probe.observation=None
             finally:
                 conn.close()
             return rows, cols
@@ -883,5 +940,6 @@ class RecipeEngine:
             evidence_line=record_idx_or_line,
             kind="message",
             source_declared_role=_file_role_claim(tool, history, record, role),
+            native_partition_ref=_native_partition_ref(tool,history,conv_raw,msg_raw,root,file_path) if history.format=="sqlite" else None,
         )
         return event, is_recognized, False, True

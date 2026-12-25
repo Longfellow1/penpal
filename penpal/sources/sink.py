@@ -5,6 +5,7 @@ import json
 import re
 import sqlite3
 import threading
+from contextlib import ExitStack
 import time
 from concurrent.futures import ALL_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
@@ -66,10 +67,10 @@ def _privacy_flags() -> dict[str, bool]:
     return flags
 
 
-def redact_event(event: SemanticEvent) -> SemanticEvent:
+def redact_event(event: SemanticEvent, *, privacy_flags: dict[str, bool] | None = None) -> SemanticEvent:
     """Mask imported text before it reaches the DB / FTS index: credentials, then personal data
     (emails, phones, ID and bank cards, document numbers) per the user's privacy switches."""
-    intent = desensitize(redact_secrets(event.intent or ""), **_privacy_flags(), redact_shell=False)
+    intent = desensitize(redact_secrets(event.intent or ""), **(_privacy_flags() if privacy_flags is None else privacy_flags), redact_shell=False)
     if intent == (event.intent or ""):
         return event
     return replace(event, intent=intent)
@@ -198,14 +199,34 @@ def _verify_source_and_evidence(conn, raw, event, row_id, evidence_hash):
     return None
 
 
+def verify_existing_semantic_material(event: SemanticEvent, conn: sqlite3.Connection) -> bool:
+    """Read-only exact ordinary material/evidence comparability, no legacy attachment."""
+    event=redact_event(event)
+    source=conn.execute("SELECT id FROM sources WHERE type=? AND locator=?",
+                        (event.source,event.source_locator or event.source)).fetchone()
+    if source is None:
+        return False
+    raw=canonical_material_projection(event,source_id=source[0])
+    raw.bucket=resolve_for_event(conn,raw.source,raw.app_name,raw.process_name,
+        metadata_json=raw.metadata_json,ts_start=raw.ts_start,window_title=raw.window_title)
+    collisions=_collision_rows(conn,raw)
+    if len(collisions)!=1:
+        return False
+    row=next(iter(collisions.values()))
+    if not _exact_replay_material(row,raw,event):
+        return False
+    try:
+        return _verify_source_and_evidence(conn,raw,event,row["id"],hashlib.sha256((event.intent or "").encode()).hexdigest()) is not None
+    except SourceMaterialConflict:
+        return False
+
+
 def _write_material_candidate(event: SemanticEvent, conn: sqlite3.Connection) -> _MaterialWrite:
     event = redact_event(event)
     source_id = None
     if event.external_id or event.source_locator:
         source_id = ensure_source(event.source,event.source_locator or event.source,conn=conn,commit=False)
-    raw_event = semantic_event_to_raw_event(event,include_named_entities=False,source_id=source_id)
-    raw_event.content_text = redact_secrets(strip_invisible(raw_event.content_text))
-    raw_event.window_title = redact_secrets(strip_invisible(raw_event.window_title))
+    raw_event = canonical_material_projection(event, source_id=source_id)
     raw_event.bucket = resolve_for_event(conn,raw_event.source,raw_event.app_name,raw_event.process_name,
         metadata_json=raw_event.metadata_json,ts_start=raw_event.ts_start,window_title=raw_event.window_title)
     evidence_hash=hashlib.sha256((event.intent or "").encode("utf-8")).hexdigest()
@@ -239,12 +260,14 @@ def _write_material_candidate(event: SemanticEvent, conn: sqlite3.Connection) ->
 
 
 def _write_material(
-    event: SemanticEvent, *, conn: sqlite3.Connection, raise_when_blocked: bool
+    event: SemanticEvent, *, conn: sqlite3.Connection, raise_when_blocked: bool, recording_ticket=None
 ) -> _MaterialWrite | None:
     if not _source_write_permitted(event,raise_when_blocked,conn=conn):
         return None
     if not conn.in_transaction:
         raise RuntimeError("material persistence requires an active caller-owned transaction")
+    from penpal.store.recorded_relation_owner import guard_material
+    guard_material(conn, event.source, event.source_locator or event.source, recording_ticket, event.native_partition_ref, event.evidence_locator, event.external_id,event.ordinary_route_stamp)
     # Candidate scope only. Never commit/rollback the caller's outer transaction.
     conn.execute("SAVEPOINT source_material_candidate")
     try:
@@ -258,7 +281,7 @@ def _write_material(
 
 
 def persist_semantic_event_material_receipt(
-    event: SemanticEvent, *, conn: sqlite3.Connection, raise_when_blocked: bool = False
+    event: SemanticEvent, *, conn: sqlite3.Connection, raise_when_blocked: bool = False, recording_ticket=None
 ) -> MaterialReceipt:
     """Persist material in the caller's active write transaction, without committing or backfill.
 
@@ -271,9 +294,13 @@ def persist_semantic_event_material_receipt(
     reverify references, authority and commit state before using a receipt.
     """
     try:
-        material = _write_material(event, conn=conn, raise_when_blocked=raise_when_blocked)
+        material = _write_material(event, conn=conn, raise_when_blocked=raise_when_blocked, recording_ticket=recording_ticket)
     except SourceMaterialConflict:
         return MaterialReceipt(0,None,None,None,"mismatch")
+    return _receipt_from_material(material)
+
+
+def _receipt_from_material(material) -> MaterialReceipt:
     if material is None:
         return MaterialReceipt(0, None, None, None, "blocked")
     event, raw_event, raw_write = material.event, material.raw_event, material.raw_write
@@ -321,10 +348,71 @@ def persist_semantic_event(
     conn=get_conn()
     if conn.in_transaction:
         raise RuntimeError("persist_semantic_event cannot own an already-active transaction")
+    from penpal.store.recorded_stage import has_prepared_scope,current_passive_capture
+    staged=has_prepared_scope()
+    recorded=False;job=None;recorder=None;capture=None;pre_enriched=False
     try:
-        with conn:
-            conn.execute("BEGIN IMMEDIATE")
-            material=_write_material(event,conn=conn,raise_when_blocked=raise_when_blocked)
+        with ExitStack() as stack:
+            # Lineage lock BEFORE owning writer BEGIN, never inside the graph
+            # savepoint. If no qualified witness, normal material path only.
+            if staged and event.recorded_observation is not None:
+                from penpal.store.recorded_stage import active_route_lineage
+                from penpal.sources.recorded_relation_recorder import Recorder
+                try:
+                    lineage=active_route_lineage(conn)
+                    if lineage is not None:
+                        candidate=Recorder(lineage)
+                        stack.enter_context(lineage.locked())
+                        recorder=candidate
+                except Exception as exc:
+                    LOGGER.warning("recorded observer authority unavailable: %s",type(exc).__name__)
+            elif not staged and event.recorded_observation is not None:
+                from penpal.sources.recorded_lifecycle_access import CaptureAccess
+                candidate=current_passive_capture()
+                if type(candidate) is CaptureAccess and candidate.live and getattr(event.recorded_observation,"lifecycle_nonce",None)==candidate.nonce:
+                    try:
+                        stack.enter_context(candidate.lineage.locked())
+                        capture=candidate
+                    except (OSError,RuntimeError,ValueError):
+                        LOGGER.debug("lifecycle observer lock unavailable")
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                material=_write_material(event,conn=conn,raise_when_blocked=raise_when_blocked)
+                if capture is not None and material is not None and material.raw_write.disposition is RawEventDisposition.INSERTED:
+                    # Finalize the very same ordinary metadata before optional
+                    # graph binding. A later metadata update would purge the
+                    # proof; skipping ordinary backfill would change canonical
+                    # data. Failed enrichment leaves normal postcommit fallback.
+                    conn.execute("SAVEPOINT lifecycle_canonical_metadata")
+                    try:
+                        capture.check(conn)
+                        bucket=conn.execute("SELECT bucket FROM raw_events WHERE id=?",(material.raw_write.row_id,)).fetchone()[0]
+                        if bucket!=capture.selection.bucket:raise RuntimeError("lifecycle bucket mismatch")
+                        values=_dedupe_keep_order(extract_named_entities(material.event))
+                        if values:_write_named_entities(conn,material.raw_write.row_id,values)
+                        conn.execute("RELEASE lifecycle_canonical_metadata")
+                        pre_enriched=True
+                    except Exception as exc:
+                        conn.execute("ROLLBACK TO lifecycle_canonical_metadata")
+                        conn.execute("RELEASE lifecycle_canonical_metadata")
+                        LOGGER.debug("lifecycle canonical metadata unavailable: %s",type(exc).__name__)
+                if ((recorder is not None or (capture is not None and pre_enriched))
+                        and material is not None and material.raw_write.disposition is RawEventDisposition.INSERTED):
+                    from penpal.sources.recorded_observer import record_observed
+                    conn.execute("SAVEPOINT optional_recorded_observation")
+                    try:
+                        job=(record_observed(conn,recorder,event,_receipt_from_material(material))
+                             if capture is None else record_observed(conn,None,event,_receipt_from_material(material),capture=capture))
+                        conn.execute("RELEASE optional_recorded_observation")
+                        recorded=True
+                    except Exception as exc:
+                        # Optional relation is atomic but never owns ordinary
+                        # capture. If even savepoint rollback fails, the real
+                        # writer transaction must fail rather than report done.
+                        conn.execute("ROLLBACK TO optional_recorded_observation")
+                        conn.execute("RELEASE optional_recorded_observation")
+                        job=None
+                        LOGGER.warning("recorded observation unavailable: %s",type(exc).__name__)
     except SourceMaterialConflict:
         LOGGER.warning("semantic material conflict source=%s; candidate not stored",event.source)
         if raise_when_blocked:
@@ -334,7 +422,34 @@ def persist_semantic_event(
         return 0
     row_id=material.raw_write.row_id
     if material.raw_write.disposition is RawEventDisposition.INSERTED:
-        if async_named_entities:
+        if recorded:
+            # Deliberately do NOT update bound raw metadata: the existing
+            # source-scope mutation trigger would withdraw the receipt.
+            if job is not None:
+                from penpal.sources.recorded_entity_projection import complete
+                try:
+                    complete(recorder,(job,))
+                except Exception as exc:
+                    LOGGER.warning("recorded postcommit enrichment unavailable: %s",type(exc).__name__)
+        elif pre_enriched:
+            # Lifecycle graph failure after ordinary metadata success does
+            # not schedule duplicate postcommit mutation.
+            pass
+        elif staged:
+            # Prepared stage authority is context-local, not inherited by
+            # existing ordinary background thread. Unbound material only.
+            # The canonical transaction is already committed; optional
+            # enrichment failure must not misreport capture/cursor progress.
+            try:
+                _backfill_named_entities(row_id,material.event)
+            except Exception as exc:
+                try:
+                    if conn.in_transaction:
+                        conn.rollback()
+                except sqlite3.Error as cleanup:
+                    LOGGER.warning("staged enrichment cleanup unavailable: %s",type(cleanup).__name__)
+                LOGGER.warning("staged postcommit enrichment unavailable: %s",type(exc).__name__)
+        elif async_named_entities:
             _submit_named_entity_backfill(row_id,material.event)
         else:
             _backfill_named_entities(row_id,material.event)
@@ -362,8 +477,9 @@ def semantic_event_to_raw_event(
     *,
     include_named_entities: bool = True,
     source_id: int | None = None,
+    privacy_flags: dict[str, bool] | None = None,
 ) -> RawEvent:
-    event = redact_event(event)
+    event = redact_event(event, privacy_flags=privacy_flags)
     metadata = _metadata_payload(event, include_named_entities=include_named_entities)
     payload = json.dumps(metadata, ensure_ascii=False)
     session_id = metadata.get("entities", {}).get("session_id")
@@ -386,6 +502,16 @@ def semantic_event_to_raw_event(
         kind=event.kind or "semantic_event",
         provenance=ProvenanceObservation("source_record", declared_role(event.source_declared_role)),
     )
+
+
+def canonical_material_projection(event: SemanticEvent, *, source_id: int | None,
+                                  privacy_flags: dict[str, bool] | None = None) -> RawEvent:
+    """Canonical material before bucket assignment; shared by writer and read-only probe."""
+    raw = semantic_event_to_raw_event(event, include_named_entities=False, source_id=source_id,
+                                      privacy_flags=privacy_flags)
+    raw.content_text = redact_secrets(strip_invisible(raw.content_text))
+    raw.window_title = redact_secrets(strip_invisible(raw.window_title))
+    return raw
 
 
 def _metadata_payload(event: SemanticEvent, *, include_named_entities: bool) -> dict[str, Any]:
@@ -461,9 +587,15 @@ def _backfill_named_entities(row_id: int, event: SemanticEvent) -> None:
         return
 
     conn = get_conn()
+    if _write_named_entities(conn,row_id,named_entities):
+        conn.commit()
+
+
+def _write_named_entities(conn,row_id,named_entities):
+    """Same ordinary canonical metadata writer; caller owns commit."""
     row = conn.execute("SELECT metadata_json FROM raw_events WHERE id = ?", (row_id,)).fetchone()
     if row is None:
-        return
+        return False
 
     raw_metadata = row["metadata_json"]
     payload: dict[str, Any] = {}
@@ -492,7 +624,7 @@ def _backfill_named_entities(row_id: int, event: SemanticEvent) -> None:
         "UPDATE raw_events SET metadata_json = ? WHERE id = ?",
         (json.dumps(payload, ensure_ascii=False), row_id),
     )
-    conn.commit()
+    return True
 
 
 def _extract_commit_hash(event: SemanticEvent, metadata: dict[str, Any]) -> str | None:
