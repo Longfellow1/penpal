@@ -29,7 +29,8 @@ from penpal.sources.registry import accept_event
 from penpal.sources.sink import persist_semantic_event_material_receipt
 from penpal.store.db import database_authority_stamp
 from penpal.store.native_relations import RelationMaterial, _current_material, material_digest, digest
-from penpal.store.recorded_relation_owner import RecordingRefused, RecordingTicket, installed
+from penpal.store.recorded_relation_owner import RecordingRefused, RecordingTicket, namespace
+from penpal.store.recorded_stage import require_private_connection
 
 MAX_NODES = 256
 MAX_RAW_BYTES = 2 * 1024 * 1024
@@ -207,15 +208,18 @@ class Recorder:
         conn=sqlite3.connect(self.destination[0].as_uri()+"?mode=rw",uri=True,timeout=.1)
         conn.row_factory=sqlite3.Row
         database_authority_stamp(conn,expected=self.destination)
-        if not installed(conn):
+        try:
+            require_private_connection(conn,self.lineage)
+        except BaseException:
             conn.close()
-            raise RecordingRefused("unregistered schema unavailable")
+            raise
         return conn
 
     def adopt(self, material_id, cursor_id, schema_id, partition):
         """Explicit caller chooses both real registrations; no automatic enrollment."""
         with self.lineage.locked(), closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
+            require_private_connection(conn,self.lineage)
             epoch=self.lineage.read()
             material,cursor=_registration(conn,material_id),_registration(conn,cursor_id)
             if not epoch or not material or not cursor or material_id==cursor_id:
@@ -242,12 +246,13 @@ class Recorder:
             if _policy(conn)!=policy or self.lineage.read()!=epoch or _file_stamp(path)!=stamp:
                 raise RecordingRefused("admission observation changed")
             descriptor=json.dumps([str(path),*stamp[0][:2],schema_id])
-            conn.execute("""INSERT INTO recorded_owner VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1,0)""",
+            conn.execute("""INSERT INTO recorded_owner VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1,0,?,?)""",
                 (enrollment,"ai_tools",material[2],cursor[2],material_id,cursor_id,material[3],cursor[3],
-                 descriptor,pin,partition,policy,epoch))
+                 descriptor,pin,partition,policy,epoch,namespace("ai_tools",material[2]),namespace("ai_tools",cursor[2])))
             return enrollment
 
     def _owner(self,conn,enrollment):
+        require_private_connection(conn,self.lineage)
         row=conn.execute("SELECT * FROM recorded_owner WHERE enrollment=?",(enrollment,)).fetchone()
         if row is None or not row["active"]:
             raise RecordingRefused("inactive enrollment")
@@ -322,13 +327,16 @@ class Recorder:
                 if old==nodes and old_edges==edges and not added:
                     if prior is None: raise RecordingRefused("empty observation")
                     return prior
-                conn.executemany("INSERT INTO recorded_node VALUES(?,?,?,?,?,?)",
-                    [(enrollment,k,*v,seq) for k,v in nodes.items() if k not in old])
-                conn.executemany("INSERT INTO recorded_edge VALUES(?,?,?,?,?)",
-                    [(enrollment,*edge,seq) for edge in sorted(edges-old_edges)])
-                conn.executemany("INSERT INTO recorded_binding VALUES(?,?,?,?,?,?,?,?)",added)
                 snapshot=digest([sorted(nodes.items()),sorted(edges)])
                 receipt=digest([enrollment,seq,prior,snapshot,a["policy"],a["epoch"],added])
+                def stamped(kind,values):
+                    return (*values,digest([receipt,kind,values]))
+                conn.executemany("INSERT INTO recorded_node VALUES(?,?,?,?,?,?,?)",
+                    [stamped("node",(enrollment,k,*v,seq)) for k,v in nodes.items() if k not in old])
+                conn.executemany("INSERT INTO recorded_edge VALUES(?,?,?,?,?,?)",
+                    [stamped("edge",(enrollment,*edge,seq)) for edge in sorted(edges-old_edges)])
+                conn.executemany("INSERT INTO recorded_binding VALUES(?,?,?,?,?,?,?,?,?)",
+                    [stamped("binding",row) for row in added])
                 conn.execute("INSERT INTO recorded_receipt VALUES(?,?,?,?,?)",(enrollment,seq,prior,receipt,snapshot))
                 if self._owner(conn,enrollment)!=a or _file_stamp(path)!=stamp:
                     raise RecordingRefused("authority changed after receipt")

@@ -134,7 +134,9 @@ def _raise_if_schema_too_new(conn: sqlite3.Connection) -> None:
     row = conn.execute("SELECT MAX(version) FROM _schema_version").fetchone()
     recorded = int(row[0] or 0) if row else 0
     if recorded > SCHEMA_VERSION:
-        raise DatabaseSchemaTooNewError(recorded)
+        from penpal.store.recorded_stage import candidate_connection_allowed
+        if not candidate_connection_allowed(conn,recorded):
+            raise DatabaseSchemaTooNewError(recorded)
 
 
 def _file_identity(path: Path) -> tuple[int, int]:
@@ -195,7 +197,9 @@ def init_db(db_path: Path):
                 _validate_identity(bound, fingerprint)
         recorded_schema = read_schema_version(target)
         if recorded_schema is not None and recorded_schema > SCHEMA_VERSION:
-            raise DatabaseSchemaTooNewError(recorded_schema)
+            from penpal.store.recorded_stage import candidate_path_allowed
+            if not candidate_path_allowed(target,recorded_schema):
+                raise DatabaseSchemaTooNewError(recorded_schema)
         if not target.exists():
             # Only the locked authority selection may create a database. Ordinary connections never do.
             fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -209,7 +213,8 @@ def init_db(db_path: Path):
             conn.execute("PRAGMA busy_timeout=15000")
             conn.row_factory = sqlite3.Row
             _raise_if_schema_too_new(conn)
-            run_migrations(conn)
+            if recorded_schema is None or recorded_schema <= SCHEMA_VERSION:
+                run_migrations(conn)
             _validate_identity(target, fingerprint)
         except BaseException:
             if not reuse:
@@ -272,7 +277,9 @@ def get_conn() -> sqlite3.Connection:
     row = conn.execute("SELECT MAX(version) FROM _schema_version").fetchone()
     recorded_schema = int(row[0] or 0)
     if recorded_schema > SCHEMA_VERSION:
-        raise DatabaseSchemaTooNewError(recorded_schema)
+        from penpal.store.recorded_stage import candidate_connection_allowed
+        if not candidate_connection_allowed(conn,recorded_schema):
+            raise DatabaseSchemaTooNewError(recorded_schema)
     return conn
 
 
