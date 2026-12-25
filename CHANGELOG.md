@@ -5,9 +5,9 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [0.6.0] - Unreleased（候选版本，未发布）
+## [0.6.0] - 2026-12-25
 
-完整范围与升级边界见 [候选版本说明](docs/releases/v0.6.0.md)。
+完整范围与升级边界见 [版本说明](docs/releases/v0.6.0.md)。
 
 ### 新增
 

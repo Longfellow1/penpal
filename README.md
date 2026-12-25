@@ -98,7 +98,7 @@ daemon 单独写入轮转的 `penpal.log`（5 MiB，最多 3 个备份）。laun
 
 默认只读：自动接入不授予记忆写入权限；只有用户明确允许写入的授权（如 `penpal connect --auto --allow-write`）才能使用 `commit_memory` / `update_memory`。`rate_result` 在本机记评分。Penpal 数据库保存在 Mac 本机，获准返回的内容会进入 AI Host 的对话，可能发送至该 Host 的云端模型服务。授权按分类（Work / Personal / Private / Financial）限定；`penpal mcp audit` 记录查询主体、时间和结果条数，不记录查询内容。
 
-**0.6.0 候选（Unreleased，未发布）：** `get_anchored_trace_rollup` / `list_anchored_trace_records`、`get_event_evidence_preview` 及 `create_judgment_asset` / `list_judgment_assets` 默认为关闭，分别使用 `--experimental-trace-rollup`、`--experimental-event-preview`、`--experimental-judgment-assets` 显式启用。列表还必须由本地所有者准备时间投影并提供 manifest；判断资产需读写授权、精确可见锚点且保持未审核，不自动编译或验证解释。关闭实验工具也会全局迁移数据库至 v45；v46 关系图仅隔离测试，不注册正式采集或读取工具。见 [0.6.0 候选范围与回滚须知](docs/releases/v0.6.0.md)。
+**0.6.0 实验能力：** `get_anchored_trace_rollup` / `list_anchored_trace_records`、`get_event_evidence_preview` 及 `create_judgment_asset` / `list_judgment_assets` 默认为关闭，分别使用 `--experimental-trace-rollup`、`--experimental-event-preview`、`--experimental-judgment-assets` 显式启用。列表还必须由本地所有者准备时间投影并提供 manifest；判断资产需读写授权、精确可见锚点且保持未审核，不自动编译或验证解释。关闭实验工具也会全局迁移数据库至 v45；v46 关系图仅隔离测试，不注册正式采集或读取工具。见 [0.6.0 发布范围与回滚须知](docs/releases/v0.6.0.md)。
 
 注意：Work 包含 Claude Code / Codex 里的全部对话，也可能包含私人项目。查看已导入的项目和当前分桶用 `penpal rules projects`；要把项目归到 Personal，按项目目录名执行 `penpal rules add --scope project --value <项目目录名> --bucket Personal`，再运行 `penpal rules rebucket` 更新已有记录。
 
