@@ -5,6 +5,7 @@ import json
 import re
 import sqlite3
 import threading
+from contextlib import ExitStack
 import time
 from concurrent.futures import ALL_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
@@ -296,6 +297,10 @@ def persist_semantic_event_material_receipt(
         material = _write_material(event, conn=conn, raise_when_blocked=raise_when_blocked, recording_ticket=recording_ticket)
     except SourceMaterialConflict:
         return MaterialReceipt(0,None,None,None,"mismatch")
+    return _receipt_from_material(material)
+
+
+def _receipt_from_material(material) -> MaterialReceipt:
     if material is None:
         return MaterialReceipt(0, None, None, None, "blocked")
     event, raw_event, raw_write = material.event, material.raw_event, material.raw_write
@@ -343,10 +348,42 @@ def persist_semantic_event(
     conn=get_conn()
     if conn.in_transaction:
         raise RuntimeError("persist_semantic_event cannot own an already-active transaction")
+    from penpal.store.recorded_stage import has_prepared_scope
+    staged=has_prepared_scope()
+    recorded=False;job=None;recorder=None
     try:
-        with conn:
-            conn.execute("BEGIN IMMEDIATE")
-            material=_write_material(event,conn=conn,raise_when_blocked=raise_when_blocked)
+        with ExitStack() as stack:
+            # Lineage lock BEFORE owning writer BEGIN, never inside the graph
+            # savepoint. If no qualified witness, normal material path only.
+            if staged and event.recorded_observation is not None:
+                from penpal.store.recorded_stage import active_route_lineage
+                from penpal.sources.recorded_relation_recorder import Recorder
+                try:
+                    lineage=active_route_lineage(conn)
+                    if lineage is not None:
+                        candidate=Recorder(lineage)
+                        stack.enter_context(lineage.locked())
+                        recorder=candidate
+                except Exception as exc:
+                    LOGGER.warning("recorded observer authority unavailable: %s",type(exc).__name__)
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                material=_write_material(event,conn=conn,raise_when_blocked=raise_when_blocked)
+                if recorder is not None and material is not None and material.raw_write.disposition is RawEventDisposition.INSERTED:
+                    from penpal.sources.recorded_observer import record_observed
+                    conn.execute("SAVEPOINT optional_recorded_observation")
+                    try:
+                        job=record_observed(conn,recorder,event,_receipt_from_material(material))
+                        conn.execute("RELEASE optional_recorded_observation")
+                        recorded=True
+                    except Exception as exc:
+                        # Optional relation is atomic but never owns ordinary
+                        # capture. If even savepoint rollback fails, the real
+                        # writer transaction must fail rather than report done.
+                        conn.execute("ROLLBACK TO optional_recorded_observation")
+                        conn.execute("RELEASE optional_recorded_observation")
+                        job=None
+                        LOGGER.warning("recorded observation unavailable: %s",type(exc).__name__)
     except SourceMaterialConflict:
         LOGGER.warning("semantic material conflict source=%s; candidate not stored",event.source)
         if raise_when_blocked:
@@ -356,7 +393,30 @@ def persist_semantic_event(
         return 0
     row_id=material.raw_write.row_id
     if material.raw_write.disposition is RawEventDisposition.INSERTED:
-        if async_named_entities:
+        if recorded:
+            # Deliberately do NOT update bound raw metadata: the existing
+            # source-scope mutation trigger would withdraw the receipt.
+            if job is not None:
+                from penpal.sources.recorded_entity_projection import complete
+                try:
+                    complete(recorder,(job,))
+                except Exception as exc:
+                    LOGGER.warning("recorded postcommit enrichment unavailable: %s",type(exc).__name__)
+        elif staged:
+            # Prepared stage authority is context-local, not inherited by
+            # existing ordinary background thread. Unbound material only.
+            # The canonical transaction is already committed; optional
+            # enrichment failure must not misreport capture/cursor progress.
+            try:
+                _backfill_named_entities(row_id,material.event)
+            except Exception as exc:
+                try:
+                    if conn.in_transaction:
+                        conn.rollback()
+                except sqlite3.Error as cleanup:
+                    LOGGER.warning("staged enrichment cleanup unavailable: %s",type(cleanup).__name__)
+                LOGGER.warning("staged postcommit enrichment unavailable: %s",type(exc).__name__)
+        elif async_named_entities:
             _submit_named_entity_backfill(row_id,material.event)
         else:
             _backfill_named_entities(row_id,material.event)

@@ -92,6 +92,7 @@ class SemanticEvent:
     source_declared_role: str | None = None  # explicit structured role claim; never default
     native_partition_ref: NativePartitionRef | None = field(default=None,repr=False,compare=False)
     ordinary_route_stamp: OrdinaryRouteStamp | None = field(default=None,repr=False,compare=False)
+    recorded_observation: Any = field(default=None,repr=False,compare=False)
 
     def __post_init__(self) -> None:
         if self.time.tzinfo is None or self.time.utcoffset() is None:

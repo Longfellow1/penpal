@@ -56,9 +56,11 @@ def installed(conn: sqlite3.Connection) -> bool:
         raise RecordingRefused("recorded schema seal mismatch")
     # Earlier private staged candidate versions were never published and
     # require managed rollback/reprepare, not an implicit schema upgrade.
+    state_columns={r[1]:r[3] for r in conn.execute("PRAGMA table_info(recorded_cohort_state)")}
     if (not {"mode","partition_namespace","evidence_namespace","route_generation"}<={r[1] for r in conn.execute("PRAGMA table_info(recorded_owner)")}
             or not all(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(name,)).fetchone()
-                       for name in ('recorded_cohort_state','recorded_named_entity'))):
+                       for name in ('recorded_cohort_state','recorded_named_entity'))
+            or any(state_columns.get(name)!=0 for name in ("cursor_row","watermark"))):
         raise RecordingRefused("incompatible recorded candidate schema")
     return True
 
@@ -88,7 +90,7 @@ def create_candidate_schema(conn: sqlite3.Connection) -> None:
           mode TEXT NOT NULL DEFAULT 'whole', partition_namespace TEXT NOT NULL DEFAULT '',
           evidence_namespace TEXT NOT NULL DEFAULT '',route_generation INTEGER NOT NULL DEFAULT 0)""",
         "CREATE INDEX recorded_owner_cursor_id ON recorded_owner(cursor_id)",
-        "CREATE TABLE recorded_cohort_state(enrollment TEXT PRIMARY KEY,census TEXT NOT NULL,cursor_row TEXT NOT NULL,watermark INTEGER NOT NULL)",
+        "CREATE TABLE recorded_cohort_state(enrollment TEXT PRIMARY KEY,census TEXT NOT NULL,cursor_row TEXT,watermark INTEGER,CHECK((cursor_row IS NULL)=(watermark IS NULL)))",
         "CREATE TABLE recorded_schema_seal(singleton INTEGER PRIMARY KEY CHECK(singleton=1),definition TEXT NOT NULL)",
         "CREATE TABLE recorded_stage_authority(singleton INTEGER PRIMARY KEY CHECK(singleton=1),external_epoch TEXT NOT NULL,lineage_namespace TEXT NOT NULL)",
         """CREATE TABLE recorded_receipt(enrollment TEXT NOT NULL, seq INTEGER NOT NULL,
@@ -182,7 +184,7 @@ def guard_material(conn: sqlite3.Connection, source: str, locator: str,
             raise RecordingRefused("recording not admitted")
         return
     enrollment,material_id,cursor_id,active,mode,part_namespace,manifest,evidence_namespace,generation,cursor_namespace=tuple(row)
-    if mode in ("pending","cancelled"):
+    if mode in ("pending","cancelled","observing","observer_released"):
         if ticket is not None:
             raise RecordingRefused("cohort not selected")
         return
@@ -268,7 +270,7 @@ def guard_cursor(conn: sqlite3.Connection, source_id: int, ordinary_stamp=None) 
                          (namespace(*current),)).fetchone() if current else None
         if row is None:
             row=conn.execute("SELECT enrollment,route_generation,mode,cursor_namespace,material_namespace FROM recorded_owner WHERE cursor_id=? LIMIT 1",(source_id,)).fetchone()
-        if row is None or row[2] in ("pending","cancelled"):
+        if row is None or row[2] in ("pending","cancelled","observing","observer_released"):
             return
         if row[2]=="released":
             _check_ordinary_stamp(conn,ordinary_stamp,row[0],row[1],row[3],source_id,material_namespace=row[4])

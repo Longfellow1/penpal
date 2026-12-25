@@ -23,7 +23,7 @@ class ReleasePlan:
 def _release_plan(conn,recorder,enrollment,cursor_id):
     require_private_connection(conn,recorder.lineage)
     owner=conn.execute("SELECT * FROM recorded_owner WHERE enrollment=?",(enrollment,)).fetchone()
-    if not owner or owner["mode"] not in ("pending","cohort"):
+    if not owner or owner["mode"] not in ("pending","cohort","observing"):
         raise RecordingRefused("no unreleased cohort")
     # Retired tombstone may need caller to explicitly select a recreated
     # cursor registration with the same refusal namespace.
@@ -34,7 +34,9 @@ def _release_plan(conn,recorder,enrollment,cursor_id):
     cursor=_cursor_row(conn,cursor_id)
     census=conn.execute("SELECT * FROM recorded_cohort_state WHERE enrollment=?",(enrollment,)).fetchone()
     token=digest([tuple(owner),cursor_id,cursor,tuple(census) if census else None,recorder.lineage.read()])
-    return ReleasePlan(enrollment,cursor_id,owner["mode"],owner["route_generation"],token)
+    coverage=("ordinary cursor unchanged; recorded coverage unknown" if owner["mode"]=="observing"
+              else "ordinary resumes existing cursor; catch-up completeness unknown")
+    return ReleasePlan(enrollment,cursor_id,owner["mode"],owner["route_generation"],token,coverage)
 
 
 def preview_release(recorder:CohortRecorder,enrollment:str,*,cursor_id=None):
@@ -55,6 +57,9 @@ def commit_release(recorder:CohortRecorder,plan:ReleasePlan):
             conn.execute("""UPDATE recorded_owner SET mode='cancelled',active=0,route_generation=route_generation+1,
                 descriptor='',partition='',material_locator='',cursor_locator='',manifest='',policy='',epoch=''
                 WHERE enrollment=?""",(plan.enrollment,))
+        elif plan.mode=="observing":
+            conn.execute("""UPDATE recorded_owner SET mode='observer_released',route_generation=route_generation+1,
+              descriptor='',partition='',material_locator='',cursor_locator='' WHERE enrollment=?""",(plan.enrollment,))
         else:
             # Read eligibility remains unchanged; old selected receipt stays
             # scoped to captured source lifetime/policy/epoch. A retired owner

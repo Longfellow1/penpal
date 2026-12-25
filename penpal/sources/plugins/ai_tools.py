@@ -162,6 +162,17 @@ class AiToolsSource(DataSource):
             options["fixture_probe"] = FixtureProbe(
                 self._native_sql_fixture,tool,history,history_idx,instance,self.discover,source_id,root_path,
             )
+        elif history.format=="sqlite" and source_id is not None:
+            from penpal.store.recorded_stage import has_prepared_scope
+            if has_prepared_scope():
+                from penpal.sources.recorded_observer import resolve_observer
+                try:
+                    probe=resolve_observer(tool,history,instance,source_id,root_path)
+                except Exception:
+                    LOGGER.debug("passive native observer unavailable")
+                    probe=None
+                if probe is not None:
+                    options["fixture_probe"]=probe
         stream = self._engine.stream_recipe(
             tool,
             history,

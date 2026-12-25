@@ -145,10 +145,17 @@ def build_server(
     experimental_judgment_assets: bool = False,
     experimental_trace_rollup: bool = False,
     projection_generations: dict | None = None,
+    recorded_lineage=None,
 ) -> FastMCP:
     """Token and client id are read at call time and checked against the DB on every call, so a
     revoked / rotated token takes effect immediately. The client id comes from env PENPAL_CLIENT
     in the Host config; over stdio it is self-declared, not proven (see penpal.mcp.auth)."""
+    if recorded_lineage is not None:
+        from penpal.store.db import get_conn
+        from penpal.store.recorded_stage import active_route_lineage,has_prepared_scope
+        from penpal.store.recorded_relation_owner import RecordingRefused
+        if not experimental_event_preview or not has_prepared_scope() or active_route_lineage(get_conn()) is not recorded_lineage:
+            raise RecordingRefused("recorded preview requires explicit prepared stage")
     server = FastMCP("penpal", instructions=INSTRUCTIONS)
     # FastMCP has no version argument; without this, serverInfo.version is the MCP SDK's.
     server._mcp_server.version = __version__
@@ -213,14 +220,21 @@ def build_server(
             "identity or outcomes. Missing context remains unknown; use get_evidence or get_timeline "
             "for original evidence or continuation. Read-only; no original-file probing. An explicit "
             "scoped context index is required for context expansion; without it returns anchor only."
+            if recorded_lineage is None else
+            "Private staged recorded source declaration navigator. Supply authorized captured evidence "
+            "handle. Shows only bounded exact captured relation witnesses and visible excerpts, not event "
+            "membership, author identity, outcomes or current source state. Missing proof is unknown. "
+            "No original file read; no source expansion."
         ))
         def get_event_evidence_preview(
             evidence_id: Annotated[Any, Field(json_schema_extra={"type": "string", "description": "Authorized evd_ identifier."})],
             context_turns: Annotated[Any, Field(json_schema_extra={"type": "integer", "minimum": 0, "maximum": 4})] = 2,
             max_chars: Annotated[Any, Field(json_schema_extra={"type": "integer", "minimum": 1024, "maximum": 6000})] = 6000,
         ) -> CallToolResult:
-            payload = tools.get_event_evidence_preview(token_provider(), evidence_id, context_turns, max_chars,
-                                                        client=client_provider())
+            kwargs={"client":client_provider()}
+            if recorded_lineage is not None:
+                kwargs["recorded_lineage"]=recorded_lineage
+            payload = tools.get_event_evidence_preview(token_provider(), evidence_id, context_turns, max_chars,**kwargs)
             # Preserve the explicit JSON payload cap and no extra global health context.
             return _result(payload, include_capture_health=False)
 

@@ -68,7 +68,7 @@ def plan(conn, enrollment, generation, receipt):
 def _owner_material(conn, row, epoch, *, for_write=False):
     owner = conn.execute("SELECT * FROM recorded_owner WHERE enrollment=?",(row[0],)).fetchone()
     if (not owner or not owner["active"] or owner["epoch"]!=epoch or owner["policy"]!=_policy(conn)
-            or (for_write and (owner["mode"]!="cohort" or owner["route_generation"]!=row[6]
+            or (for_write and (owner["mode"] not in ("cohort","observing") or owner["route_generation"]!=row[6]
                                or not source_writes_allowed(owner["source"],conn=conn)))):
         return None
     mr,cr=(_registration(conn,owner[k]) for k in ("material_id","cursor_id"))

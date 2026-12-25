@@ -624,7 +624,7 @@ class RecipeEngine:
         prior_wal_mtime = initial_cursor.get("wal_mtime")
 
         if (
-            fixture_probe is None
+            (fixture_probe is None or getattr(fixture_probe,"skip_unchanged",False))
             and prior_db_size == db_stat.st_size
             and prior_db_mtime == db_stat.st_mtime
             and prior_wal_size == wal_size
@@ -654,6 +654,13 @@ class RecipeEngine:
             event, is_recognized, is_failed, has_content = self._evaluate_record(
                 tool, history, row_dict, rel, root_path.parent, root_path, idx + 1
             )
+            if event is not None and fixture_probe is not None and hasattr(fixture_probe,"annotate_event"):
+                try:
+                    fixture_probe.annotate_event(event)
+                except Exception:
+                    # Optional passive declaration must not suppress ordinary row.
+                    event.recorded_observation=None
+                    LOGGER.debug("passive native annotation unavailable")
             yield from tracker.observe(event, is_recognized, is_failed, has_content)
             if tracker.drift_error is not None:
                 self.last_error = tracker.drift_error
@@ -719,7 +726,14 @@ class RecipeEngine:
         shm_file = db_path.with_name(db_path.name + "-shm")
         is_wal = (wal_file.is_file() and wal_file.stat().st_size > 0) or shm_file.is_file()
 
-        authority = fixture_probe.begin() if fixture_probe is not None else None
+        passive=fixture_probe is not None and getattr(fixture_probe,"skip_unchanged",False)
+        try:
+            authority = fixture_probe.begin() if fixture_probe is not None else None
+        except Exception:
+            if not passive:
+                raise
+            authority=None
+            LOGGER.debug("passive native authority unavailable")
         uri = f"file:{db_path.resolve()}?mode=ro" if is_wal or authority is not None else f"file:{db_path.resolve()}?mode=ro&immutable=1"
         try:
             conn = sqlite3.connect(uri, uri=True, timeout=2.0)
@@ -728,8 +742,16 @@ class RecipeEngine:
                     conn.execute("PRAGMA query_only=1;")
                 conn.row_factory = sqlite3.Row
                 if authority is not None:
-                    before_version = conn.execute("PRAGMA data_version").fetchone()[0]
-                    conn.execute("BEGIN")
+                    try:
+                        before_version = conn.execute("PRAGMA data_version").fetchone()[0]
+                        conn.execute("BEGIN")
+                    except sqlite3.Error:
+                        if not passive:
+                            raise
+                        if conn.in_transaction:
+                            conn.rollback()
+                        authority=None
+                        LOGGER.debug("passive native snapshot unavailable")
                 cursor = conn.execute(wrapped_q, params)
                 rows = [dict(r) for r in cursor.fetchall()]
                 cols = [col[0] for col in cursor.description] if cursor.description else []
@@ -739,9 +761,17 @@ class RecipeEngine:
                         observation = fixture_probe.acquire(conn, authority)
                     except Exception:
                         LOGGER.debug("native SQL fixture observation unavailable")
-                    conn.rollback()
-                    unchanged = conn.execute("PRAGMA data_version").fetchone()[0] == before_version
-                    fixture_probe.finish(authority, observation, unchanged)
+                    try:
+                        conn.rollback()
+                        unchanged = conn.execute("PRAGMA data_version").fetchone()[0] == before_version
+                        fixture_probe.finish(authority, observation, unchanged)
+                    except Exception:
+                        if not passive:
+                            raise
+                        # The ordinary query already read its material rows;
+                        # only optional structural attestation is unavailable.
+                        LOGGER.debug("passive native declaration unavailable")
+                        fixture_probe.observation=None
             finally:
                 conn.close()
             return rows, cols
