@@ -113,8 +113,7 @@ def _partition_preflight(conn,manifest,projection,partition):
     return MAX_NODES-remaining
 
 
-def _read_partition(path,schema,partition):
-    manifest,projection,pin,_,_=schema
+def _observe_source(path,operation):
     if not path.is_file() or path.resolve()!=path or is_blocked_sqlite(path)[0]:
         _deny("unknown","source_unavailable")
     wal=path.with_name(path.name+"-wal")
@@ -135,20 +134,9 @@ def _read_partition(path,schema,partition):
         technical=None
         try:
             conn.set_progress_handler(progress,1000)
-            count=_partition_preflight(conn,manifest,projection,partition)
-            conn.set_progress_handler(None,0)
-            left=deadline-monotonic()
-            if left<=0:
+            result=operation(conn,deadline,before)
+            if monotonic()>=deadline:
                 _deny("unknown","observation_budget")
-            # Disposable diagnostic namespace, never a native producer identity or
-            # persisted host-adoption generation.
-            scope=Scope(digest(["eligibility-only",str(path),before[0][:2],pin]),
-                        manifest.schema_id,partition,"eligibility-only")
-            snapshot=scan(conn,manifest,scope,max_rows=MAX_NODES,vm_ops=OBSERVATION_VM_OPS,seconds=left)
-            if snapshot is None or len(snapshot.rows)!=count or monotonic()>=deadline:
-                _deny("unknown","declaration_unavailable")
-            counts={"native_nodes":count,"declared_edges":len(snapshot.edges),
-                    "material_projections":sum(r.projection_sha256 is not None for r in snapshot.rows)}
         except _Refused as refusal:
             technical=refusal
         finally:
@@ -159,7 +147,26 @@ def _read_partition(path,schema,partition):
             _deny("unknown","source_changed")
         if technical is not None:
             raise technical
-    return counts,before
+    return result,before
+
+
+
+def _read_partition(path,schema,partition):
+    manifest,projection,pin,_,_=schema
+    def observe(conn,deadline,before):
+        count=_partition_preflight(conn,manifest,projection,partition)
+        conn.set_progress_handler(None,0)
+        left=deadline-monotonic()
+        if left<=0:
+            _deny("unknown","observation_budget")
+        scope=Scope(digest(["eligibility-only",str(path),before[0][:2],pin]),
+                    manifest.schema_id,partition,"eligibility-only")
+        snapshot=scan(conn,manifest,scope,max_rows=MAX_NODES,vm_ops=OBSERVATION_VM_OPS,seconds=left)
+        if snapshot is None or len(snapshot.rows)!=count or monotonic()>=deadline:
+            _deny("unknown","declaration_unavailable")
+        return {"native_nodes":count,"declared_edges":len(snapshot.edges),
+                "material_projections":sum(r.projection_sha256 is not None for r in snapshot.rows)}
+    return _observe_source(path,observe)
 
 
 def _selected_registration(conn,material_id,cursor_id):

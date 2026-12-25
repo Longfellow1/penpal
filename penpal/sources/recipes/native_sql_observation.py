@@ -146,6 +146,52 @@ def _expr(field: Column) -> str:
     return f"CASE WHEN json_valid({q}) AND json_type({q})='object' AND (SELECT count(*) FROM json_each({q}) WHERE key='{field.json_key}') <= 1 THEN json_extract({q},'{path}') ELSE 'INVALID_STRUCTURAL_FIELD' END"
 
 
+def _projection_query(entity: Entity) -> str:
+    """Shared bounded field projection; caller chooses qualified WHERE/limit."""
+    aliases={f.name for f in entity.fields}
+    if len(aliases)!=len(entity.fields) or len(aliases)>8:
+        raise ValueError("invalid structural fields")
+    fields=[f"CASE WHEN length(CAST({_expr(f)} AS BLOB))>4096 THEN 'INVALID_STRUCTURAL_FIELD' ELSE {_expr(f)} END AS {ident(f.name)}" for f in entity.fields]
+    projection=""
+    if entity.text_column:
+        if not entity.text_discriminator or entity.text_discriminator[0] not in aliases:
+            raise ValueError("invalid text discriminator")
+        typ,literal=entity.text_discriminator
+        if literal!="text":
+            raise ValueError("invalid text discriminator")
+        q=ident(entity.text_column)
+        predicate=f"{_expr(next(f for f in entity.fields if f.name==typ))}='text'"
+        for name in entity.text_exclude_nonnull:
+            if name not in aliases:
+                raise ValueError("invalid exclusion field")
+            predicate+=f" AND {_expr(next(f for f in entity.fields if f.name==name))} IS NULL"
+        text=f"json_extract({q},'$.text')"
+        predicate+=f" AND json_type({q},'$.text')='text'"
+        projection=f",CASE WHEN {predicate} AND (SELECT count(*) FROM json_each({q}) WHERE key='text')=1 AND length(CAST({text} AS BLOB))<={_MAX_TEXT} THEN {text} WHEN {predicate} THEN 'INVALID_STRUCTURAL_FIELD' END"
+    return f"SELECT {ident(entity.key)},{ident(entity.revision)}"+(","+",".join(fields) if fields else "")+projection
+
+
+def _parse_projection(entity: Entity, scope: Scope, record):
+    key,revision=record[:2]
+    values=tuple(zip((f.name for f in entity.fields),record[2:2+len(entity.fields)]))
+    if (not _bounded(key) or type(revision) is not int
+            or any(v=="INVALID_STRUCTURAL_FIELD" or type(v) not in (str,int,type(None))
+                   or (isinstance(v,str) and len(v)>4096) for _,v in values)):
+        return None
+    mapped=dict(values)
+    if any((f.required_text and not _bounded(mapped[f.name]))
+           or (f.allowed_values and mapped[f.name] not in f.allowed_values)
+           for f in entity.fields):
+        return None
+    text=record[-1] if entity.text_column else None
+    if text=="INVALID_STRUCTURAL_FIELD":
+        return None
+    encoded=text.encode() if type(text) is str else None
+    psha=hashlib.sha256(encoded).hexdigest() if encoded is not None else None
+    identity=Key(scope,entity.name,key)
+    return Observation(identity,values,digest([revision,values,psha]),psha),len(encoded) if encoded is not None else 0
+
+
 def _scan(conn: sqlite3.Connection, manifest: Manifest, scope: Scope,
          *, max_rows: int = _MAX_ROWS, raise_sqlite_errors: bool = False) -> Snapshot | None:
     """A complete scoped snapshot or unknown. Never a time-watermark delta."""
@@ -176,29 +222,7 @@ def _scan(conn: sqlite3.Connection, manifest: Manifest, scope: Scope,
             index_cols=conn.execute(f"PRAGMA index_info({ident(e.partition_index)})").fetchall()
             if not index_cols or index_cols[0][2]!=e.partition:
                 return None
-            fields = [f"CASE WHEN length(CAST({_expr(f)} AS BLOB))>4096 THEN 'INVALID_STRUCTURAL_FIELD' ELSE {_expr(f)} END AS {ident(f.name)}" for f in e.fields]
-            projection = ""
-            if e.text_column:
-                if not e.text_discriminator or e.text_discriminator[0] not in aliases:
-                    return None
-                typ, literal = e.text_discriminator
-                if literal != "text":
-                    return None
-                q = ident(e.text_column)
-                # Only this pre-existing material text projection is read;
-                # other part types never materialize tool bodies.
-                predicate = f"{_expr(next(f for f in e.fields if f.name == typ))}='text'"
-                for name in e.text_exclude_nonnull:
-                    if name not in aliases:
-                        return None
-                    predicate += f" AND {_expr(next(f for f in e.fields if f.name == name))} IS NULL"
-                text = f"json_extract({q},'$.text')"
-                predicate += f" AND json_type({q},'$.text')='text'"
-                projection = f",CASE WHEN {predicate} AND (SELECT count(*) FROM json_each({q}) WHERE key='text')=1 AND length(CAST({text} AS BLOB))<={_MAX_TEXT} THEN {text} WHEN {predicate} THEN 'INVALID_STRUCTURAL_FIELD' END"
-            query = f"SELECT {ident(e.key)},{ident(e.revision)}"
-            if fields:
-                query += "," + ",".join(fields)
-            query += projection + f" FROM {ident(e.table)} INDEXED BY {ident(e.partition_index)} WHERE {ident(e.partition)}=? ORDER BY {ident(e.key)} LIMIT ?"
+            query=_projection_query(e)+f" FROM {ident(e.table)} INDEXED BY {ident(e.partition_index)} WHERE {ident(e.partition)}=? ORDER BY {ident(e.key)} LIMIT ?"
             params=(scope.partition,max_rows-len(rows)+1)
             plan=conn.execute("EXPLAIN QUERY PLAN "+query,params).fetchall()
             if not any("SEARCH" in r[3] and e.partition_index in r[3] for r in plan):
@@ -206,31 +230,17 @@ def _scan(conn: sqlite3.Connection, manifest: Manifest, scope: Scope,
             for record in conn.execute(query,params):
                 if len(rows)>=max_rows:
                     return None
-                key, revision = record[:2]
-                values = tuple(zip((f.name for f in e.fields), record[2:2+len(e.fields)]))
-                if (not _bounded(key) or type(revision) is not int
-                        or any(v=="INVALID_STRUCTURAL_FIELD" or type(v) not in (str,int,type(None))
-                               or (isinstance(v,str) and len(v)>4096) for _,v in values)):
+                parsed=_parse_projection(e,scope,record)
+                if parsed is None:
                     return None
-                mapped=dict(values)
-                if any((f.required_text and not _bounded(mapped[f.name]))
-                       or (f.allowed_values and mapped[f.name] not in f.allowed_values)
-                       for f in e.fields):
+                observation,size=parsed
+                projected_bytes+=size
+                if projected_bytes>2_097_152:
                     return None
-                text = record[-1] if projection else None
-                if text=="INVALID_STRUCTURAL_FIELD":
-                    return None
-                if type(text) is str:
-                    encoded=text.encode()
-                    projected_bytes+=len(encoded)
-                    if projected_bytes>2_097_152:return None
-                    psha=hashlib.sha256(encoded).hexdigest()
-                else:
-                    psha=None
-                identity=Key(scope,e.name,key)
+                key=observation.key.native_id
                 if (e.name,key) in rows:
                     return None
-                rows[(e.name,key)]=Observation(identity,values,digest([revision,values,psha]),psha)
+                rows[(e.name,key)]=observation
         edges=[]
         for relation in manifest.relations:
             if relation.kind not in {"native_parent_reference","native_part_ownership"}:
