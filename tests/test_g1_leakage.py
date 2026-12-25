@@ -27,6 +27,7 @@ from penpal.mcp.server import build_server
 from penpal.store.db import close, get_conn, init_db
 from penpal.store.capture_events import CAPTURE_SEARCHABLE_EVENT_TYPES
 from penpal.store.models import RawEvent
+from penpal.store.provenance import ProvenanceObservation
 from penpal.store.repository import insert_raw_event
 from penpal.store.sync_repo import add_evidence
 
@@ -54,11 +55,15 @@ G1_COVERED_TOOLS = {
     "update_memory": {"memory_id", "action", "item"},
     "propose_source_recipe": {"recipe_toml"},
     "get_project_brief": {"project"},
-    "get_event_stats": {"start", "end", "group_by", "sources"},
+    "get_event_stats": {"start", "end", "group_by", "sources", "observation_channels", "source_declared_roles"},
 }
 G1_COVERED_RESPONSE_FIELDS = {
     "status", "reason_code", "message", "next_action", "content_notice",
     "evidence.projection_sha256", "evidence.projection_version",
+    # v41: observation only, no verified authorship/input action; scoped exact enum or unknown.
+    "evidence.provenance", "evidence.provenance.author_identity", "evidence.provenance.input_action",
+    "evidence.provenance.observation_channel", "evidence.provenance.provenance_state",
+    "evidence.provenance.source_declared_role",
     "draft", "draft.kind", "draft.declared_payload", "draft.assertion_status", "draft.anchor_status",
     "draft.author", "draft.input_modality", "draft.policy_revision", "draft.persisted", "draft.anchor",
     "draft.anchor.evidence_id", "draft.anchor.event_id", "draft.anchor.source", "draft.anchor.occurred_at",
@@ -125,7 +130,17 @@ IN_SCOPE = [  # (source, bucket, text, ts[, event_type])
     ("git_log", "Work", f"fix {SHARED_WORD} retry loop", "2026-03-03T09:00:00+00:00"),
     # a capture-stream row (D26) inside the granted scope: reachable, with penpal evidence
     ("claude_code", "Work", f"typed {SHARED_WORD} outline in the editor", "2026-03-03T11:00:00+00:00", "keyboard_chunk"),
+    ("claude_code", "Work", f"{SHARED_WORD} legacy row without provenance", "2026-03-03T12:00:00+00:00"),
 ]
+# Explicit hand-labeled synthetic provenance, not a source-name inference rule.
+IN_SCOPE_PROVENANCE = [
+    ProvenanceObservation("source_record", "user"),
+    None,  # corrupted separately in _seed
+    ProvenanceObservation("source_record", "assistant"),
+    ProvenanceObservation("keyboard_event_stream"),
+    None,  # genuine legacy unknown
+]
+MALFORMED_PROVENANCE_CANARY = "KPCANARYmalformedprovenanceonly"
 
 # Each out-of-scope row carries its own canary. (source, bucket, event_type, canary)
 OUT_OF_SCOPE = [
@@ -151,7 +166,7 @@ OUT_SOURCES = sorted({s for s, *_ in OUT_OF_SCOPE})
 OUT_BUCKETS = ["Personal", "Private", "Financial", "Temporary"]
 
 
-def _insert(source, bucket, text, ts, event_type="semantic_event", n=[0]) -> int:
+def _insert(source, bucket, text, ts, event_type="semantic_event", n=[0], *, provenance=None) -> int:
     n[0] += 1
     window = event_type == "window_focus_session"  # real window rows carry the text in window_title only
     row_id = insert_raw_event(
@@ -159,7 +174,7 @@ def _insert(source, bucket, text, ts, event_type="semantic_event", n=[0]) -> int
             source=source, event_type=event_type, ts_start=ts, content_text=None if window else text,
             window_title=text if window else None, app_name="SomeApp" if event_type != "semantic_event" else None,
             content_hash=f"h{n[0]}-{hash(text) & 0xFFFF}-{source}-{ts}", bucket=bucket or "",
-            metadata_json=json.dumps({"project": PROJECT}),
+            metadata_json=json.dumps({"project": PROJECT}), provenance=provenance,
         )
     )
     if bucket is None:  # force a genuinely NULL bucket (insert_raw_event would resolve one)
@@ -181,18 +196,39 @@ def _canaries_out_of_scope(scope: str) -> list[str]:
 def _seed(db: Path, *, with_out_of_scope: bool, scope: str) -> None:
     close()
     init_db(db)
-    for source, bucket, text, ts, *event_type in IN_SCOPE:
-        _insert(source, bucket, text, ts, *event_type)
+    for idx, (source, bucket, text, ts, *event_type) in enumerate(IN_SCOPE):
+        row = _insert(source, bucket, text, ts, *event_type, provenance=IN_SCOPE_PROVENANCE[idx])
+        if idx == 1:  # even a visible corrupted column is not allowed to echo arbitrary values or use its last duplicate
+            corrupt = ('{"version":1,"channel":"source_record","source_declared_role":"'
+                       + MALFORMED_PROVENANCE_CANARY + '","source_declared_role":"tool"}')
+            get_conn().execute("UPDATE raw_events SET provenance_observation_json=? WHERE id=?", (corrupt, row))
+            get_conn().commit()
+
+    def insert_canary(source, bucket, event_type, canary):
+        # Hidden-only role "tool", real observation channels. Source-dependent visible rows carry "user" instead.
+        channel = {"keyboard_chunk": "keyboard_event_stream", "clipboard_copy": "pasteboard_snapshot",
+                   "ax_text_capture": "accessibility_snapshot"}.get(event_type)
+        role = "user" if canary in SOURCE_DEPENDENT else "tool"
+        prov = ProvenanceObservation(channel) if channel else (
+            ProvenanceObservation("source_record", role) if event_type == "semantic_event" else None)
+        row = _insert(source, bucket, f"{SHARED_WORD} secret note {canary} end", "2026-03-02T10:00:00+00:00",
+                      event_type, provenance=prov)
+        if canary == "KPCANARY7samesrcotherbucket":  # hidden corrupt JSON, same source but different bucket
+            get_conn().execute("UPDATE raw_events SET provenance_observation_json=? WHERE id=?",
+                               (json.dumps({"not_a_provenance_record": canary}), row))
+            get_conn().commit()
+
     for source, bucket, event_type, canary in OUT_OF_SCOPE:
         if _is_in_scope(canary, scope):  # identical in both DBs: part of the granted data
-            _insert(source, bucket, f"{SHARED_WORD} secret note {canary} end", "2026-03-02T10:00:00+00:00", event_type)
+            insert_canary(source, bucket, event_type, canary)
     if with_out_of_scope:
         for source, bucket, event_type, canary in OUT_OF_SCOPE:
             if _is_in_scope(canary, scope):
                 continue
-            _insert(source, bucket, f"{SHARED_WORD} secret note {canary} end", "2026-03-02T10:00:00+00:00", event_type)
+            insert_canary(source, bucket, event_type, canary)
         for i in range(30):  # volume, so counts/limits would differ if they leaked
-            _insert("chrome_history", "Personal", f"{SHARED_WORD} bulk {i}", f"2026-03-04T09:{i:02d}:00+00:00")
+            _insert("chrome_history", "Personal", f"{SHARED_WORD} bulk {i}", f"2026-03-04T09:{i:02d}:00+00:00",
+                    provenance=ProvenanceObservation("source_record", "tool"))
 
 
 GRANT_SCOPES = {
@@ -295,7 +331,7 @@ def canary_db(tmp_path, request):
 
 
 def _assert_no_canary(text: str, context: str, scope: str = "work_claude_only") -> None:
-    for c in _canaries_out_of_scope(scope):
+    for c in [*_canaries_out_of_scope(scope), MALFORMED_PROVENANCE_CANARY]:
         assert c not in text, f"G1 FAIL: canary {c} leaked ({context})"
         assert c.lower() not in text.lower(), f"G1 FAIL: canary {c} leaked case-folded ({context})"
 
@@ -382,10 +418,36 @@ def _run_timeline(token, q: dict, client: str = "host") -> dict:
     return tools.get_timeline(token, q.pop("start"), q.pop("end"), client=client, **q)
 
 
+def _provenance_stats_queries():
+    wide = {"start": "2026-03-01", "end": "2026-03-31"}
+    # All new dimensions and both exact filters are exercised under the same scope; malformed caller
+    # values carry existing private canaries, and unknown/empty/hidden-only selectors are intentional.
+    for group in (None, "observation_channel", "source_declared_role"):
+        for filters in (
+            {"observation_channels": ["keyboard_event_stream"]}, {"observation_channels": ["source_record"]},
+            {"observation_channels": ["pasteboard_snapshot", "accessibility_snapshot"]},
+            {"observation_channels": ["unknown"]}, {"observation_channels": []},
+            {"source_declared_roles": ["user"]}, {"source_declared_roles": ["assistant"]},
+            {"source_declared_roles": ["tool"]}, {"source_declared_roles": ["unknown"]},
+            {"source_declared_roles": []},
+            {"observation_channels": ["source_record"], "source_declared_roles": ["user"]},
+            {"observation_channels": ["keyboard_event_stream"], "source_declared_roles": ["user"]},
+            {"observation_channels": ["source_record"], "source_declared_roles": ["unknown"],
+             "sources": ["claude_code", "codex_cli"]},
+            {"source_declared_roles": ["tool"], "sources": OUT_SOURCES},
+            {"observation_channels": [CANARIES[0]]}, {"source_declared_roles": [CANARIES[1]]},
+            {"observation_channels": CANARIES[2]}, {"source_declared_roles": {"x": CANARIES[3]}},
+            {"observation_channels": [[CANARIES[4]]]}, {"source_declared_roles": [CANARIES[5], "user"]},
+        ):
+            yield dict(wide, group_by=group, **filters)
+
+
 def _stats_battery(token):
     for by in (None, *tools.EVENT_STATS_GROUPS, "bad"):
         for sources in (None, [], ["claude_code"], OUT_SOURCES, [CANARIES[0]]):
             yield tools.get_event_stats(token, "2026-03-01", "2026-03-31", by, sources, client="host")
+    for args in _provenance_stats_queries():
+        yield tools.get_event_stats(token, client="host", **args)
 
 
 def _brief_projects() -> list:
@@ -431,6 +493,7 @@ def test_g1_canary_scan_new_tools_through_mcp_transport(canary_db) -> None:
               ("get_evidence", {}), ("get_evidence", {"evidence_id": "evd_1", "unexpected": c}),
               ("get_evidence", {"evidence_id": "evd_1", "full": c}), ("get_evidence", {"evidence_id": "evd_1", "context_turns": 11})]
     calls += [("get_timeline", q) for q in _timeline_battery()[::2]]
+    calls += [("get_event_stats", q) for q in _provenance_stats_queries()]
     calls += [("get_project_brief", {"project": p}) for p in _brief_projects()]
     calls += [("get_project_brief", {}), ("get_project_brief", {"project": [c]}),
               ("get_project_brief", {"project": PROJECT, "unexpected": c})]
@@ -514,8 +577,8 @@ def test_at05_work_only_host_sees_only_work_in_mixed_hits(canary_db) -> None:
     assert resp["status"] == "ok"
     assert {r["bucket"] for r in resp["results"]} == {"Work"}
     assert {r["source"] for r in resp["results"]} == {"claude_code", "git_log", "codex_cli", "keyboard_chunk"}
-    # 4 in-scope + the Work/codex_cli row + the Work keyboard row; not the 30 Personal bulk rows
-    assert len(resp["results"]) == 6
+    # All in-scope fixture rows plus the source-dependent Work rows, not the 30 Personal bulk rows.
+    assert len(resp["results"]) == len(IN_SCOPE) + len(SOURCE_DEPENDENT)
     assert not any("secret note KPCANARY7" in r["snippet"] for r in resp["results"])
 
 
@@ -685,7 +748,8 @@ def _observed_response_fields(monkeypatch=None) -> set[str]:
     def evd(event_id):
         return "evd_%d" % get_conn().execute("SELECT MAX(id) FROM evidence WHERE event_id = ?", (event_id,)).fetchone()[0]
 
-    capture_event = _insert("claude_code", "Work", f"{SHARED_WORD} guard keystrokes", "2026-03-09T11:00:00+00:00", "keyboard_chunk")
+    capture_event = _insert("claude_code", "Work", f"{SHARED_WORD} guard keystrokes", "2026-03-09T11:00:00+00:00", "keyboard_chunk",
+                            provenance=ProvenanceObservation("keyboard_event_stream"))
     unavailable = get_conn().execute("SELECT id FROM evidence WHERE locator LIKE '/synthetic/claude_code%' LIMIT 1").fetchone()[0]
     ev = lambda i: tools.get_evidence(token, i, client="guard")
     tl = lambda *a, **k: tools.get_timeline(token, *a, client="guard", **k)
@@ -725,6 +789,7 @@ def _observed_response_fields(monkeypatch=None) -> set[str]:
     assert result["status"] == "ok"
     responses.extend([result, tools.validate_judgment_draft(token, **{**draft, "projection_sha256": "0"*64}, client="guard"),
                       tools.validate_judgment_draft("kp_nope", **draft, client="guard")])
+    responses.extend(tools.get_event_stats(token, client="guard", **q) for q in _provenance_stats_queries())
     fields: set[str] = set()
     for r in responses:
         if "evidence" in r:
@@ -820,3 +885,64 @@ def test_recipe_proposal_denies_read_only_without_leaking(canary_db):
     result = propose_source_recipe(token, canary, client="recipe-host")
     assert result["status"] == "permission_denied"
     assert canary not in json.dumps(result)
+
+
+@pytest.mark.parametrize("scope", GRANT_SCOPES)
+def test_g1_provenance_positive_unknown_and_hidden_controls(canary_db, scope) -> None:
+    token = auth.create_grant("host", **GRANT_SCOPES[scope])
+    rows = get_conn().execute("SELECT ev.id,e.content_text FROM evidence ev JOIN raw_events e ON e.id=ev.event_id "
+                              "WHERE e.bucket='Work' AND e.source='claude_code' ORDER BY ev.id").fetchall()
+    proofs = {}
+    for ident, text in rows:
+        result = tools.get_evidence(token, f"evd_{ident}", full=True, client="host")
+        _assert_no_canary(json.dumps(result), "provenance evidence", scope)
+        proofs[text] = result["evidence"]["provenance"]
+    declared = proofs[IN_SCOPE[0][2]]
+    assert declared["observation_channel"] == "source_record" and declared["source_declared_role"] == "user"
+    keyboard = proofs[IN_SCOPE[3][2]]
+    assert keyboard["observation_channel"] == "keyboard_event_stream"
+    assert keyboard["source_declared_role"] == "unknown"
+    malformed = proofs[IN_SCOPE[1][2]]
+    legacy = proofs[IN_SCOPE[4][2]]
+    assert malformed == legacy == {
+        "observation_channel": "unknown", "source_declared_role": "unknown",
+        "author_identity": "unknown", "input_action": "unknown", "provenance_state": "unknown",
+    }
+    assert all(p["author_identity"] == p["input_action"] == "unknown" for p in proofs.values())
+
+    def stats(**args):
+        return tools.get_event_stats(token, "2026-03-01", "2026-03-31", client="host", **args)
+    role = stats(group_by="source_declared_role")
+    channel = stats(group_by="observation_channel")
+    # Hidden-only role and channels are not included, even though hidden canonical rows exist.
+    role_counts = {g["key"]: g["count"] for g in role["groups"]}
+    channel_counts = {g["key"]: g["count"] for g in channel["groups"]}
+    assert role_counts == ({"unknown": 4, "user": 2, "assistant": 1} if scope == "work_all_sources"
+                           else {"unknown": 3, "user": 1})
+    assert channel_counts == ({"unknown": 2, "source_record": 3, "keyboard_event_stream": 2}
+                              if scope == "work_all_sources" else
+                              {"unknown": 2, "source_record": 1, "keyboard_event_stream": 1})
+    assert stats(source_declared_roles=["tool"])["count"] == 0
+    assert stats(observation_channels=["pasteboard_snapshot", "accessibility_snapshot"])["count"] == 0
+    assert stats(observation_channels=["keyboard_event_stream"], source_declared_roles=["user"])["count"] == 0
+    assert stats(observation_channels=["unknown"], source_declared_roles=["unknown"])["count"] == 2
+    assert stats(observation_channels=[], source_declared_roles=["user"])["count"] == 0
+    bad = stats(source_declared_roles=[MALFORMED_PROVENANCE_CANARY])
+    assert bad["status"] == "invalid_argument"
+    _assert_no_canary(json.dumps(bad), "malformed provenance selector", scope)
+
+
+def test_g1_differential_catches_injected_provenance_role_count_leak(tmp_path, monkeypatch) -> None:
+    """Prove the new filter battery catches a hidden-only role count even if the response has no marker."""
+    real = tools.get_event_stats
+
+    def leaking(*args, **kwargs):
+        result = real(*args, **kwargs)
+        if kwargs.get("source_declared_roles") == ["tool"] and result.get("status") == "ok":
+            result["count"] = get_conn().execute(
+                "SELECT COUNT(*) FROM raw_events WHERE provenance_observation_json LIKE ?", ('%"tool"%',)
+            ).fetchone()[0]
+        return result
+
+    monkeypatch.setattr(tools, "get_event_stats", leaking)
+    assert _differential_mismatches(tmp_path, "work_claude_only") != []

@@ -1,13 +1,18 @@
 import sqlite3
+import hashlib
 import json
+from dataclasses import dataclass
+from enum import Enum
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Callable, Optional
 from penpal.foundation.desensitizer import redact_secrets
 from penpal.store.capture_events import CAPTURE_SEARCHABLE_EVENT_TYPES, penpal_locator
 from penpal.store.db import get_conn
 from penpal.store import memories
+from penpal.store.purge_contract import Counts, PurgePlan, PurgeSelector, PurgeStale, PurgeTransactionBusy
 from penpal.utils.text_filters import strip_invisible
 from penpal.store.models import RawEvent, Session, SearchDoc, Policy
+from penpal.store.provenance import encode as encode_provenance
 from penpal.store.snapshots import mark_previous_snapshot
 
 
@@ -64,12 +69,35 @@ def _merge_window_revisit(conn: sqlite3.Connection, e: RawEvent) -> Optional[int
                  (end, json.dumps(meta, ensure_ascii=False), row["id"]))
     return row["id"]
 
+class RawEventDisposition(str, Enum):
+    INSERTED = "inserted"
+    WINDOW_REVISIT = "window_revisit"
+    EXISTING_EXTERNAL_ID = "existing_external_id"
+    EXISTING_TIME_HASH = "existing_time_hash"
+    LEGACY_ENRICHED = "legacy_enriched"
+    LEGACY_ENRICHMENT_REJECTED = "legacy_enrichment_rejected"
+    NO_ROW = "no_row"
+
+
+@dataclass(frozen=True)
+class RawEventWriteResult:
+    row_id: int
+    disposition: RawEventDisposition
+
+
 def insert_raw_event(
+    e: RawEvent, *, conn: Optional[sqlite3.Connection] = None, commit: bool = True
+) -> int:
+    """Legacy stable row ID API; a returned ID alone does not prove a new insert."""
+    return insert_raw_event_with_disposition(e, conn=conn, commit=commit).row_id
+
+
+def insert_raw_event_with_disposition(
     e: RawEvent,
     *,
     conn: Optional[sqlite3.Connection] = None,
     commit: bool = True,
-) -> int:
+) -> RawEventWriteResult:
     """Idempotent insert.
 
     A unique index on (source, ts_start, IFNULL(content_hash,'')) blocks
@@ -98,20 +126,20 @@ def insert_raw_event(
     if merged is not None:
         if commit:
             conn.commit()
-        return merged
+        return RawEventWriteResult(merged, RawEventDisposition.WINDOW_REVISIT)
     cur = conn.execute(
         """INSERT INTO raw_events
            (source, event_type, ts_start, ts_end, app_name, window_title,
             process_name, content_text, content_hash, metadata_json,
             sensitivity_level, skipped_reason, session_id, speaker, semantic_weight, user_present, created_at,
-            source_id, external_id, bucket, kind)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            source_id, external_id, bucket, kind, provenance_observation_json)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
            ON CONFLICT DO NOTHING""",
         (e.source, e.event_type, e.ts_start, e.ts_end, e.app_name,
          e.window_title, e.process_name, e.content_text, e.content_hash,
          e.metadata_json, e.sensitivity_level, e.skipped_reason,
          e.session_id, e.speaker, e.semantic_weight, e.user_present, e.created_at,
-         e.source_id, e.external_id, e.bucket, e.kind),
+         e.source_id, e.external_id, e.bucket, e.kind, encode_provenance(e.provenance)),
     )
     if cur.rowcount > 0 and e.event_type in CAPTURE_SEARCHABLE_EVENT_TYPES:
         # Penpal itself is the original record: evidence points at the event, always available.
@@ -126,21 +154,22 @@ def insert_raw_event(
     if commit:
         conn.commit()
     if cur.rowcount > 0:
-        return cur.lastrowid
+        return RawEventWriteResult(cur.lastrowid, RawEventDisposition.INSERTED)
     if e.external_id is not None:
         row = conn.execute(
             "SELECT id FROM raw_events WHERE source_id IS ? AND external_id = ?",
             (e.source_id, e.external_id),
         ).fetchone()
         if row:
-            return row[0]
+            return RawEventWriteResult(row[0], RawEventDisposition.EXISTING_EXTERNAL_ID)
     row = conn.execute(
-        """SELECT id FROM raw_events
+        """SELECT id, source_id, external_id, bucket, kind FROM raw_events
            WHERE source=? AND ts_start=? AND IFNULL(content_hash,'')=IFNULL(?,'')""",
         (e.source, e.ts_start, e.content_hash),
     ).fetchone()
     if not row:
-        return 0
+        return RawEventWriteResult(0, RawEventDisposition.NO_ROW)
+    disposition = RawEventDisposition.EXISTING_TIME_HASH
     if e.source_id is not None or e.external_id is not None or e.bucket or e.kind:
         # Legacy row hit by the dedup index: fill missing provenance, never overwrite.
         # (A same-key row already owning this external_id is left alone.)
@@ -154,12 +183,18 @@ def insert_raw_event(
                    WHERE id = ?""",
                 (e.source_id, e.external_id, e.bucket, e.kind, row[0]),
             )
+            fresh = conn.execute(
+                "SELECT source_id, external_id, bucket, kind FROM raw_events WHERE id=?", (row[0],)
+            ).fetchone()
+            if fresh is not None and tuple(fresh) != tuple(row)[1:]:
+                disposition = RawEventDisposition.LEGACY_ENRICHED
             if commit:
                 conn.commit()
         except sqlite3.IntegrityError:
+            disposition = RawEventDisposition.LEGACY_ENRICHMENT_REJECTED
             if commit:
                 conn.rollback()
-    return row[0]
+    return RawEventWriteResult(row[0], disposition)
 
 
 def query_raw_events(
@@ -191,10 +226,110 @@ def query_raw_events(
     return [dict(r) for r in rows]
 
 
-PURGE_COUNT_KEYS = (
-    "raw_events", "raw_events_fts", "evidence", "mcp_returned_results", "mcp_feedback",
-    "search_docs", "sessions", "memories",
-)
+@dataclass(frozen=True)
+class PurgeEffect:
+    """Additional derived effects planned in the SAME owned transaction.
+
+    A provider must be read-only while planning, return exact counts and a
+    deterministic revision covering selected identities/material/authority.
+    Its optional apply function runs only after confirmation validation,
+    before raw/evidence deletion, under that same transaction. Never commit.
+    """
+    counts: Counts = ()
+    revision: str = ""
+    apply: Callable[[sqlite3.Connection], None] | None = None
+
+
+def purge_derived_sources() -> tuple[str, ...]:
+    """Source-wide derived selectors that can have effects without surviving raw rows.
+
+    A future derived store extends this discovery alongside its effect planner.
+    This is option discovery, not a deletion preview or authority.
+    """
+    conn = get_conn()
+    sources = {"memmy"} if conn.execute("SELECT 1 FROM memories WHERE source='memmy' LIMIT 1").fetchone() else set()
+    sources.update(_purge_effect_source_options(conn))
+    return tuple(sorted(sources))
+
+
+def _purge_effect_source_options(conn: sqlite3.Connection) -> tuple[str, ...]:
+    from penpal.store.native_graph_forget_v46 import source_options
+
+    return source_options(conn)
+
+
+def _purge_additional_effect(conn: sqlite3.Connection, selector: PurgeSelector) -> PurgeEffect:
+    """Dormant graph effect; no schema installation or source capture here."""
+    from penpal.store.native_graph_forget_v46 import installed, plan_forget, apply_forget
+
+    if not installed(conn):
+        return PurgeEffect()
+    plan = plan_forget(conn, source=selector.source)
+
+    def apply(owned):
+        if owned is not conn or not owned.in_transaction:
+            raise RuntimeError("Graph forget must share the confirmed purge transaction")
+        apply_forget(owned, plan)
+
+    return PurgeEffect(tuple(sorted(plan.counts().items())), plan.revision, apply)
+
+
+def _purge_revision(conn, selector, counts, selected_memories, ev, doc, affected_relations, effect):
+    """Hash selected identities and material, one row at a time. No raw text persisted."""
+    h = hashlib.sha256()
+    def add(value):
+        payload = repr(value).encode("utf-8", "backslashreplace")
+        h.update(len(payload).to_bytes(8, "big"))
+        h.update(payload)
+
+    def add_scalar(value):
+        # SQLite returns one row at a time. Avoid copying an entire large
+        # row into repr; hash strings in fixed chunks, BLOBs without copies.
+        if isinstance(value, str):
+            h.update(b"s" + len(value).to_bytes(8, "big"))
+            for i in range(0, len(value), 65536):
+                h.update(value[i:i + 65536].encode("utf-8", "surrogatepass"))
+        elif isinstance(value, bytes):
+            h.update(b"b" + len(value).to_bytes(8, "big"))
+            h.update(value)
+        else:
+            h.update(b"v")
+            add(value)
+
+    add(("purge-v1", selector, tuple(sorted(counts.items())), effect.revision))
+    add(tuple(tuple(row) for row in conn.execute("PRAGMA database_list")))
+    queries = (
+        ("raw_events", "SELECT * FROM raw_events WHERE id IN (SELECT id FROM purge_event_ids) ORDER BY id", ()),
+        ("evidence", "SELECT * FROM evidence WHERE id IN (SELECT id FROM purge_evidence_ids) ORDER BY id", ()),
+        ("memories", "SELECT * FROM memories WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id",
+         (json.dumps(selected_memories),)),
+        ("mcp_returned_results", f"SELECT * FROM mcp_returned_results WHERE {ev} ORDER BY client_id,event_id", ()),
+        ("mcp_feedback", f"SELECT * FROM mcp_feedback WHERE {ev} ORDER BY id", ()),
+        ("search_docs", f"SELECT * FROM search_docs WHERE {doc} ORDER BY id", ()),
+        ("sessions", "SELECT * FROM sessions WHERE id IN (SELECT id FROM purge_session_ids UNION SELECT id FROM purge_partial_session_ids) ORDER BY id", ()),
+        ("session_survivors", "SELECT * FROM raw_events WHERE session_id IN (SELECT id FROM purge_partial_session_ids) AND id NOT IN (SELECT id FROM purge_event_ids) ORDER BY id", ()),
+        ("judgment_assets", f"SELECT * FROM judgment_assets WHERE {ev} ORDER BY id", ()),
+        ("native_relation_partition", f"SELECT * FROM native_relation_partition WHERE partition_id IN ({affected_relations}) ORDER BY partition_id", ()),
+        ("native_relation_member", f"SELECT * FROM native_relation_member WHERE partition_id IN ({affected_relations}) ORDER BY partition_id,evidence_id", ()),
+        ("native_relation_edge", f"SELECT * FROM native_relation_edge WHERE partition_id IN ({affected_relations}) ORDER BY partition_id,child_id", ()),
+        ("event_time_projection", "SELECT * FROM event_time_projection WHERE id IN (SELECT id FROM purge_event_ids) ORDER BY id", ()),
+        ("event_time_pending", "SELECT * FROM event_time_pending WHERE id IN (SELECT id FROM purge_event_ids) ORDER BY id", ()),
+    )
+    for name, sql, params in queries:
+        add(name)
+        for row in conn.execute(sql, params):
+            h.update(len(row).to_bytes(8, "big"))
+            for value in row:
+                add_scalar(value)
+    return h.hexdigest()
+
+
+def preview_purge_rows(selector: PurgeSelector) -> PurgePlan:
+    return _purge_rows(selector, dry_run=True, make_plan=True)
+
+
+def commit_purge_rows(plan: PurgePlan) -> dict[str, int]:
+    return _purge_rows(plan.selector, expected=plan)
 
 
 def purge_raw_events(
@@ -205,23 +340,18 @@ def purge_raw_events(
     *,
     dry_run: bool = False,
 ) -> dict[str, int]:
-    """Delete the raw_events matching the selector AND everything derived from them, in one transaction.
+    """Internal cascade API. Owner-facing CLI/HUD must use preview/commit.
 
-    Selector: time range (ts_start, inclusive), app_name (exact, case-insensitive), source (exact).
-    At least one must be given; an empty selector is refused rather than meaning "everything".
-    Returns per-table row counts. dry_run=True counts and rolls back.
-
-    Derived data handled:
-      * raw_events_fts        kept in sync by the raw_events AFTER DELETE trigger (verified in tests)
-      * evidence              rows whose event_id is deleted (explicit: FK cascade is not enabled on the
-                              app connection)
-      * mcp_returned_results  rows for a deleted event or evidence id
-      * mcp_feedback          rows for a deleted event or evidence id (their note / query text goes too)
-      * search_docs           clipboard / manual docs whose ref_id is a deleted event id
-      * sessions              sessions whose events were all deleted are removed; a session that keeps
-                              other events is rebuilt from what is left (count, title) and its summary
-                              cleared, so no deleted text survives in it
+    Existing callers retain dict counts. This function must own its transaction,
+    and no longer silently commits unrelated pending writes.
     """
+    return _purge_rows(PurgeSelector(since, until, app_name, source), dry_run=dry_run)
+
+
+def _purge_rows(selector: PurgeSelector, *, dry_run=False, make_plan=False,
+                expected: PurgePlan | None = None):
+    """Plan and validate selection, then cascade in one owned BEGIN IMMEDIATE."""
+    since, until, app_name, source = selector.since, selector.until, selector.app_name, selector.source
     clauses, params = [], []
     if since:
         clauses.append("ts_start >= ?")
@@ -240,13 +370,18 @@ def purge_raw_events(
 
     conn = get_conn()
     if conn.in_transaction:
-        conn.commit()
+        raise PurgeTransactionBusy("Purge cannot commit caller-owned writes")
     # Temp tables are created outside the transaction: a dry-run ROLLBACK would otherwise drop them.
     conn.execute("CREATE TEMP TABLE IF NOT EXISTS purge_event_ids (id INTEGER PRIMARY KEY)")
     conn.execute("CREATE TEMP TABLE IF NOT EXISTS purge_evidence_ids (id INTEGER PRIMARY KEY)")
     conn.execute("CREATE TEMP TABLE IF NOT EXISTS purge_session_ids (id TEXT PRIMARY KEY)")
     conn.execute("CREATE TEMP TABLE IF NOT EXISTS purge_partial_session_ids (id TEXT PRIMARY KEY)")
-    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError as exc:
+        if "locked" in str(exc).lower() or "busy" in str(exc).lower():
+            raise PurgeTransactionBusy("Purge could not acquire writer transaction") from exc
+        raise
     try:
         conn.execute("DELETE FROM purge_event_ids")
         conn.execute("DELETE FROM purge_evidence_ids")
@@ -293,9 +428,49 @@ def purge_raw_events(
         }
         counts = {name: conn.execute(count_sql).fetchone()[0] for name, (count_sql, _) in targets.items()}
         counts["memories"] = len(selected_memories)
-        if dry_run:
+        counts["judgment_assets"] = conn.execute(
+            f"SELECT COUNT(*) FROM judgment_assets WHERE {ev}"
+        ).fetchone()[0]
+        counts["sessions_rebuilt"] = conn.execute(
+            "SELECT COUNT(*) FROM sessions WHERE id IN (SELECT id FROM purge_partial_session_ids)"
+        ).fetchone()[0]
+        for table in ("event_time_projection", "event_time_pending"):
+            counts[table] = conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE id IN (SELECT id FROM purge_event_ids)"
+            ).fetchone()[0]
+        # Scope is the whole affected proof, not just selected members. Report
+        # exactly what the mutation triggers will remove, including dry-runs.
+        affected_relations = ("SELECT partition_id FROM native_relation_member "
+                              "WHERE event_id IN (SELECT id FROM purge_event_ids) UNION "
+                              "SELECT partition_id FROM native_relation_member "
+                              "WHERE evidence_id IN (SELECT id FROM purge_evidence_ids)")
+        for relation_table in ("native_relation_partition", "native_relation_member", "native_relation_edge"):
+            counts[relation_table] = conn.execute(
+                f"SELECT COUNT(*) FROM {relation_table} WHERE partition_id IN ({affected_relations})"
+            ).fetchone()[0]
+        effect = _purge_additional_effect(conn, selector)
+        extra = dict(effect.counts)
+        if len(extra) > 64 or not isinstance(effect.revision, str) or len(effect.revision) > 256:
+            raise RuntimeError("Unbounded additional purge effect")
+        if extra.keys() & counts.keys() or len(extra) != len(effect.counts) or any(
+            type(n) is not int or n < 0 for n in extra.values()
+        ):
+            raise RuntimeError("Invalid additional purge effect counts")
+        if bool(any(extra.values())) != (effect.apply is not None) or (effect.apply and not effect.revision):
+            raise RuntimeError("Additional purge effects require revision and apply operation")
+        counts.update(extra)
+        if make_plan or expected is not None:
+            current = PurgePlan(
+                selector, tuple(sorted(counts.items())),
+                _purge_revision(conn, selector, counts, selected_memories, ev, doc, affected_relations, effect),
+            )
+            if expected is not None and current != expected:
+                raise PurgeStale("Purge selection changed; preview again")
+        if dry_run or not any(counts.values()):
             conn.execute("ROLLBACK")
-            return counts
+            return current if make_plan else counts
+        if effect.apply is not None:
+            effect.apply(conn)
 
         memories.delete_ids(conn, selected_memories)
         # Children first. raw_events last: its AFTER DELETE trigger removes the FTS rows.
@@ -463,8 +638,9 @@ def set_state(key: str, value: str):
     conn.commit()
 
 
-def get_state(key: str) -> Optional[str]:
-    conn = get_conn()
+def get_state(key: str, *, conn: Optional[sqlite3.Connection] = None) -> Optional[str]:
+    if conn is None:
+        conn = get_conn()
     row = conn.execute("SELECT value FROM app_state WHERE key=?", (key,)).fetchone()
     return row[0] if row else None
 

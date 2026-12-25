@@ -244,16 +244,20 @@ def test_cli_grant_rotate_revoke_audit(home) -> None:
 
 
 # ── migration ────────────────────────────────────────────────────────────────────────────────
-def test_v22_migration_backfills_whitelist_from_active_grants(tmp_path) -> None:
+def test_v22_migration_backfills_whitelist_from_active_grants(tmp_path, monkeypatch) -> None:
+    from migration_helpers import create_schema_through
     from penpal.store import migrations
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(tmp_path)
 
     conn = sqlite3.connect(tmp_path / "m.db")
     conn.row_factory = sqlite3.Row
-    run_migrations(conn)
-    conn.execute("DROP TABLE client_whitelist")
-    conn.execute("DROP TABLE mcp_audit")
-    conn.execute("DELETE FROM _schema_version")
-    conn.execute("INSERT INTO _schema_version(version, applied_at) VALUES (21, 'x')")
+    create_schema_through(conn, 21, monkeypatch)
+    assert conn.execute("SELECT name FROM sqlite_master WHERE name IN ('client_whitelist','mcp_audit')").fetchall() == []
+    assert "provenance_observation_json" not in {r[1] for r in conn.execute("PRAGMA table_info(raw_events)")}
     conn.execute("INSERT INTO access_grants(client_id, token_hash, created_at) VALUES ('live','h1','2026-01-01')")
     conn.execute("INSERT INTO access_grants(client_id, token_hash, created_at, revoked_at) VALUES ('dead','h2','2026-01-01','2026-01-02')")
     conn.commit()

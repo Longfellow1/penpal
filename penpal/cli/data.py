@@ -49,24 +49,38 @@ def purge(today, last_hours, app, source, dry_run, confirm):
     cfg = get_config()
     require_db(cfg)
 
-    from penpal.services.purge import pending_backup_count, purge_selector, run_purge
+    from penpal.services.purge import PurgeStale, PurgeTransactionBusy, commit_purge, preview_purge, purge_selector
 
     selector = purge_selector(today=today, last_hours=last_hours, app=app, source=source)
     if selector is None:
         err_console.print("[red]Specify --today, --last-hours, --app or --source[/red]")
         sys.exit(1)
 
-    counts = run_purge(selector, dry_run=True)
+    try:
+        preview = preview_purge(selector)
+    except PurgeTransactionBusy as exc:
+        raise click.ClickException(str(exc)) from exc
+    counts = dict(preview.counts)
     console.print("Would delete:" if dry_run else "Will delete:")
     for name, n in counts.items():
         console.print(f"  {name}: {n}")
+    if preview.has_effect and counts["raw_events"] == 0:
+        console.print(T("仅有派生数据或失效操作，无原始记录。", "Derived data or invalidation only; no raw records."))
+    if any(n for k, n in counts.items() if k.startswith(("native_relation_", "native_graph_"))):
+        console.print(T("受影响的结构化关系按完整分区清理，可能涉及保留记录。",
+                        "Affected structural relationships are removed by whole partition; retained records may be involved."))
+    if counts.get("native_graph_forget_fence", 0):
+        console.print(T("图谱失效是独立操作，不是删除的行数。", "Graph invalidation is an action, not a deleted row count."))
+    if source == "memmy" and counts["memories"]:
+        console.print(T("全部 Memmy 记忆不按应用或时间细分。", "All Memmy memories, regardless of app or time."))
+    if preview.has_effect and preview.backup_count:
+        console.print(T("全部 {count} 份升级备份也将删除。", "All {count} pre-migration backups will also be deleted.").format(count=preview.backup_count))
     if dry_run:
         console.print("[yellow]Dry run: nothing deleted.[/yellow]")
         return
-    if counts["raw_events"] == 0 and counts["memories"] == 0:
+    if not preview.has_effect:
         console.print("[yellow]No data found to delete.[/yellow]")
         return
-
     if not confirm:
         msg = f"Delete {counts['raw_events']} events and {counts['memories']} memories"
         if app:
@@ -74,7 +88,7 @@ def purge(today, last_hours, app, source, dry_run, confirm):
         if source:
             msg += f" from source {source}"
         msg += " and their derived data?"
-        backups = pending_backup_count()
+        backups = preview.backup_count
         if backups:
             msg += " " + T(
                 "（同时会删除全部 {count} 份升级备份：备份是整库快照，含这些数据。）",
@@ -84,22 +98,31 @@ def purge(today, last_hours, app, source, dry_run, confirm):
             console.print("[yellow]Cancelled.[/yellow]")
             return
 
-    removed_backups = pending_backup_count()
-    counts = run_purge(selector)
+    try:
+        result = commit_purge(preview)
+    except (PurgeStale, PurgeTransactionBusy) as exc:
+        raise click.ClickException(T("删除范围已变化或数据库正忙；未删除，请重新预览确认。",
+                                     "Selection changed or database busy; nothing deleted. Preview and confirm again.")) from exc
+    counts = dict(result.counts)
     console.print("[green]Deleted:[/green]")
     for name, n in counts.items():
         console.print(f"  {name}: {n}")
     console.print(
         T("已删除 {count} 份升级备份。", "Deleted {count} pre-migration backup(s).").format(
-            count=removed_backups
+            count=result.backups_removed
         ),
         soft_wrap=True,
     )
-    console.print(
-        T("备份是删除前的整库快照，仍含已删数据，已一并清除。",
-          "Backups are full-DB snapshots that can still hold deleted data; removed too."),
-        soft_wrap=True,
-    )
+    if result.backup_cleanup_complete:
+        console.print(
+            T("备份是删除前的整库快照，仍含已删数据，已一并清除。",
+              "Backups are full-DB snapshots that can still hold deleted data; removed too."),
+            soft_wrap=True,
+        )
+    else:
+        err_console.print(T("数据库删除成功，但升级备份未全部清除，请检查。",
+                            "Database deletion succeeded, but backup cleanup is incomplete; check backups."))
+        raise click.ClickException("Backup cleanup incomplete")
     if source:
         console.print(T("提示：这只删除 Penpal 里的副本，原始文件不受影响；若不想再导入，请用 `penpal source disable` 停用该来源。",
                         "Note: only Penpal's copy is deleted, the original file is untouched; to stop re-importing it, disable the source."))

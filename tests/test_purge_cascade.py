@@ -144,6 +144,13 @@ def test_app_delete_removes_raw_text_fts_evidence_ledgers_docs_and_sessions(seed
         "search_docs": 2,  # manual doc + clipboard doc for Notes
         "sessions": 1,  # sess-notes only; sess-mixed still has a Cursor event
         "memories": 0,
+        "judgment_assets": 0,
+        "native_relation_partition": 0,
+        "native_relation_member": 0,
+        "native_relation_edge": 0,
+        "sessions_rebuilt": 1,
+        "event_time_projection": 0,
+        "event_time_pending": 0,
     }
     for term in ("zebracorn", "zebraclip", "zebramanual", "zebrawindow"):
         assert _raw_text(term) == 0, term
@@ -423,3 +430,119 @@ def test_cli_prompt_warns_that_backups_go_too(cli_db, backups):
     assert any(word in result.output for word in ("升级备份", "pre-migration backup")), result.output
     snapshots, _decoy = backups
     assert all(p.exists() for p in snapshots)
+
+
+def test_confirmed_purge_rejects_same_count_replacement_and_raw_content_change(seeded):
+    from penpal.services.purge import PurgeSelector, PurgeStale, preview_purge, commit_purge
+    c = get_conn()
+    first = insert_raw_event(RawEvent(source="fixture", event_type="fixture", ts_start=T1, app_name="ReplaceMe", content_text="one"))
+    selector = PurgeSelector(app_name="ReplaceMe")
+    before = preview_purge(selector)
+    c.execute("DELETE FROM raw_events WHERE id=?", (first,))
+    c.commit()
+    second = insert_raw_event(RawEvent(source="fixture", event_type="fixture", ts_start=T2, app_name="ReplaceMe", content_text="two"))
+    assert first != second and preview_purge(selector).counts == before.counts
+    with pytest.raises(PurgeStale):
+        commit_purge(before)
+    assert _count("SELECT COUNT(*) FROM raw_events WHERE id=?", (second,)) == 1
+    fresh = preview_purge(selector)
+    c.execute("UPDATE raw_events SET content_text='three' WHERE id=?", (second,))
+    c.commit()
+    with pytest.raises(PurgeStale):
+        commit_purge(fresh)
+    assert _raw_text("three") == 1
+    final = preview_purge(selector)
+    assert dict(commit_purge(final).counts)["raw_events"] == 1
+
+
+def test_revision_rejects_selected_evidence_change_and_preserves_other_scope(seeded):
+    from penpal.services.purge import PurgeSelector, PurgeStale, preview_purge, commit_purge
+    c = get_conn()
+    selector = PurgeSelector(app_name="Notes")
+    before = preview_purge(selector)
+    c.execute("UPDATE evidence SET locator='fixture-new-locator' WHERE id=?", (seeded["evidence_notes"],))
+    c.commit()
+    with pytest.raises(PurgeStale):
+        commit_purge(before)
+    fresh = preview_purge(selector)
+    insert_raw_event(RawEvent(source="fixture", event_type="fixture", ts_start=T1, app_name="Unrelated", content_text="keep"))
+    assert dict(commit_purge(fresh).counts)["raw_events"] == 5
+    assert _raw_text("keep") == 1
+
+
+def test_purge_refuses_caller_owned_transaction_without_commit(seeded):
+    from penpal.services.purge import PurgeSelector, PurgeTransactionBusy, preview_purge, commit_purge
+    c = get_conn()
+    preview = preview_purge(PurgeSelector(app_name="Notes"))
+    c.execute("INSERT INTO app_state(key,value,updated_at) VALUES('fixture_pending','pending',?)", (T1,))
+    with pytest.raises(PurgeTransactionBusy):
+        commit_purge(preview)
+    with pytest.raises(PurgeTransactionBusy):
+        purge_raw_events(app_name="Notes")
+    assert c.in_transaction and _count("SELECT COUNT(*) FROM app_state WHERE key='fixture_pending'") == 1
+    c.rollback()
+    assert _count("SELECT COUNT(*) FROM app_state WHERE key='fixture_pending'") == 0
+    assert _raw_text("zebracorn") == 1
+
+
+def test_additional_purge_effect_revision_and_atomic_rollback(seeded, monkeypatch):
+    from penpal.store import repository
+    from penpal.services.purge import PurgeSelector, PurgeStale, preview_purge, commit_purge
+    generation = ["v1"]
+    actions = []
+    def plan(conn, selector):
+        assert conn.in_transaction
+        def apply(owned):
+            assert owned is conn and owned.in_transaction
+            owned.execute("INSERT INTO app_state(key,value,updated_at) VALUES('fixture_fence','done',?)", (T1,))
+            actions.append(selector)
+        return repository.PurgeEffect((("future_fence", 1),), generation[0], apply)
+    monkeypatch.setattr(repository, "_purge_additional_effect", plan)
+    selector = PurgeSelector(app_name="Absent")
+    before = preview_purge(selector)
+    assert dict(before.counts)["raw_events"] == 0 and before.has_effect and not actions
+    generation[0] = "v2"
+    with pytest.raises(PurgeStale):
+        commit_purge(before)
+    assert not actions and _count("SELECT COUNT(*) FROM app_state WHERE key='fixture_fence'") == 0
+    result = commit_purge(preview_purge(selector))
+    assert dict(result.counts)["future_fence"] == 1 and actions == [selector]
+    assert _count("SELECT COUNT(*) FROM app_state WHERE key='fixture_fence'") == 1
+
+    def fail_plan(conn, selector):
+        def fail(owned):
+            owned.execute("UPDATE app_state SET value='uncommitted' WHERE key='fixture_fence'")
+            raise RuntimeError("fixture failure")
+        return repository.PurgeEffect((("future_fence", 1),), "v3", fail)
+    monkeypatch.setattr(repository, "_purge_additional_effect", fail_plan)
+    with pytest.raises(RuntimeError, match="fixture failure"):
+        commit_purge(preview_purge(PurgeSelector(app_name="Notes")))
+    assert get_conn().execute("SELECT value FROM app_state WHERE key='fixture_fence'").fetchone()[0] == "done"
+    assert _raw_text("zebracorn") == 1
+
+
+def test_cli_stale_confirmation_deletes_nothing(cli_db, monkeypatch):
+    def confirm(*args, **kwargs):
+        c = get_conn()
+        c.execute("UPDATE raw_events SET content_text='stale fixture' WHERE id=?", (cli_db["notes_kb"],))
+        c.commit()
+        return True
+    monkeypatch.setattr(cli_module.click, "confirm", confirm)
+    result = CliRunner().invoke(cli_module.main, ["purge", "--app", "Notes"])
+    assert result.exit_code != 0
+    assert "nothing deleted" in result.output or "未删除" in result.output
+    assert _raw_text("stale fixture") == 1
+
+
+def test_cli_reports_actual_partial_backup_cleanup(cli_db, backups, monkeypatch):
+    from penpal.services import purge
+    snapshots, _ = backups
+    def prune(path=None):
+        snapshots[0].unlink()
+        raise PermissionError("fixture")
+    monkeypatch.setattr(purge, "purge_backups", prune)
+    result = CliRunner().invoke(cli_module.main, ["purge", "--app", "Notes", "--confirm"])
+    assert result.exit_code != 0 and _backup_notice(1) in result.output
+    assert _backup_reason() not in result.output
+    assert not snapshots[0].exists() and snapshots[1].exists()
+    assert _raw_text("zebracorn") == 0

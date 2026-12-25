@@ -296,6 +296,12 @@ def collect_snapshot(cfg, *, now: Optional[datetime] = None) -> Snapshot:
     last_write = max((a["last"] for a in by_source.values() if a.get("last")), default=None)
     ai_today = sum(1 for r in audit_rows if r.allowed and r.ts >= day_start)
 
+    from penpal.services.purge import derived_purge_sources
+
+    delete_sources = {n: a["total"] for n, a in by_source.items() if a["total"] > 0}
+    for name in _safe("derived purge selectors", derived_purge_sources, ()):
+        delete_sources.setdefault(name, 0)
+
     return Snapshot(
         now=now, paused=paused, language=str(getattr(cfg.app, "language", "auto") or "auto"),
         health=health, runtime_status=runtime_status,
@@ -306,6 +312,6 @@ def collect_snapshot(cfg, *, now: Optional[datetime] = None) -> Snapshot:
         keyboard_on=keyboard_capture_enabled(cfg.watchers.keyboard_chunk),
         chat_apps=chat_apps, exclusions=exclusions, total_records=total, db_bytes=db_bytes,
         disk_free_bytes=disk_free,
-        delete_sources=tuple((n, a["total"]) for n, a in sorted(by_source.items()) if a["total"] > 0),
+        delete_sources=tuple(sorted(delete_sources.items())),
         delete_apps=tuple(_safe("apps", lambda: activity.top_apps(5), [])),
     )

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -14,8 +15,10 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def ensure_source(source_type: str, locator: str, *, conn: Optional[sqlite3.Connection] = None, commit: bool = True) -> int:
-    """Return the source ID; optional caller-owned transaction."""
+def ensure_source(
+    source_type: str, locator: str, *, conn: Optional[sqlite3.Connection] = None, commit: bool = True
+) -> int:
+    """Return/create the source ID; commit=False leaves the caller's transaction open."""
     if conn is None:
         conn = get_conn()
     conn.execute(
@@ -70,21 +73,29 @@ def record_sync_error(source_id: int, message: str) -> None:
     conn.commit()
 
 
+@dataclass(frozen=True)
+class EvidenceWriteResult:
+    inserted_id: int | None
+
+
 def add_evidence(
-    event_id: int,
-    locator: str,
-    offset_or_line: Optional[int],
-    content_hash: Optional[str],
-    *,
-    conn: Optional[sqlite3.Connection] = None,
-    commit: bool = True,
+    event_id: int, locator: str, offset_or_line: Optional[int], content_hash: Optional[str], *,
+    conn: Optional[sqlite3.Connection] = None, commit: bool = True,
 ) -> None:
+    """Legacy evidence write API; duplicate inserts remain idempotent."""
+    add_evidence_with_disposition(event_id, locator, offset_or_line, content_hash, conn=conn, commit=commit)
+
+
+def add_evidence_with_disposition(
+    event_id: int, locator: str, offset_or_line: Optional[int], content_hash: Optional[str], *,
+    conn: Optional[sqlite3.Connection] = None, commit: bool = True,
+) -> EvidenceWriteResult:
     """Idempotent: one evidence row per (event, locator). An "unresolvable://" locator (knowledgec,
     approved_sqlite: no openable original) is stored with available=0."""
     if conn is None:
         conn = get_conn()
     available = 0 if is_unresolvable_locator(locator) else 1
-    conn.execute(
+    cursor = conn.execute(
         """INSERT INTO evidence(event_id, locator, offset_or_line, content_hash, available, created_at)
            SELECT ?,?,?,?,?,?
            WHERE NOT EXISTS (SELECT 1 FROM evidence WHERE event_id = ? AND locator = ?)""",
@@ -92,3 +103,4 @@ def add_evidence(
     )
     if commit:
         conn.commit()
+    return EvidenceWriteResult(cursor.lastrowid if cursor.rowcount > 0 else None)

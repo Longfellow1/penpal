@@ -15,13 +15,14 @@ from penpal.mcp.auth import Grant, check_access
 from penpal.foundation.desensitizer import mask_emails, redact_documents, redact_personal, redact_secrets
 from penpal.search.engine import (
     EventStatsScopeChanged, EventStatsTimeLimit, MAX_CONTEXT_TURNS, TIMELINE_DEFAULT_LIMIT, TIMELINE_MAX_LIMIT, keyword_in_scope, normalize_keywords,
-    parse_time_bound, scoped_event_texts, scoped_evidence, search_events, session_neighbours, source_coverage, timeline_events,
+    parse_time_bound, preview_context_evidence, scoped_event_texts, scoped_evidence, search_events, session_neighbours, source_coverage, timeline_events,
 )
 from penpal.foundation.sqlite_rules import is_blocked_sqlite
 from penpal.sources.cleaning.path_filter import is_excluded_path
 from penpal.sources.registry import get_source, unavailable_sources
 from penpal.store import feedback
 from penpal.store.db import database_authority_stamp, get_conn
+from penpal.store.provenance import CHANNELS, ROLES, view as provenance_view
 from penpal.utils.paths import DatabasePathConflict
 from penpal.store.capture_events import CAPTURE_SEARCHABLE_EVENT_TYPES, is_penpal_locator
 from penpal.store.evidence import (
@@ -672,9 +673,11 @@ def _get_evidence_authorized(token, evidence_id, full, context_turns, *, client,
     return payload
 
 
-def _publish_evidence(token, client, grant, selected, *, persist_availability=True) -> str:
+def _publish_evidence(token, client, grant, selected, *, persist_availability=True, preview_conn=None) -> str:
     """Authorize this exact payload in one snapshot, after external reads/redaction."""
-    conn = get_conn()
+    if preview_conn is not None and (persist_availability or "preview_context" not in selected):
+        return "not_found"
+    conn = preview_conn if preview_conn is not None else get_conn()
     database_authority_stamp(conn, expected=selected["stamp"])
     if conn is not selected.get("conn") or conn.in_transaction:
         return "not_found"
@@ -686,7 +689,8 @@ def _publish_evidence(token, client, grant, selected, *, persist_availability=Tr
         try:
             if check_access(token, client, "read", conn=conn).grant != grant:
                 return "denied"
-            fresh = scoped_evidence(initial["evidence_id"], **scope)
+            fresh = (scoped_evidence(initial["evidence_id"], **scope, preview=True)
+                     if preview_conn is not None else scoped_evidence(initial["evidence_id"], **scope))
             if fresh != initial:
                 return "not_found"
             if selected.get("turns") and initial["session_id"]:
@@ -694,6 +698,9 @@ def _publish_evidence(token, client, grant, selected, *, persist_availability=Tr
                                                 source=initial["source"], occurred_at=initial["occurred_at"],
                                                 turns=selected["turns"], **scope)
                 if neighbours != selected["neighbours"]:
+                    return "not_found"
+            if preview_conn is not None:
+                if _read_preview_context(selected, scope) != selected["preview_context"]:
                     return "not_found"
             if persist_availability and selected["available"] != bool(initial["stored_available"]):
                 conn.execute("UPDATE evidence SET available = ? WHERE id = ?",
@@ -744,6 +751,7 @@ def _get_evidence(grant: Grant, evidence_id: Any, full: Any = False, context_tur
         "excerpt": " ".join((row["excerpt_text"] or "").split())[:EXCERPT_CHARS],
         "available": available,
         "captured_state": "present" if (row["excerpt_text"] or "").strip() else "empty",
+        "provenance": provenance_view(row["provenance_observation_json"]),
         "original_state": "unknown",
         "locator": None,
     }
@@ -800,6 +808,143 @@ def _get_evidence(grant: Grant, evidence_id: Any, full: Any = False, context_tur
     if original is not None:
         evidence["original"] = original
     return {"status": "ok", "evidence": evidence}
+
+
+TOOL_GET_EVENT_PREVIEW = "get_event_evidence_preview"
+_PREVIEW_SECONDS = 2.0
+_PREVIEW_VM_OPS = 2_000_000
+_PREVIEW_PROGRESS_CHUNK = 1_000
+
+
+def _preview_budget_error():
+    return {"status": "error", "reason_code": "PREVIEW_BUDGET", "message": "Preview exceeded its bounded execution budget."}
+
+
+def _read_preview_context(selected, scope):
+    return preview_context_evidence(selected["row"], turns=selected["preview_turns"], **scope)
+
+
+def _preview_record(row):
+    # Captured text only. No live file probe or claim about original identity/access.
+    captured = " ".join((row["excerpt_text"] or "").split())
+    # Redact the bounded captured text BEFORE clipping the displayed preview.
+    return {
+        "evidence_id": f"evd_{row['evidence_id']}",
+        "source": str(row["source"])[:100],
+        "occurred_at": str(row["occurred_at"])[:80],
+        "captured_state": "oversized" if row.get("oversized") else ("present" if captured else "empty"),
+        "excerpt": "" if row.get("oversized") else captured,
+        "original_state": "captured_only" if (isinstance(row["locator"], str) and
+        (is_penpal_locator(row["locator"]) or is_unresolvable_locator(row["locator"]))) else "unknown",
+    }
+
+
+def get_event_evidence_preview(token, evidence_id, context_turns=2, max_chars=6000, *, client=None):
+    """Internal evidence navigator. Bounded read-only snapshot; not event membership or outcome proof.
+
+    No public MCP registration. Resource errors return a uniform body; this does not promise
+    timing invariance with arbitrarily large hidden corpora. Actual session identity is required
+    for candidate navigation. Already superseded anchor evidence is historical, not current truth.
+    """
+    deadline = monotonic() + _PREVIEW_SECONDS
+    remaining = _PREVIEW_VM_OPS
+    exhausted = False
+
+    def expired():
+        return exhausted or monotonic() >= deadline
+
+    def progress():
+        nonlocal remaining, exhausted
+        remaining -= _PREVIEW_PROGRESS_CHUNK
+        exhausted = remaining <= 0 or monotonic() >= deadline
+        return int(exhausted)
+
+    conn = None
+    try:
+        stamp = database_authority_stamp()
+        # Dedicated read-only handle; never install a progress handler on shared writer/audit.
+        conn = sqlite3.connect(stamp[0].resolve().as_uri() + "?mode=ro", uri=True, timeout=0.1)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        conn.set_progress_handler(progress, _PREVIEW_PROGRESS_CHUNK)
+        database_authority_stamp(conn, expected=stamp)
+        policy = _publication_policy_stamp()
+        conn.execute("BEGIN")
+        try:
+            decision = check_access(token, client, "read", conn=conn)
+            grant = decision.grant
+            if grant is None:
+                conn.rollback()
+                audit.record(client=decision.client, tool=TOOL_GET_EVENT_PREVIEW, allowed=False,
+                             reason_code=decision.reason, scope=decision.scope)
+                return permission_denied()
+            if (type(context_turns) is not int or not 0 <= context_turns <= 4
+                    or type(max_chars) is not int or not 1024 <= max_chars <= 6000
+                    or not isinstance(evidence_id, str)):
+                return {"status": "invalid_argument", "message": "Invalid preview bounds or evidence id."}
+            numeric = _parse_evidence_id(evidence_id)
+            if numeric is None:
+                return dict(EVIDENCE_NOT_FOUND)
+            scope = dict(sources=_scope_sources(grant, None), buckets=list(grant.buckets),
+                         event_type=SEARCHABLE_EVENT_TYPES, conn=conn)
+            row = scoped_evidence(numeric, **scope, preview=True)
+            if row is None:
+                return dict(EVIDENCE_NOT_FOUND)
+            selected = dict(stamp=stamp, conn=conn, row=row, preview_turns=context_turns)
+            selected["preview_context"] = _read_preview_context(selected, scope)
+        finally:
+            conn.rollback()
+        if expired():
+            return _preview_budget_error()
+        payload = _redact_payload({
+            "status": "ok",
+            "anchor": _preview_record(row),
+            "context_candidates": [_preview_record(r) for r in selected["preview_context"]],
+            "context_semantics": "same stored source/session/file; not verified relationships or task members",
+            "event_membership": "unknown",
+            "truncated": False,
+            "next_cursor": None,
+            "continuation": "get_evidence or get_timeline",
+            "content_notice": CONTENT_NOTICE,
+        })
+        if payload.get("status") != "ok":
+            return payload
+        for item in [payload["anchor"], *payload["context_candidates"]]:
+            if len(item["excerpt"]) > EXCERPT_CHARS:
+                item["excerpt"] = item["excerpt"][:EXCERPT_CHARS]
+                payload["truncated"] = True
+        def size():
+            return len(json.dumps(payload, ensure_ascii=False))
+        while size() > max_chars and payload["context_candidates"]:
+            payload["context_candidates"].pop()
+            payload["truncated"] = True
+        if size() > max_chars:
+            payload["anchor"]["excerpt"] = ""
+            payload["truncated"] = True
+        if size() > max_chars or expired():
+            return _preview_budget_error()
+        audit.record(client=decision.client, tool=TOOL_GET_EVENT_PREVIEW, allowed=True,
+                     reason_code="preview", scope=decision.scope, result_count=len(payload["context_candidates"]) + 1)
+        if expired():
+            return _late_publication_denial(decision, TOOL_GET_EVENT_PREVIEW, _preview_budget_error())
+        verified = _publish_evidence(token, client, grant, selected, persist_availability=False, preview_conn=conn)
+        if expired():
+            return _late_publication_denial(decision, TOOL_GET_EVENT_PREVIEW, _preview_budget_error())
+        if verified == "denied":
+            return _late_publication_denial(decision, TOOL_GET_EVENT_PREVIEW, permission_denied())
+        if verified != "ok":
+            return _late_publication_denial(decision, TOOL_GET_EVENT_PREVIEW, dict(EVIDENCE_NOT_FOUND))
+        if _publication_policy_stamp() != policy:
+            return _late_publication_denial(decision, TOOL_GET_EVENT_PREVIEW, redaction_failed())
+        database_authority_stamp(expected=stamp)
+        return payload
+    except DatabasePathConflict:
+        return permission_denied()
+    except sqlite3.Error:
+        return _preview_budget_error() if expired() else dict(EVIDENCE_NOT_FOUND)
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def _judgment_projection_hash(row, visible_text: str) -> str:
@@ -915,7 +1060,7 @@ EVENT_STATS_ROW_CAP = 20_000
 EVENT_STATS_CHAR_CAP = 4_000_000
 EVENT_STATS_ROW_BYTE_CAP = 256_000
 EVENT_STATS_TIMEOUT_SECONDS = 2.0
-EVENT_STATS_GROUPS = ("source", "event_type", "day", "length")
+EVENT_STATS_GROUPS = ("source", "event_type", "day", "length", "observation_channel", "source_declared_role")
 _EVENT_STATS_SCOPE = "searchable_stored_events_only"
 _EVENT_STATS_RANGE = {"status": "invalid_argument", "message": "start and end must be valid inclusive ISO bounds"}
 _EVENT_STATS_TOO_BROAD = {
@@ -928,19 +1073,24 @@ def _stats_group(row, group_by: str, chars: int) -> str:
         return "0" if chars == 0 else "1–99" if chars < 100 else "100–999" if chars < 1000 else "1000+"
     if group_by == "day":
         return row["ts_start"][:10]
+    if group_by in ("observation_channel", "source_declared_role"):
+        return provenance_view(row["provenance_observation_json"])[group_by]
     return _redact_text(row[group_by])
 
 
 def get_event_stats(token: Optional[str], start: Any, end: Any, group_by: Any = None,
-                    sources: Any = None, *, client: Optional[str] = None) -> dict[str, Any]:
+                    sources: Any = None, *, client: Optional[str] = None, observation_channels: Any = None,
+                    source_declared_roles: Any = None) -> dict[str, Any]:
     try:
         stamp = database_authority_stamp()
-        return _get_event_stats_authorized(token, start, end, group_by, sources, client=client, stamp=stamp)
+        return _get_event_stats_authorized(token, start, end, group_by, sources, client=client, stamp=stamp,
+                                           observation_channels=observation_channels, source_declared_roles=source_declared_roles)
     except DatabasePathConflict:
         return permission_denied()
 
 
-def _get_event_stats_authorized(token, start, end, group_by, sources, *, client, stamp):
+def _get_event_stats_authorized(token, start, end, group_by, sources, *, client, stamp,
+                                observation_channels=None, source_declared_roles=None):
     decision, denied = _gate(token, client, TOOL_GET_EVENT_STATS)
     if denied is not None:
         return denied
@@ -953,7 +1103,8 @@ def _get_event_stats_authorized(token, start, end, group_by, sources, *, client,
 
     payload = _get_event_stats(
         decision.grant, start, end, group_by, sources,
-        authorize_snapshot=authorize_snapshot,
+        authorize_snapshot=authorize_snapshot, observation_channels=observation_channels,
+        source_declared_roles=source_declared_roles,
     )
     # The final authorization read is the publication boundary for this tool:
     # no result from an older grant may cross it, even if the scan succeeded.
@@ -977,9 +1128,14 @@ def _get_event_stats_authorized(token, start, end, group_by, sources, *, client,
 
 
 def _get_event_stats(grant: Grant, start: Any, end: Any, group_by: Any, sources: Any, *,
-                     authorize_snapshot: Callable[[sqlite3.Connection], bool]) -> dict[str, Any]:
+                     authorize_snapshot: Callable[[sqlite3.Connection], bool],
+                     observation_channels: Any = None, source_declared_roles: Any = None) -> dict[str, Any]:
     if group_by is not None and (not isinstance(group_by, str) or group_by not in EVENT_STATS_GROUPS):
-        return {"status": "invalid_argument", "message": "group_by must be source, event_type, day or length"}
+        return {"status": "invalid_argument", "message": "group_by must be source, event_type, day, length, observation_channel or source_declared_role"}
+    for value, allowed in ((observation_channels, CHANNELS), (source_declared_roles, ROLES)):
+        if value is not None and not (isinstance(value, list) and len(value) <= len(allowed) + 1
+                                     and all(isinstance(item, str) and item in (*allowed, "unknown") for item in value)):
+            return {"status": "invalid_argument", "message": "Invalid observation channel or source-declared role filter."}
     if sources is not None and not (isinstance(sources, list) and len(sources) <= 100
                                     and all(isinstance(x, str) and 0 < len(x) <= 200 for x in sources)):
         return {"status": "invalid_argument", "message": "sources must be a list of at most 100 source names"}
@@ -993,7 +1149,7 @@ def _get_event_stats(grant: Grant, start: Any, end: Any, group_by: Any, sources:
     if since is None or until is None or since > until:
         return _EVENT_STATS_RANGE
     groups: dict[str, int] = {}
-    count = char_count = scanned_chars = 0
+    count = char_count = scanned_chars = scanned_rows = 0
     try:
         with closing(scoped_event_texts(
             since=since, until=until, sources=_scope_sources(grant, sources),
@@ -1006,8 +1162,15 @@ def _get_event_stats(grant: Grant, start: Any, end: Any, group_by: Any, sources:
                     return _EVENT_STATS_TOO_BROAD
                 text = row["content_text"] or ""
                 scanned_chars += len(text)
-                if count >= EVENT_STATS_ROW_CAP or scanned_chars > EVENT_STATS_CHAR_CAP:
+                if scanned_rows >= EVENT_STATS_ROW_CAP or scanned_chars > EVENT_STATS_CHAR_CAP:
                     return _EVENT_STATS_TOO_BROAD
+                scanned_rows += 1
+                if observation_channels is not None or source_declared_roles is not None:
+                    proof = provenance_view(row["provenance_observation_json"])
+                    if observation_channels is not None and proof["observation_channel"] not in observation_channels:
+                        continue
+                    if source_declared_roles is not None and proof["source_declared_role"] not in source_declared_roles:
+                        continue
                 try:
                     chars = len(_redact_text(text)) if text else 0
                     key = _stats_group(row, group_by, chars) if group_by is not None else None

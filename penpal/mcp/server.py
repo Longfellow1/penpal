@@ -84,10 +84,10 @@ def _default_client() -> Optional[str]:
     return get_env(CLIENT_ENV)
 
 
-def _result(payload: dict) -> CallToolResult:
+def _result(payload: dict, *, include_capture_health: bool = True) -> CallToolResult:
     # Headless failure visibility (D33): attach a short warning only when capture is broken. Never on
     # permission_denied (that answer must stay fixed text), and never allowed to break the tool call.
-    if payload.get("status") != "permission_denied":
+    if include_capture_health and payload.get("status") != "permission_denied":
         try:
             health = current_capture_health()
         except Exception:
@@ -140,6 +140,11 @@ _MEMORY_ITEM_SCHEMA = {
 def build_server(
     token_provider: Callable[[], Optional[str]] = _default_token,
     client_provider: Callable[[], Optional[str]] = _default_client,
+    *,
+    experimental_event_preview: bool = False,
+    experimental_judgment_assets: bool = False,
+    experimental_trace_rollup: bool = False,
+    projection_generations: dict | None = None,
 ) -> FastMCP:
     """Token and client id are read at call time and checked against the DB on every call, so a
     revoked / rotated token takes effect immediately. The client id comes from env PENPAL_CLIENT
@@ -200,6 +205,25 @@ def build_server(
         payload = tools.get_evidence(token_provider(), evidence_id, full, context_turns, client=client_provider())
         return _result(payload)
 
+    if experimental_event_preview:
+        @server.tool(description=(
+            "Experimental captured evidence navigator. Use an evd_ handle from an authorized search "
+            "to inspect bounded captured excerpts in the same stored source instance, session, file "
+            "and thread. The related context candidates are NOT verified event members, author "
+            "identity or outcomes. Missing context remains unknown; use get_evidence or get_timeline "
+            "for original evidence or continuation. Read-only; no original-file probing. An explicit "
+            "scoped context index is required for context expansion; without it returns anchor only."
+        ))
+        def get_event_evidence_preview(
+            evidence_id: Annotated[Any, Field(json_schema_extra={"type": "string", "description": "Authorized evd_ identifier."})],
+            context_turns: Annotated[Any, Field(json_schema_extra={"type": "integer", "minimum": 0, "maximum": 4})] = 2,
+            max_chars: Annotated[Any, Field(json_schema_extra={"type": "integer", "minimum": 1024, "maximum": 6000})] = 6000,
+        ) -> CallToolResult:
+            payload = tools.get_event_evidence_preview(token_provider(), evidence_id, context_turns, max_chars,
+                                                        client=client_provider())
+            # Preserve the explicit JSON payload cap and no extra global health context.
+            return _result(payload, include_capture_health=False)
+
     @server.tool(description=(
         "Validate a host-declared judgment, decision, metric, or counterexample draft against exactly one "
         "authorized captured evidence span. Read get_evidence(full=true) first for projection_sha256. "
@@ -219,6 +243,38 @@ def build_server(
         return _result(tools.validate_judgment_draft(
             token_provider(), evidence_id, kind, declared_payload, projection_sha256, start, end, quote,
             client=client_provider()))
+
+    if experimental_judgment_assets:
+        @server.tool(description="Explicitly save one host-declared judgment asset from an exact authorized projection. Requires read and write grant. Never confirms interpretation or identity; no automatic creation.")
+        def create_judgment_asset(
+            evidence_id: Annotated[Any, Field(json_schema_extra={"type": "string"})],
+            kind: Annotated[Any, Field(json_schema_extra={"type": "string", "enum": list(tools.JUDGMENT_TYPES)})],
+            declared_payload: Annotated[Any, Field(json_schema_extra={"type": "string", "maxLength": tools.JUDGMENT_PAYLOAD_MAX})],
+            projection_sha256: Annotated[Any, Field(json_schema_extra={"type": "string", "pattern": "^[0-9a-f]{64}$"})],
+            start: Annotated[Any, Field(json_schema_extra={"type": "integer", "minimum": 0})],
+            end: Annotated[Any, Field(json_schema_extra={"type": "integer", "minimum": 1})],
+            quote: Annotated[Any, Field(json_schema_extra={"type": "string", "maxLength": tools.JUDGMENT_QUOTE_MAX})],
+        ) -> CallToolResult:
+            from penpal.mcp.judgment_assets import create_judgment_asset as create_asset
+            return _result(create_asset(token_provider(), evidence_id, kind, declared_payload, projection_sha256,
+                                        start, end, quote, client=client_provider()), include_capture_health=False)
+
+        @server.tool(description="List this host's explicitly saved, unreviewed judgment assets with authorized evidence only. Filter by kind and asset creation time. Optional keywords are literal AND matches in the host-declared payload, not semantic truth; pass [] for unfiltered cursor paging. Exact source and source-instance/session filters are stored-context identity only. Repeat the same filters with next_cursor; an incomplete or empty typed page is not absence from raw history, use search_context for uncompiled traces. Defaults to last 30 days; at most 366 days and 10 assets.")
+        def list_judgment_assets(
+            kind: Annotated[Any, Field(json_schema_extra={"anyOf": [{"type": "string", "enum": list(tools.JUDGMENT_TYPES)}, {"type": "null"}]})] = None,
+            start: Annotated[Any, Field(json_schema_extra={"anyOf": [{"type": "string"}, {"type": "null"}]})] = None,
+            end: Annotated[Any, Field(json_schema_extra={"anyOf": [{"type": "string"}, {"type": "null"}]})] = None,
+            limit: Annotated[Any, Field(json_schema_extra={"type": "integer", "minimum": 1, "maximum": 10})] = 10,
+            keywords: Annotated[Any, Field(json_schema_extra={"anyOf": [{"type": "array", "maxItems": 6, "items": {"type": "string", "maxLength": 64}}, {"type": "null"}]})] = None,
+            anchor_source: Annotated[Any, Field(json_schema_extra={"anyOf": [{"type": "string", "maxLength": 128}, {"type": "null"}]})] = None,
+            anchor_session: Annotated[Any, Field(json_schema_extra={"anyOf": [{"type": "object", "properties": {"source_instance_id": {"type": "integer", "minimum": 1}, "session_id": {"type": "string", "maxLength": 256}}, "required": ["source_instance_id", "session_id"], "additionalProperties": False}, {"type": "null"}]})] = None,
+            cursor: Annotated[Any, Field(json_schema_extra={"anyOf": [{"type": "string", "pattern": "^cur_[0-9a-f]{64}$"}, {"type": "null"}]})] = None,
+        ) -> CallToolResult:
+            from penpal.mcp.judgment_assets import list_judgment_assets as list_assets
+            return _result(list_assets(token_provider(), kind, start, end, limit, keywords=keywords,
+                                         anchor_source=anchor_source, anchor_session=anchor_session, cursor=cursor,
+                                         client=client_provider()),
+                           include_capture_health=False)
 
     @server.tool(description=(
         "Read a host-owned decision's explicitly declared evidence group or revision chain. "
@@ -268,7 +324,8 @@ def build_server(
 
     @server.tool(description=(
         "Count searchable stored events in an inclusive time range, within the client's granted scope. "
-        "Optionally group by source, event_type, day or length (character buckets). "
+        "Optionally group by source, event_type, day, length (character buckets), observation_channel, or source_declared_role. "
+        "Optional observation_channels/source_declared_roles filter stored observations; neither is verified author or input action. "
         "Use YYYY-MM-DD or ISO datetimes; dates span the full UTC day, and naive datetimes are UTC. "
         "Day groups use UTC. Only searchable stored rows with a parseable start time count; length and character_count count "
         "Unicode code points in redacted stored text, not raw bytes or original-source length. "
@@ -278,11 +335,43 @@ def build_server(
         start: Annotated[Any, Field(json_schema_extra={"type": "string", "description": "ISO date/datetime."})],
         end: Annotated[Any, Field(json_schema_extra={"type": "string", "description": "ISO date/datetime."})],
         group_by: Annotated[Any, Field(json_schema_extra={
-            "anyOf": [{"type": "string", "enum": ["source", "event_type", "day", "length"]}, {"type": "null"}]})] = None,
+            "anyOf": [{"type": "string", "enum": list(tools.EVENT_STATS_GROUPS)}, {"type": "null"}]})] = None,
         sources: Annotated[Any, Field(json_schema_extra={
             "anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}]})] = None,
+        observation_channels: Annotated[Any, Field(json_schema_extra={
+            "anyOf": [{"type": "array", "items": {"type": "string", "enum": [*tools.CHANNELS, "unknown"]}}, {"type": "null"}]})] = None,
+        source_declared_roles: Annotated[Any, Field(json_schema_extra={
+            "anyOf": [{"type": "array", "items": {"type": "string", "enum": [*tools.ROLES, "unknown"]}}, {"type": "null"}]})] = None,
     ) -> CallToolResult:
-        return _result(tools.get_event_stats(token_provider(), start, end, group_by, sources, client=client_provider()))
+        return _result(tools.get_event_stats(token_provider(), start, end, group_by, sources, client=client_provider(),
+            observation_channels=observation_channels, source_declared_roles=source_declared_roles))
+
+    if experimental_trace_rollup:
+        from penpal.mcp.trace_rollup import get_rollup
+
+        @server.tool(description="Experimental bounded source×declared-role×UTC-day×redacted-length aggregate of anchored stored semantic source records only. Not all traces or verified human typing. Requires explicit source names; incomplete means no totals.")
+        def get_anchored_trace_rollup(start: Any, end: Any, sources: Any,
+                                      source_declared_roles: Any = None) -> CallToolResult:
+            return _result(get_rollup(token_provider(), start, end, sources,
+                                      source_declared_roles, client=client_provider(), projection_generations=projection_generations),
+                           include_capture_health=False)
+
+        from penpal.mcp.trace_inventory import list_records
+
+        @server.tool(description="Experimental pageable inventory of anchored stored semantic source records. "
+                     "Requires a local owner-prepared time projection manifest. Explicit source/time and optional bucket, "
+                     "source-declared role, redacted length band or stored source-row/session filters. "
+                     "source_context.source_instance_id is a stored source row ID, not durable incarnation or lineage. "
+                     "No author/typing attestation or original path, totals or capture completeness. "
+                     "Repeat the same filters with next_cursor; cursors expire or become invalid after restart or changes. "
+                     "has_more means unexamined authorized candidates.")
+        def list_anchored_trace_records(start: Any, end: Any, sources: Any, buckets: Any = None,
+                                        source_declared_roles: Any = None, length_band: Any = None,
+                                        source_context: Any = None, limit: Any = 10, cursor: Any = None) -> CallToolResult:
+            return _result(list_records(token_provider(), start, end, sources, buckets,
+                                        source_declared_roles, length_band, source_context, limit, cursor,
+                                        client=client_provider(), projection_generations=projection_generations),
+                           include_capture_health=False)
 
     @server.tool(description=RATE_DESCRIPTION)
     def rate_result(
@@ -329,7 +418,19 @@ def build_server(
     return server
 
 
-def serve_stdio(*, parent_pid: int | None = None) -> None:
+def serve_stdio(*, parent_pid: int | None = None, experimental_event_preview: bool = False,
+                experimental_judgment_assets: bool = False, experimental_trace_rollup: bool = False,
+                projection_generations: dict | None = None) -> None:
     from penpal.mcp.transport import serve_stdio as run_stdio
 
-    run_stdio(build_server(), parent_pid=parent_pid)
+    opts = {}
+    if experimental_event_preview:
+        opts["experimental_event_preview"] = True
+    if experimental_judgment_assets:
+        opts["experimental_judgment_assets"] = True
+    if experimental_trace_rollup:
+        opts["experimental_trace_rollup"] = True
+    if projection_generations is not None:
+        opts["projection_generations"] = projection_generations
+    server = build_server(**opts)
+    run_stdio(server, parent_pid=parent_pid)

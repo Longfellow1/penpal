@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -181,14 +183,40 @@ def test_per_client_cap(seeded, monkeypatch) -> None:
 
 
 # ── migration ────────────────────────────────────────────────────────────────────────────────
-def test_migration_v29_is_idempotent(db) -> None:
-    conn = get_conn()
-    conn.execute("DELETE FROM _schema_version WHERE version >= 29")  # re-run v29 through v31 on top
-    conn.commit()
-    run_migrations(conn)
-    run_migrations(conn)
-    assert conn.execute("SELECT COUNT(*) FROM _schema_version WHERE version = 29").fetchone()[0] == 1
-    assert len(conn.execute("SELECT name FROM sqlite_master WHERE name IN ('mcp_returned_results','mcp_feedback')").fetchall()) == 2
+def test_migration_v29_is_idempotent(tmp_path, monkeypatch) -> None:
+    from migration_helpers import create_schema_through
+    from penpal.store.migrations import MIGRATIONS, SCHEMA_VERSION
+    from penpal.store.migration_v29 import migrate_v29
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(tmp_path)
+    with closing(sqlite3.connect(tmp_path / "v28.db")) as conn:
+        create_schema_through(conn, 28, monkeypatch)
+        assert MIGRATIONS[28] is migrate_v29
+        assert conn.execute("SELECT name FROM sqlite_master WHERE name IN ('mcp_returned_results','mcp_feedback')").fetchall() == []
+        # Genuine 28 -> 29 upgrade, then the v29 step itself must be idempotent with existing data.
+        with monkeypatch.context() as scoped:
+            from penpal.store import migrations
+            scoped.setattr(migrations, "MIGRATIONS", MIGRATIONS[:29])
+            run_migrations(conn)
+        conn.execute("INSERT INTO mcp_returned_results VALUES ('host',1,NULL,'2026-01-01','query')")
+        conn.execute("INSERT INTO mcp_feedback(created_at,client_id,verdict,query,grant_buckets) "
+                     "VALUES ('2026-01-01','host','missing','query','Work')")
+        conn.commit()
+        before = [conn.execute(f"SELECT * FROM {table}").fetchall()
+                  for table in ("mcp_returned_results", "mcp_feedback")]
+        migrate_v29(conn)
+        migrate_v29(conn)
+        conn.commit()
+        # Real remaining migration chain and repeated run leave v29 data and stamp intact.
+        run_migrations(conn)
+        run_migrations(conn)
+        assert conn.execute("SELECT COUNT(*) FROM _schema_version WHERE version = 29").fetchone()[0] == 1
+        assert conn.execute("SELECT MAX(version) FROM _schema_version").fetchone()[0] == SCHEMA_VERSION
+        assert [conn.execute(f"SELECT * FROM {table}").fetchall()
+                for table in ("mcp_returned_results", "mcp_feedback")] == before
 
 
 # ── MCP surface ──────────────────────────────────────────────────────────────────────────────

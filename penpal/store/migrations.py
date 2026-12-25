@@ -23,10 +23,15 @@ from penpal.store.migration_v37 import migrate_v37
 from penpal.store.migration_v38 import migrate_v38
 from penpal.store.migration_v39 import migrate_v39
 from penpal.store.migration_v40 import migrate_v40
+from penpal.store.migration_v41 import migrate_v41
+from penpal.store.migration_v42 import migrate_v42
+from penpal.store.migration_v43 import migrate_v43
+from penpal.store.migration_v44 import migrate_v44
+from penpal.store.migration_v45 import migrate_v45
 
 LOGGER = logging.getLogger("penpal.store.migrations")
 
-SCHEMA_VERSION = 40
+SCHEMA_VERSION = 45
 
 MIGRATIONS = [
     # v1
@@ -267,6 +272,14 @@ MIGRATIONS = [
     migrate_v39,
     # v40 — KeyPulse-era spellings via_keypulse and keypulse://event/ renamed to their Penpal names (see migration_v40).
     migrate_v40,
+    # v41 — nullable independent observation, historical records stay unknown.
+    migrate_v41,
+    # v42 — scoped context lane index; no historical data enrichment.
+    migrate_v42,
+    migrate_v43,
+    # v44 — empty native structural relation store and transactional lifecycle invalidation.
+    migrate_v44,
+    migrate_v45,
 ]
 
 

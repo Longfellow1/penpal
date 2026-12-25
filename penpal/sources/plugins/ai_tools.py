@@ -34,10 +34,12 @@ class AiToolsSource(DataSource):
         catalog_dir: Path | None = None,
         use_cursor: bool = False,
         env: Mapping[str, str] | None = None,
+        native_sql_fixture=None,
     ) -> None:
         self._catalog_dir = catalog_dir
         self._use_cursor = use_cursor
         self._env = env
+        self._native_sql_fixture = native_sql_fixture
         self._engine = RecipeEngine(env=env)
         self._pending_cursors: dict[int, dict[str, Any]] = {}
 
@@ -138,12 +140,19 @@ class AiToolsSource(DataSource):
             source_id = ensure_source(self.name, instance.locator)
             initial_cursor = get_cursor(source_id)
 
+        options = {}
+        if self._native_sql_fixture is not None and history.format == "sqlite" and source_id is not None:
+            from penpal.sources.recipes.native_sql_fixture import FixtureProbe
+            options["fixture_probe"] = FixtureProbe(
+                self._native_sql_fixture,tool,history,history_idx,instance,self.discover,source_id,root_path,
+            )
         stream = self._engine.stream_recipe(
             tool,
             history,
             root_path,
             source_id or 0,
             initial_cursor,
+            **options,
         )
 
         def _iter() -> Iterator[SemanticEvent]:
@@ -161,6 +170,22 @@ class AiToolsSource(DataSource):
                     record_sync_error(source_id, self._engine.last_error)
 
         return _iter()
+
+    def open_native_graph_fixture(self, instance: DataSourceInstance, request):
+        """Explicit isolated graph session; never called by normal reader."""
+        from penpal.sources.recipes.native_sql_graph_capture import open_fixture_session
+        if (os.environ.get("PENPAL_ISOLATED")!="1" or not self._use_cursor
+                or self._native_sql_fixture is not None or self._pending_cursors):
+            return None
+        if instance not in self.discover():
+            return None
+        tool_id=instance.metadata.get("tool_id")
+        history_idx=instance.metadata.get("history_idx")
+        recipes={t.id:t for t in load_combined_catalog(self._catalog_dir)}
+        tool=recipes.get(str(tool_id))
+        if tool is None or type(history_idx) is not int or not 0<=history_idx<len(tool.history):
+            return None
+        return open_fixture_session(self,instance,request,tool,tool.history[history_idx],history_idx)
 
     def commit_cursors(self, *, failed: bool = False) -> None:
         """Persist resume positions once events are stored."""

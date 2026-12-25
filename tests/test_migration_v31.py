@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -146,12 +148,20 @@ def test_new_history_ingest_already_writes_the_same_locator(home):
     )
 
 
-def test_v31_is_registered_as_latest_schema_version(home):
-    conn = get_conn()
+def test_v31_is_registered_as_schema_version_31(tmp_path, monkeypatch):
+    from migration_helpers import create_schema_through
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.chdir(tmp_path)
     assert SCHEMA_VERSION == len(MIGRATIONS)
-    conn.execute("DELETE FROM _schema_version WHERE version >= 31")  # re-run v31 and v32 on top
-    conn.commit()
-    run_migrations(conn)
-    run_migrations(conn)
-    assert conn.execute("SELECT COUNT(*) FROM _schema_version WHERE version = 31").fetchone()[0] == 1
-    assert conn.execute("SELECT MAX(version) FROM _schema_version").fetchone()[0] == SCHEMA_VERSION
+    assert MIGRATIONS[30] is migrate_v31
+    with closing(sqlite3.connect(tmp_path / "v30.db")) as conn:
+        create_schema_through(conn, 30, monkeypatch)
+        assert "provenance_observation_json" not in {r[1] for r in conn.execute("PRAGMA table_info(raw_events)")}
+        run_migrations(conn)
+        run_migrations(conn)
+        assert conn.execute("SELECT COUNT(*) FROM _schema_version WHERE version = 31").fetchone()[0] == 1
+        assert conn.execute("SELECT MAX(version) FROM _schema_version").fetchone()[0] == SCHEMA_VERSION

@@ -27,7 +27,7 @@ import hashlib
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Callable, TYPE_CHECKING
 
 from penpal.foundation.project import normalize_project
 from penpal.utils.paths import get_codex_home
@@ -41,6 +41,9 @@ from penpal.sources.cleaning.noise import (
 )
 from penpal.sources.types import MAX_INTENT_CHARS, DataSource, DataSourceInstance, SemanticEvent
 from penpal.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from penpal.sources.recipes.native_reader import NativePublication
 
 LOGGER = get_logger("sources.codex_cli")
 
@@ -74,10 +77,15 @@ class CodexCliSource(DataSource):
         history_path: Path | None = None,
         use_cursor: bool = False,
         penpal_server_names: tuple[str, ...] | list[str] | None = None,
+        native_fixture_observer: Callable[[NativePublication], None] | None = None,
+        native_fixture_producer: tuple[str, str] | None = None,
     ) -> None:
         # MCP server name(s) Penpal is registered under; None = cleaning.toml / "penpal".
         self._penpal_server_names = penpal_server_names
         self._use_cursor = use_cursor
+        # Test host only. The production registry never sets either option.
+        self._native_fixture_observer = native_fixture_observer
+        self._native_fixture_producer = native_fixture_producer
         self._pending_cursors: dict[int, dict[str, Any]] = {}
         codex_home = default_codex_home()
         self._sessions_root = (sessions_root or (codex_home / "sessions")).expanduser()
@@ -177,7 +185,7 @@ class CodexCliSource(DataSource):
                         scanner = (
                             self._scan_file_zst(root, jsonl_file, rel, state)
                             if is_zst
-                            else self._scan_file(root, jsonl_file, rel, state)
+                            else self._scan_file(root, jsonl_file, rel, state, source_id=source_id)
                         )
                         for event in scanner:
                             if not self._use_cursor and (event.time < since or event.time > until):
@@ -233,7 +241,8 @@ class CodexCliSource(DataSource):
                         yield event
         state["record_index"] = max(prior_rec_index, line_no)
 
-    def _scan_file(self, root: Path, jsonl_file: Path, rel: str, state: dict[str, Any]) -> Iterator[SemanticEvent]:
+    def _scan_file(self, root: Path, jsonl_file: Path, rel: str, state: dict[str, Any], *,
+                   source_id: int | None = None) -> Iterator[SemanticEvent]:
         """Stream one rollout file from ``state['offset']``; mutates ``state`` as lines are consumed."""
         offset = int(state.get("offset", 0))
         if offset == 0:
@@ -266,6 +275,22 @@ class CodexCliSource(DataSource):
                 )
                 if event is not None:
                     yield event
+            if (self._native_fixture_observer is not None and self._native_fixture_producer is not None
+                    and source_id is not None and not rel.startswith("archived_sessions/")
+                    and root == self._sessions_root.resolve()):
+                from penpal.sources.recipes.native_capture import observe_fixture_descriptor
+
+                try:
+                    commit, version = self._native_fixture_producer
+                    observe_fixture_descriptor(
+                        fd=handle.fileno(), source_id=source_id, adapter=self.name, root=root,
+                        path=jsonl_file, partition=rel, schema_id="paginated-turn-status",
+                        producer_commit=commit, fixture_version=version,
+                        consumer=self._native_fixture_observer,
+                    )
+                except Exception:
+                    # A diagnostic cannot change normal scanner/cursor semantics.
+                    LOGGER.warning("native fixture observation unavailable")
 
     def commit_cursors(self, *, failed: bool = False) -> None:
         """Persist resume positions once the registry has stored the events."""

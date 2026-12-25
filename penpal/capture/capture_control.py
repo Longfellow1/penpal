@@ -14,6 +14,7 @@ only stop work early; they are not the guarantee.
 from __future__ import annotations
 
 import json
+import sqlite3
 
 from penpal.store.repository import get_state, set_state
 
@@ -35,8 +36,8 @@ CAPTURE_SOURCES = frozenset(
 )
 
 
-def is_capture_paused() -> bool:
-    return (get_state("status") or "").strip() == PAUSED_STATUS
+def is_capture_paused(*, conn: sqlite3.Connection | None = None) -> bool:
+    return (get_state("status", conn=conn) or "").strip() == PAUSED_STATUS
 
 
 def set_capture_paused(paused: bool) -> None:
@@ -44,9 +45,9 @@ def set_capture_paused(paused: bool) -> None:
     set_state("status", PAUSED_STATUS if paused else "running")
 
 
-def disabled_sources() -> frozenset[str]:
+def disabled_sources(*, conn: sqlite3.Connection | None = None) -> frozenset[str]:
     """Return disabled source names. Malformed stored JSON reads as "nothing disabled"."""
-    raw = (get_state(DISABLED_SOURCES_KEY) or "").strip()
+    raw = (get_state(DISABLED_SOURCES_KEY, conn=conn) or "").strip()
     if not raw:
         return frozenset()
     try:
@@ -67,8 +68,8 @@ def set_source_enabled(name: str, enabled: bool) -> None:
     set_state(DISABLED_SOURCES_KEY, json.dumps(sorted(current), ensure_ascii=False))
 
 
-def source_writes_allowed(source: str | None) -> bool:
+def source_writes_allowed(source: str | None, *, conn: sqlite3.Connection | None = None) -> bool:
     """False while paused or when this source is switched off. Read errors propagate (fail closed)."""
-    if is_capture_paused():
+    if is_capture_paused(conn=conn):
         return False
-    return (source or "") not in disabled_sources()
+    return (source or "") not in disabled_sources(conn=conn)

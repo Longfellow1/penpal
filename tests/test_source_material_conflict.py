@@ -65,7 +65,7 @@ def test_collision_leaves_material_and_backfill_unchanged(tmp_path,monkeypatch,c
 def test_new_source_and_material_rollback_on_evidence_failure(tmp_path,monkeypatch):
     a,_=_fixture(tmp_path);before=_snapshot()
     def fail(*args,**kwargs):raise RuntimeError('injected failure')
-    monkeypatch.setattr(sink,'add_evidence',fail)
+    monkeypatch.setattr(sink,'add_evidence_with_disposition',fail)
     with pytest.raises(RuntimeError,match='injected'):sink.persist_semantic_event(a)
     assert _snapshot()==before
 
@@ -139,7 +139,7 @@ def test_l4_count_replay_requires_historical_digest(tmp_path):
 
 def test_capture_switch_rechecked_inside_write_transaction(tmp_path,monkeypatch):
     a,_=_fixture(tmp_path);before=_snapshot();checks=[]
-    def writes_allowed(source):
+    def writes_allowed(source, *, conn=None):
         checks.append(get_conn().in_transaction);return not get_conn().in_transaction
     monkeypatch.setattr(sink,'source_writes_allowed',writes_allowed)
     assert sink.persist_semantic_event(a)==0 and checks==[False,True] and _snapshot()==before

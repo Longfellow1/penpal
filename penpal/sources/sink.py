@@ -3,11 +3,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 import threading
 import time
 from concurrent.futures import ALL_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import replace
-from typing import Any
+from dataclasses import dataclass, replace
+from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 from penpal.capture.capture_control import source_writes_allowed
@@ -17,9 +18,10 @@ from penpal.sources.entity_extractor import extract_named_entities
 from penpal.sources.types import SemanticEvent
 from penpal.store.context_label import context_label
 from penpal.store.models import RawEvent
+from penpal.store.provenance import ProvenanceObservation, declared_role, encode as encode_provenance
 from penpal.store.repository import get_conn
-from penpal.store.repository import insert_raw_event
-from penpal.store.sync_repo import add_evidence, ensure_source
+from penpal.store.repository import RawEventDisposition, RawEventWriteResult, insert_raw_event_with_disposition
+from penpal.store.sync_repo import add_evidence_with_disposition, ensure_source
 from penpal.store.buckets import resolve_for_event
 from penpal.utils.text_filters import strip_invisible
 from penpal.utils.logging import get_logger
@@ -98,7 +100,8 @@ def _exact_material(row, raw):
               "app_name", "window_title", "process_name", "content_text", "content_hash", "session_id",
               "speaker", "kind", "sensitivity_level", "skipped_reason", "semantic_weight", "user_present")
     return (all(row[field] == getattr(raw, field) for field in fields)
-            and _comparable_metadata(row["metadata_json"]) == _comparable_metadata(raw.metadata_json))
+            and _comparable_metadata(row["metadata_json"]) == _comparable_metadata(raw.metadata_json)
+            and row["provenance_observation_json"] == encode_provenance(raw.provenance))
 
 
 def _exact_replay_material(row, raw, event):
@@ -135,73 +138,206 @@ def _collision_rows(conn, raw):
     return result
 
 
+def _source_write_permitted(
+    event: SemanticEvent, raise_when_blocked: bool, *, conn: sqlite3.Connection | None = None
+) -> bool:
+    if source_writes_allowed(event.source, conn=conn):  # paused or switched off (#28)
+        return True
+    if raise_when_blocked:
+        # Scans and imports must not commit a cursor past events that were never stored.
+        raise SourceWritesBlocked(event.source)
+    return False
+
+
+@dataclass(frozen=True)
+class MaterialIdentity:
+    """Exact newly inserted stored material; not original-source availability or attestation."""
+
+    event_id: int
+    evidence_id: int
+    source_id: int
+    source: str
+    source_locator: str
+    external_id: str
+    content_hash: str
+    evidence_locator: str
+    evidence_line: int | None
+    evidence_hash: str
+
+
+@dataclass(frozen=True)
+class MaterialReceipt:
+    row_id: int
+    redacted_event: SemanticEvent | None
+    raw_write: RawEventWriteResult | None
+    evidence_inserted_id: int | None
+    status: Literal["blocked", "new_exact", "existing_exact", "legacy_reused", "unanchored", "mismatch", "no_row"]
+    identity: MaterialIdentity | None = None
+
+
+@dataclass(frozen=True)
+class _MaterialWrite:
+    event: SemanticEvent
+    raw_event: RawEvent
+    raw_write: RawEventWriteResult
+    evidence_inserted_id: int | None
+    evidence_hash: str
+
+
+def _verify_source_and_evidence(conn, raw, event, row_id, evidence_hash):
+    if raw.source_id is not None:
+        source = conn.execute("SELECT type,locator FROM sources WHERE id=?", (raw.source_id,)).fetchone()
+        if source is None or tuple(source) != (event.source,event.source_locator or event.source):
+            raise SourceMaterialConflict("canonical material conflict; candidate not stored")
+    if event.evidence_locator:
+        evidence = conn.execute("SELECT id,offset_or_line,content_hash FROM evidence WHERE event_id=? AND locator=? LIMIT 2",
+                                (row_id,event.evidence_locator)).fetchall()
+        if len(evidence)!=1 or tuple(evidence[0])[1:]!=(event.evidence_line,evidence_hash):
+            raise SourceMaterialConflict("canonical evidence conflict; candidate not stored")
+        return evidence[0][0]
+    return None
+
+
+def _write_material_candidate(event: SemanticEvent, conn: sqlite3.Connection) -> _MaterialWrite:
+    event = redact_event(event)
+    source_id = None
+    if event.external_id or event.source_locator:
+        source_id = ensure_source(event.source,event.source_locator or event.source,conn=conn,commit=False)
+    raw_event = semantic_event_to_raw_event(event,include_named_entities=False,source_id=source_id)
+    raw_event.content_text = redact_secrets(strip_invisible(raw_event.content_text))
+    raw_event.window_title = redact_secrets(strip_invisible(raw_event.window_title))
+    raw_event.bucket = resolve_for_event(conn,raw_event.source,raw_event.app_name,raw_event.process_name,
+        metadata_json=raw_event.metadata_json,ts_start=raw_event.ts_start,window_title=raw_event.window_title)
+    evidence_hash=hashlib.sha256((event.intent or "").encode("utf-8")).hexdigest()
+    collision=_collision_rows(conn,raw_event)
+    if collision:
+        row=next(iter(collision.values()))
+        if len(collision)!=1 or not _exact_replay_material(row,raw_event,event):
+            raise SourceMaterialConflict("canonical material conflict; candidate not stored")
+        row_id=row["id"]
+        _verify_source_and_evidence(conn,raw_event,event,row_id,evidence_hash)
+        # Exact replay, including independently validated L4 count variation,
+        # never inserts/enriches evidence or alters the stored row.
+        disposition=RawEventDisposition.EXISTING_EXTERNAL_ID if event.external_id is not None else RawEventDisposition.EXISTING_TIME_HASH
+        return _MaterialWrite(event,replace(raw_event,content_hash=row["content_hash"]),
+                              RawEventWriteResult(row_id,disposition),None,evidence_hash)
+    raw_write=insert_raw_event_with_disposition(raw_event,conn=conn,commit=False)
+    row_id=raw_write.row_id
+    if (raw_write.disposition is not RawEventDisposition.INSERTED or row_id<=0
+            or not _exact_material(conn.execute("SELECT * FROM raw_events WHERE id=?",(row_id,)).fetchone(),raw_event)):
+        raise SourceMaterialConflict("canonical material conflict; candidate not stored")
+    evidence_inserted_id=None
+    if event.evidence_locator:
+        evidence_inserted_id=add_evidence_with_disposition(
+            row_id,event.evidence_locator,event.evidence_line,evidence_hash,conn=conn,commit=False).inserted_id
+    exact_evidence_id=_verify_source_and_evidence(conn,raw_event,event,row_id,evidence_hash)
+    if not _exact_material(conn.execute("SELECT * FROM raw_events WHERE id=?",(row_id,)).fetchone(),raw_event):
+        raise SourceMaterialConflict("canonical material conflict; candidate not stored")
+    if event.evidence_locator and (evidence_inserted_id is None or evidence_inserted_id!=exact_evidence_id):
+        raise SourceMaterialConflict("canonical evidence conflict; candidate not stored")
+    return _MaterialWrite(event,raw_event,raw_write,evidence_inserted_id,evidence_hash)
+
+
+def _write_material(
+    event: SemanticEvent, *, conn: sqlite3.Connection, raise_when_blocked: bool
+) -> _MaterialWrite | None:
+    if not _source_write_permitted(event,raise_when_blocked,conn=conn):
+        return None
+    if not conn.in_transaction:
+        raise RuntimeError("material persistence requires an active caller-owned transaction")
+    # Candidate scope only. Never commit/rollback the caller's outer transaction.
+    conn.execute("SAVEPOINT source_material_candidate")
+    try:
+        result=_write_material_candidate(event,conn)
+        conn.execute("RELEASE source_material_candidate")
+        return result
+    except BaseException:
+        conn.execute("ROLLBACK TO source_material_candidate")
+        conn.execute("RELEASE source_material_candidate")
+        raise
+
+
+def persist_semantic_event_material_receipt(
+    event: SemanticEvent, *, conn: sqlite3.Connection, raise_when_blocked: bool = False
+) -> MaterialReceipt:
+    """Persist material in the caller's active write transaction, without committing or backfill.
+
+    An exact newly inserted source/event/evidence identity is available only for this transaction;
+    existing rows, legacy enrichment, collisions and missing anchors never produce a new identity.
+    Conflicts roll back candidate material and never disclose a conflicting row identity.
+    Exact replay creates no evidence or backfill. This receipt does not attest a native source, author, action, relation,
+    original-source availability (including unresolvable locators), or durable commit.
+    A relation writer must decide whether to rollback its savepoint on mismatch;
+    reverify references, authority and commit state before using a receipt.
+    """
+    try:
+        material = _write_material(event, conn=conn, raise_when_blocked=raise_when_blocked)
+    except SourceMaterialConflict:
+        return MaterialReceipt(0,None,None,None,"mismatch")
+    if material is None:
+        return MaterialReceipt(0, None, None, None, "blocked")
+    event, raw_event, raw_write = material.event, material.raw_event, material.raw_write
+    row_id, source_id = raw_write.row_id, raw_event.source_id
+    evidence_hash, evidence_inserted_id = material.evidence_hash, material.evidence_inserted_id
+    source_locator = event.source_locator or event.source
+
+    if row_id <= 0:
+        return MaterialReceipt(row_id, event, raw_write, evidence_inserted_id, "no_row")
+    if source_id is None or not event.source_locator or not event.external_id or not event.evidence_locator:
+        return MaterialReceipt(row_id, event, raw_write, evidence_inserted_id, "unanchored")
+    # Candidate verification (including newly inserted evidence identity,
+    # source/provenance and current bucket) already occurred inside its
+    # savepoint. No after-release evidence/enrichment or unscoped row lookup.
+    if raw_write.disposition is RawEventDisposition.INSERTED:
+        assert evidence_inserted_id is not None and raw_event.content_hash is not None
+        identity = MaterialIdentity(
+            row_id,evidence_inserted_id,source_id,event.source,source_locator,event.external_id,
+            raw_event.content_hash,event.evidence_locator,event.evidence_line,evidence_hash,
+        )
+        return MaterialReceipt(row_id,event,raw_write,evidence_inserted_id,"new_exact",identity)
+    status = "existing_exact" if raw_write.disposition is RawEventDisposition.EXISTING_EXTERNAL_ID else "legacy_reused"
+    return MaterialReceipt(row_id,event,raw_write,None,status)
+
+
+def persist_semantic_event_material(
+    event: SemanticEvent, *, conn: sqlite3.Connection, raise_when_blocked: bool = False
+) -> tuple[int, SemanticEvent | None]:
+    """Compatibility wrapper: caller owns transaction and post-commit backfill."""
+    try:
+        material = _write_material(event,conn=conn,raise_when_blocked=raise_when_blocked)
+    except SourceMaterialConflict:
+        if raise_when_blocked:
+            raise
+        return 0,None
+    return (material.raw_write.row_id,material.event) if material is not None else (0,None)
+
+
 def persist_semantic_event(
     event: SemanticEvent, *, async_named_entities: bool = True, raise_when_blocked: bool = False
 ) -> int:
-    if not source_writes_allowed(event.source):
-        if raise_when_blocked:
-            raise SourceWritesBlocked(event.source)
+    # Preserve blocked path without opening database and recheck under writer.
+    if not _source_write_permitted(event,raise_when_blocked):
         return 0
-    event = redact_event(event)
-    conn = get_conn()
+    conn=get_conn()
     if conn.in_transaction:
-        raise RuntimeError("semantic event persistence requires its own transaction")
-    conn.execute("BEGIN IMMEDIATE")
-    new_material = False
+        raise RuntimeError("persist_semantic_event cannot own an already-active transaction")
     try:
-        if not source_writes_allowed(event.source):
-            raise SourceWritesBlocked(event.source)
-        source_id = None
-        if event.external_id or event.source_locator:
-            source_id = ensure_source(event.source, event.source_locator or event.source, conn=conn, commit=False)
-        raw_event = semantic_event_to_raw_event(event, include_named_entities=False, source_id=source_id)
-        # Use the repository's persisted normalization and current bucket resolver
-        # before comparing canonical identity. Global legacy dedup is not an authority proof.
-        raw_event.content_text = redact_secrets(strip_invisible(raw_event.content_text))
-        raw_event.window_title = redact_secrets(strip_invisible(raw_event.window_title))
-        raw_event.bucket = resolve_for_event(conn, raw_event.source, raw_event.app_name, raw_event.process_name,
-            metadata_json=raw_event.metadata_json, ts_start=raw_event.ts_start, window_title=raw_event.window_title)
-        collision = _collision_rows(conn, raw_event)
-        if collision:
-            row = next(iter(collision.values()))
-            if len(collision) != 1 or not _exact_replay_material(row, raw_event, event):
-                raise SourceMaterialConflict("canonical material conflict; candidate not stored")
-            row_id = row["id"]
-            # Existing valid canonical replay never acquires new evidence or entities.
-            if event.evidence_locator and not conn.execute(
-                "SELECT 1 FROM evidence WHERE event_id=? AND locator=? AND offset_or_line IS ? AND content_hash IS ? LIMIT 1",
-                (row_id, event.evidence_locator, event.evidence_line, hashlib.sha256((event.intent or "").encode("utf-8")).hexdigest()),
-            ).fetchone():
-                raise SourceMaterialConflict("canonical evidence conflict; candidate not stored")
-        else:
-            row_id = insert_raw_event(raw_event, conn=conn, commit=False)
-            retained = conn.execute("SELECT * FROM raw_events WHERE id=?", (row_id,)).fetchone()
-            if row_id <= 0 or not _exact_material(retained, raw_event):
-                raise SourceMaterialConflict("canonical material conflict; candidate not stored")
-            if event.evidence_locator:
-                add_evidence(row_id, event.evidence_locator, event.evidence_line,
-                    hashlib.sha256((event.intent or "").encode("utf-8")).hexdigest(), conn=conn, commit=False)
-            new_material = True
-        conn.commit()
-    except SourceWritesBlocked:
-        conn.rollback()
-        if raise_when_blocked:
-            raise
-        return 0
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            material=_write_material(event,conn=conn,raise_when_blocked=raise_when_blocked)
     except SourceMaterialConflict:
-        conn.rollback()
-        LOGGER.warning("semantic material conflict source=%s; candidate not stored", event.source)
+        LOGGER.warning("semantic material conflict source=%s; candidate not stored",event.source)
         if raise_when_blocked:
             raise
         return 0
-    except BaseException:
-        conn.rollback()
-        raise
-    if new_material:
+    if material is None:
+        return 0
+    row_id=material.raw_write.row_id
+    if material.raw_write.disposition is RawEventDisposition.INSERTED:
         if async_named_entities:
-            _submit_named_entity_backfill(row_id, event)
+            _submit_named_entity_backfill(row_id,material.event)
         else:
-            _backfill_named_entities(row_id, event)
+            _backfill_named_entities(row_id,material.event)
     return row_id
 
 
@@ -248,6 +384,7 @@ def semantic_event_to_raw_event(
         external_id=event.external_id,
         bucket=None,  # assigned in insert_raw_event: source default + app rules (store.buckets)
         kind=event.kind or "semantic_event",
+        provenance=ProvenanceObservation("source_record", declared_role(event.source_declared_role)),
     )
 
 
