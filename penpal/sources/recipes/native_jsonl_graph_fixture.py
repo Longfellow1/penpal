@@ -51,7 +51,8 @@ class JsonlGraphFixtureSession:
         a=self._authority(c)
         if not a:raise ValueError("unavailable registration")
         self.authority=a
-        self.instance_pin=fixture_instance_pin(a,self.path,self.identity,request.material_identity)
+        self.instance_pin=fixture_instance_pin(a,self.path,self.identity,request.material_identity,
+                                               container_cardinality="single_partition")
         if not fixture_pin_matches(c,self.instance_pin,allow_new=True):raise ValueError("explicit instance adoption required")
 
     def _authority(self,c):
