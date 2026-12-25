@@ -1,0 +1,88 @@
+name: recorded-native-scale
+
+# Explicit same-repository Draft opt-in only. No default or release work.
+on:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  disposable-native:
+    if: >-
+      github.event.label.name == 'native-recorded-scale' &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out exact candidate head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify runner and build exact wheel
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          test "$(uname -m)" = arm64
+          OUT="$RUNNER_TEMP/recorded-native-scale"
+          mkdir "$OUT"
+          printf 'runner=%s\nhead=%s\ntree=%s\n' "$RUNNER_NAME" "$EXPECTED" "$(git rev-parse HEAD^{tree})" > "$OUT/identity.txt"
+          sw_vers >> "$OUT/identity.txt"
+          uname -m >> "$OUT/identity.txt"
+          python --version >> "$OUT/identity.txt"
+          python -m pip install build twine
+          python -m build --wheel --sdist --outdir "$OUT/dist"
+          python -m twine check "$OUT"/dist/*
+          shasum -a 256 "$OUT"/dist/* >> "$OUT/identity.txt"
+          mkdir "$OUT/old-wheel"
+          python -m pip download --only-binary=:all: --no-deps --dest "$OUT/old-wheel" penpal-mcp==0.6.0
+          printf '%s  %s\n' '25b9d40bbb24166008062f04441d8eccd6ab292e66d644211ad29e587330af67' "$(find "$OUT/old-wheel" -name '*.whl')" | shasum -a 256 -c
+          shasum -a 256 "$OUT"/old-wheel/*.whl >> "$OUT/identity.txt"
+          python -m venv "$OUT/old"
+          python -m venv "$OUT/candidate"
+          "$OUT/old/bin/python" -m pip install "$OUT"/old-wheel/*.whl pytest
+          "$OUT/old/bin/python" -m pip freeze | grep -viE '^penpal[-_]mcp([[:space:]]+@|==)' > "$OUT/dependencies.txt"
+          "$OUT/candidate/bin/python" -m pip install -r "$OUT/dependencies.txt"
+          "$OUT/candidate/bin/python" -m pip install --force-reinstall --no-deps "$OUT"/dist/*.whl
+          "$OUT/old/bin/python" -m pip check
+          "$OUT/candidate/bin/python" -m pip check
+          "$OUT/candidate/bin/python" -I - "$OUT"/dist/*.whl <<'PY'
+          import pathlib,sys,zipfile,penpal
+          installed=pathlib.Path(penpal.__file__).parent
+          assert 'site-packages' in str(installed)
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              files=[n for n in z.namelist() if n.startswith('penpal/') and not n.endswith('/')]
+              assert files and all((installed/pathlib.Path(n).relative_to('penpal')).read_bytes()==z.read(n)==pathlib.Path(n).read_bytes() for n in files)
+          print('installed byte parity:',len(files))
+          PY
+      - name: Four-arm short-scale fixture (128k retained records)
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/recorded-native-scale"
+          env -u PYTHONPATH "$OUT/candidate/bin/python" scripts/bench/recorded_scale_fixture.py \
+            --old "$OUT/old/bin/python" --candidate "$OUT/candidate/bin/python" \
+            --out "$OUT/scale" --require-darwin --records 128000 --partitions 1024 --reps 5 \
+            --seed-timeout 900 --worker-timeout 120
+      - name: Upload bounded synthetic scale evidence only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-recorded-scale-${{ github.event.pull_request.head.sha }}
+          path: |
+            ${{ runner.temp }}/recorded-native-scale/identity.txt
+            ${{ runner.temp }}/recorded-native-scale/dependencies.txt
+            ${{ runner.temp }}/recorded-native-scale/scale/*.json
+            ${{ runner.temp }}/recorded-native-scale/scale/*.jsonl
+            ${{ runner.temp }}/recorded-native-scale/scale/*.log
+          if-no-files-found: warn
+          retention-days: 14

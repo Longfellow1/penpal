@@ -1,0 +1,587 @@
+"""Short-scale four-arm installed-package synthetic native acceptance.
+
+No live data, launchd, TCC, daemon registration, release or 4h soak.
+A/B same default v45 workload; C staged M6; D selected-only M7.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+from contextlib import nullcontext
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import pwd
+import resource
+import shutil
+import signal
+import sqlite3
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+from recorded_native_fixture import isolated_workspace, print_log_tail
+
+T=1770000000000
+MIB=2**20
+SCHEMA="opencode-v1-message-part"
+
+def write(path,data):
+    path.write_text(json.dumps(data,sort_keys=True,indent=2))
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value,sort_keys=True,ensure_ascii=True,separators=(",",":")).encode()).hexdigest()
+
+def paths(work):
+    home=work/"home"
+    return home,home/".local/share/opencode/opencode.db",home/".penpal/penpal.db"
+
+def setup_env(work):
+    home,_,_=paths(work)
+    tmp=work/"tmp";tmp.mkdir(exist_ok=True)
+    os.environ.update(HOME=str(home),TMPDIR=str(tmp),TMP=str(tmp),TEMP=str(tmp),
+                      PENPAL_ISOLATED="1",PENPAL_RUNTIME_DISABLE_LAUNCHD_PROBE="1")
+    tempfile.tempdir=None
+
+def source_message(conn,partition,mid,stamp,role,body,parent=None):
+    data={"role":role,"time":{"created":stamp}}
+    if parent:data["parentID"]=parent
+    conn.execute("INSERT INTO message VALUES(?,?,?,?,?)",(mid,partition,stamp,1,json.dumps(data)))
+    conn.execute("INSERT INTO part VALUES(?,?,?,?,?,?)",(mid+"-part",mid,partition,stamp,1,
+                 json.dumps({"type":"text","text":body})))
+
+def create_source(source,count,partitions):
+    source.parent.mkdir(parents=True)
+    with sqlite3.connect(source) as conn:
+        conn.executescript("""
+        CREATE TABLE session(id TEXT PRIMARY KEY,directory TEXT NOT NULL);
+        CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,time_created INTEGER NOT NULL,time_updated INTEGER NOT NULL,data TEXT NOT NULL);
+        CREATE TABLE part(id TEXT PRIMARY KEY,message_id TEXT NOT NULL,session_id TEXT NOT NULL,time_created INTEGER NOT NULL,time_updated INTEGER NOT NULL,data TEXT NOT NULL);
+        CREATE INDEX message_session_time_created_id_idx ON message(session_id,time_created,id);
+        CREATE INDEX part_session_idx ON part(session_id);
+        """)
+        for p in ["chosen",*[f"other-{i:05}" for i in range(partitions)]]:
+            conn.execute("INSERT INTO session VALUES(?,?)",(p,"/invented/"+p))
+        for i in range(count):
+            p="chosen" if i<2 else f"other-{(i-2)%partitions:05}"
+            role="assistant" if i==1 else "user"
+            body="hiddenfixture invented private material" if i==2 else f"scaleseed invented record {i:08}"
+            source_message(conn,p,f"seed-{i:08}",T+i,role,body,"seed-00000000" if i==1 else None)
+
+def signature(conn):
+    # Stream all fixed canonical fields, evidence and FTS rowids (no list of
+    # 128k material bodies). Named-entity metadata is derived, not canonical.
+    h=hashlib.sha256()
+    counts={}
+    queries={
+        "material":"SELECT id,external_id,source_id,source,bucket,speaker,ts_start,content_hash,content_text FROM raw_events ORDER BY id",
+        "evidence":"SELECT id,event_id,locator,offset_or_line,content_hash FROM evidence ORDER BY id",
+        "fts":"SELECT rowid FROM raw_events_fts WHERE raw_events_fts MATCH 'scaleseed' ORDER BY rowid",
+        "fts_delta":"SELECT rowid FROM raw_events_fts WHERE raw_events_fts MATCH 'scalenew' ORDER BY rowid",
+    }
+    for name,query in queries.items():
+        n=0
+        for row in conn.execute(query):
+            h.update(json.dumps(tuple(row),ensure_ascii=True,separators=(",",":")).encode()+b"\n")
+            n+=1
+        counts[name]=n
+    cursor=[json.loads(r[0]) for r in conn.execute("SELECT cursor FROM sync_cursors ORDER BY source_id")]
+    # mtime/stat are exact observed per run; parity compares logical watermark,
+    # not the wall-clock time at which independent fixture deltas were written.
+    logical=[v.get("watermark") for v in cursor]
+    return {"sha":h.hexdigest(),"counts":counts,"cursor":logical,"observed_cursor":cursor}
+
+def usage():
+    r=resource.getrusage(resource.RUSAGE_SELF)
+    return {"cpu_seconds":r.ru_utime+r.ru_stime,"cpu_scope":"worker_self_only",
+            "maxrss_scope":"worker_self_only",
+            "maxrss_bytes":r.ru_maxrss if sys.platform=="darwin" else r.ru_maxrss*1024,
+            "block_io_ops":[r.ru_inblock,r.ru_oublock]}
+
+def sizes(db,source):
+    wal=db.with_name(db.name+"-wal")
+    return {"source_bytes":source.stat().st_size,"db_bytes":db.stat().st_size if db.exists() else None,
+            "wal_bytes":wal.stat().st_size if wal.exists() else 0}
+
+def seed(work,count,partitions):
+    home,source,db=paths(work)
+    create_source(source,count,partitions)
+    setup_env(work)
+    from penpal.sources.recipes.catalog import load_catalog
+    from penpal.sources.recipes.engine import RecipeEngine
+    from penpal.sources.registry import accept_event
+    from penpal.sources.cleaning.config import load_cleaning_config
+    from penpal.sources.cleaning.dedup import dedup_events
+    from penpal.sources.sink import persist_semantic_event_material_receipt
+    from penpal.config import Config
+    from penpal.store.db import init_db,get_conn,close
+    from penpal.store.repository import set_state
+    from penpal.store.sync_repo import ensure_source,save_cursor
+
+    init_db(db);conn=get_conn()
+    set_state("status","running");set_state("sources_onboarded",'{"via":"scale-fixture"}')
+    tool=next(t for t in load_catalog() if t.id=="opencode");history=tool.history[0]
+    cleaner=load_cleaning_config();deny=Config.load().privacy.url_deny_hosts
+    engine=RecipeEngine()
+    ordinal=0
+    with sqlite3.connect(source) as src:
+        src.row_factory=sqlite3.Row
+        iterator=src.execute(f"SELECT * FROM ({history.query}) q ORDER BY created_at")
+        while True:
+            records=iterator.fetchmany(256)
+            if not records:
+                break
+            events=[]
+            for row in records:
+                ordinal+=1
+                event,recognized,failed,content=engine._evaluate_record(
+                    tool,history,dict(row),source.name,source.parent,source,ordinal)
+                assert event is not None and recognized and not failed and content
+                assert accept_event("ai_tools",event,cleaner,deny)
+                events.append(event)
+            assert len(dedup_events(events,time_window_minutes=cleaner.dedup_time_window_minutes))==len(events)
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                for event in events:
+                    receipt=persist_semantic_event_material_receipt(event,conn=conn,raise_when_blocked=True)
+                    assert receipt.status=="new_exact",receipt.status
+    assert ordinal==count
+    cid=ensure_source("ai_tools",f"opencode#0@{source}")
+    save_cursor(cid,{"watermark":T+count-1,"db_size":source.stat().st_size,
+                     "db_mtime":source.stat().st_mtime,"wal_size":0,"wal_mtime":0})
+    # Owner-local synthetic scope fixture. Not a claim of default bucket mapping.
+    conn.execute("UPDATE raw_events SET bucket='Private' WHERE content_text LIKE 'hiddenfixture%'")
+    conn.commit()
+    sig=signature(conn)
+    assert sig["counts"]["material"]==sig["counts"]["evidence"]==count
+    assert conn.execute("PRAGMA quick_check").fetchone()[0]=="ok"
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    result={"signature":sig,**sizes(db,source),**usage()}
+    close()
+    return result
+
+def append(source,count,partitions):
+    with sqlite3.connect(source) as conn:
+        source_message(conn,"chosen","new-request",T+count+1,"user","scalenew request checkpoint")
+        source_message(conn,"chosen","new-reply",T+count+2,"assistant","scalenew response checksum","new-request")
+        for i in range(min(64,partitions)):
+            source_message(conn,f"other-{i:05}",f"delta-{i}",T+count+3+i,"user",f"scalenew unrelated delta {i}")
+
+def expected_ids(conn):
+    refs=("chosen:new-request-part","chosen:new-reply-part")
+    rows=conn.execute("SELECT e.external_id,v.id FROM raw_events e JOIN evidence v ON v.event_id=e.id WHERE e.external_id IN (?,?)",refs)
+    observed={ref:f"evd_{n}" for ref,n in rows}
+    assert set(observed)==set(refs)
+    return observed
+
+def stable_payload(body):
+    # Volatile audit/health timestamps and source coverage are not exact wire
+    # parity. Keep exact bodies of retained result content and status fields.
+    result={k:v for k,v in body.items() if k not in ("capture_health","coverage")}
+    return result
+
+async def wire(token,count,denied_ids,expected,lineage=None):
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from penpal.mcp.server import build_server
+    opts={} if lineage is None else dict(experimental_event_preview=True,recorded_lineage=lineage)
+    server=build_server(token_provider=lambda:token,client_provider=lambda:"scale-reader",**opts)
+    output=[];timings=[];bytes_total=0
+    def leaves(value):
+        if isinstance(value,dict):
+            for k,v in value.items():
+                yield k
+                yield from leaves(v)
+        elif isinstance(value,list):
+            for v in value:yield from leaves(v)
+        elif isinstance(value,str):yield value
+    async with create_connected_server_and_client_session(server._mcp_server) as client:
+        tool_names=sorted(t.name for t in (await client.list_tools()).tools)
+        async def call(name,args):
+            nonlocal bytes_total
+            start=time.monotonic()
+            r=await asyncio.wait_for(client.call_tool(name,args),timeout=5)
+            elapsed=time.monotonic()-start
+            body=r.structuredContent
+            assert body and json.loads(r.content[0].text)==body
+            assert "hiddenfixture invented private material" not in json.dumps(body)
+            assert not denied_ids.intersection(leaves(body))
+            timings.append({"tool":name,"seconds":elapsed,"status":body.get("status")})
+            bytes_total+=len(r.content[0].text.encode())
+            return body
+        for _ in range(5):
+            found=await call("search_context",{"keywords":["checkpoint"],"sources":["ai_tools"],"limit":10})
+            assert found["status"]=="ok"
+            anchor=next(r["evidence_id"] for r in found["results"] if "scalenew request checkpoint" in r.get("snippet",""))
+            assert anchor==expected["chosen:new-request-part"]
+            evidence=await call("get_evidence",{"evidence_id":anchor,"full":False,"context_turns":0})
+            assert evidence["evidence"]["id"]==anchor
+            start=datetime.fromtimestamp((T+count+1)/1000,tz=timezone.utc).isoformat()
+            end=datetime.fromtimestamp((T+count+80)/1000,tz=timezone.utc).isoformat()
+            timeline=await call("get_timeline",{"start":start,"end":end,"sources":["ai_tools"],"limit":10})
+            assert timeline["status"]=="ok"
+            output.append([stable_payload(x) for x in (found,evidence,timeline)])
+            if lineage:
+                preview=await call("get_event_evidence_preview",{"evidence_id":anchor})
+                assert preview["proof_state"]=="recorded_source_declaration"
+                assert [(r["evidence_id"],r["relation"],r["excerpt"]) for r in preview["context_candidates"]]==[(expected["chosen:new-reply-part"],"declared_child_owner","scalenew response checksum")]
+        hidden=await call("search_context",{"keywords":["hiddenfixture"],"sources":["ai_tools"]})
+        assert not hidden.get("results")
+    return {"wire_signature":digest(output),"tools":tool_names,"latency":timings,"text_bytes":bytes_total}
+
+def ordinary(work,count,partitions,staged):
+    home,source,db=paths(work)
+    setup_env(work)
+    from penpal.sources import importer
+    from penpal.sources.plugins.ai_tools import AiToolsSource
+    from penpal.sources.sink import flush_named_entity_backfill
+    from penpal.store.db import init_db,get_conn,close
+    from penpal.mcp.auth import create_grant
+    init_db(db);conn=get_conn()
+    before=signature(conn);assert before["counts"]["material"]==count
+    adapter=AiToolsSource(use_cursor=True,env={"HOME":str(home)})
+    inst=next(i for i in adapter.discover() if i.metadata["tool_id"]=="opencode" and i.metadata["history_idx"]==0)
+    adapter.discover=lambda:[inst]
+    importer.get_source=lambda n:adapter if n=="ai_tools" else None
+    stage_seconds=None;lineage=None;scope=nullcontext()
+    if staged:
+        from penpal.store.recorded_stage import ManagedLineage,prepare,prepared_scope
+        from penpal.sources.recorded_relation_recorder import Recorder
+        from penpal.sources.recorded_observer import enroll_observer
+        stage_start=time.monotonic()
+        mid=conn.execute("SELECT id FROM sources WHERE type='ai_tools' AND locator=?",(str(source.parent),)).fetchone()[0]
+        cid=conn.execute("SELECT id FROM sources WHERE type='ai_tools' AND locator=?",(inst.locator,)).fetchone()[0]
+        lineage=ManagedLineage(work/"epoch",create=True);backup=prepare(lineage)
+        scope=prepared_scope(backup.database,lineage)
+    with scope:
+        if staged:
+            init_db(db);conn=get_conn()
+            enroll_observer(Recorder(lineage),home,mid,cid,SCHEMA,"chosen")
+            stage_seconds=time.monotonic()-stage_start
+        append(source,count,partitions)
+        capture_start=time.monotonic()
+        result=importer.import_source("ai_tools",since=datetime(2000,1,1,tzinfo=timezone.utc),until=datetime(2100,1,1,tzinfo=timezone.utc))
+        assert result.status=="done" and result.events==2+min(64,partitions),result
+        flush_named_entity_backfill()
+        capture_seconds=time.monotonic()-capture_start
+        token=create_grant("scale-reader",buckets=["Work"],sources=["ai_tools"])
+        denied_ids={item for e,v in conn.execute("SELECT e.id,v.id FROM raw_events e JOIN evidence v ON v.event_id=e.id WHERE e.bucket='Private'")
+                    for item in (f"evt_{e}",f"evd_{v}")}
+        assert len(denied_ids)==2
+        expected=expected_ids(conn)
+        calls=asyncio.run(wire(token,count,denied_ids,expected,lineage))
+        final=signature(conn)
+        assert final["counts"]["material"]==count+2+min(64,partitions)
+        assert final["counts"]["material"]==final["counts"]["evidence"]
+        assert final["counts"]["fts_delta"]==2+min(64,partitions)
+        assert conn.execute("PRAGMA quick_check").fetchone()[0]=="ok"
+        schema=conn.execute("SELECT MAX(version) FROM _schema_version").fetchone()[0]
+        assert schema==(46 if staged else 45)
+        if staged:assert conn.execute("SELECT count(*) FROM recorded_binding").fetchone()[0]==2
+        report={"before":before,"after":final,"capture_seconds":capture_seconds,"stage_seconds":stage_seconds,
+                "schema":schema,**calls,**sizes(db,source),**usage()}
+        close()
+        return report
+
+def pilot(work,count):
+    home,source,db=paths(work)
+    setup_env(work)
+    # Huge unrelated valid JSON in same native source; selected acquisition
+    # must not touch/parse it. Native PK/partition indexes remain present.
+    with sqlite3.connect(source) as conn:
+        conn.execute("UPDATE part SET data=? WHERE id='seed-00000002-part'",
+                     (json.dumps({"type":"text","text":"x"*1_000_000}),))
+    exe=Path(sys.executable).parent/"penpal-event-preview"
+    prefix=[str(exe),"--profile",str(home)]
+    options=["--source",f"opencode#0@{source}","--schema",SCHEMA,"--partition","chosen","--client","scale-reader"]
+    latency=[]
+    registered=[]
+    def cli(*args,expected=0):
+        start=time.monotonic()
+        result=subprocess.run([*prefix,*args],capture_output=True,text=True,timeout=5)
+        latency.append({"tool":args[0],"seconds":time.monotonic()-start,"status":result.returncode})
+        assert result.returncode==expected,(args[0],result.returncode)
+        return json.loads(result.stdout) if result.stdout else None
+    from penpal.utils.paths import read_only_data_dir_resolution
+    with read_only_data_dir_resolution():
+        from penpal.sources.recorded_relation_recorder import _schema
+        from penpal.sources.recorded_selected import _projection
+        projection,_=_projection(_schema(SCHEMA))
+    with sqlite3.connect(source.as_uri()+"?mode=ro",uri=True) as conn:
+        plan_details=[r[3] for r in conn.execute("EXPLAIN QUERY PLAN "+projection["query"],("chosen",257))]
+    assert not any("SCAN " in p for p in plan_details)
+    assert all(any("SEARCH "+s in p for p in plan_details) for s in projection["searches"])
+    source_stamp=source.stat()
+    plan=cli("inspect",*options)
+    assert (source.stat().st_size,source.stat().st_mtime_ns,source.stat().st_ctime_ns)==(source_stamp.st_size,source_stamp.st_mtime_ns,source_stamp.st_ctime_ns)
+    assert plan["selected_material"]==2 and not db.parent.exists()
+    assert cli("enable",*options,"--confirm",plan["confirm"])["baseline_anchors"]==2
+    with sqlite3.connect(source) as conn:
+        source_message(conn,"chosen","new-request",T+count+1,"user","scalenew request checkpoint")
+        source_message(conn,"chosen","new-reply",T+count+2,"assistant","scalenew response checksum","new-request")
+    assert cli("capture")["new"]==2
+    assert cli("capture")["status"]=="unchanged"
+    grant=cli("grant","--confirm","scale-reader")
+    token=grant["token"]
+    with sqlite3.connect(db) as conn:
+        expected=expected_ids(conn)
+
+    async def serve():
+        from mcp import ClientSession,StdioServerParameters
+        from mcp.client.stdio import stdio_client
+        params=StdioServerParameters(command=prefix[0],args=[*prefix[1:],"serve"],
+              env={**os.environ,"PENPAL_TOKEN":token,"PENPAL_CLIENT":"scale-reader"})
+        async with stdio_client(params) as (a,b):
+            async with ClientSession(a,b) as client:
+                await client.initialize()
+                start=time.monotonic();search=await asyncio.wait_for(client.call_tool("search_context",{"keywords":["checkpoint"]}),timeout=5)
+                latency.append({"tool":"search_context","seconds":time.monotonic()-start,"status":search.structuredContent["status"]})
+                anchor=search.structuredContent["results"][0]["evidence_id"]
+                assert anchor==expected["chosen:new-request-part"]
+                start=time.monotonic();preview=await asyncio.wait_for(client.call_tool("get_event_evidence_preview",{"evidence_id":anchor}),timeout=5)
+                latency.append({"tool":"get_event_evidence_preview","seconds":time.monotonic()-start,"status":preview.structuredContent["status"]})
+                assert preview.structuredContent["proof_state"]=="recorded_source_declaration"
+                assert [(r["evidence_id"],r["relation"],r["excerpt"]) for r in preview.structuredContent["context_candidates"]]==[(expected["chosen:new-reply-part"],"declared_child_owner","scalenew response checksum")]
+                from penpal.foundation.mcp_census import sample_registered_mcp
+                census=sample_registered_mcp(home/".penpal")
+                assert census["registered_identity_count"]==1
+                if sys.platform=="darwin":assert census["registered_footprint_complete"]
+                registered.append(census)
+                return len(search.content[0].text.encode())+len(preview.content[0].text.encode())
+    text_bytes=asyncio.run(serve())
+    with sqlite3.connect(db) as conn:
+        before=signature(conn)
+        assert before["counts"]["material"]==4 and before["counts"]["fts_delta"]==2
+    with sqlite3.connect(source) as conn:
+        for i in range(130):
+            source_message(conn,"chosen",f"over-{i}",T+count+10+i,"user",f"overbound invented {i}")
+    cli("capture",expected=1)
+    with sqlite3.connect(db) as conn:
+        after=signature(conn)
+        assert before==after
+        assert conn.execute("PRAGMA quick_check").fetchone()[0]=="ok"
+    # Refusal leaves prior visible captured proof usable; no re-enrollment.
+    text_bytes+=asyncio.run(serve())
+    return {"before":before,"after":after,"latency":latency,"text_bytes":text_bytes,
+            "selected_cap_refusal":True,"schema":46,"selected_query_plan":plan_details,
+            "registered_mcp_samples":registered,**sizes(db,source),**usage()}
+
+def worker(args):
+    work=args.work
+    real=Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    root=work.parent
+    if (work!=work.resolve() or root!=root.resolve() or work.name!="work"
+            or not root.name.startswith("penpal-native-") or root.is_relative_to(real)
+            or root.stat().st_uid!=os.getuid() or root.stat().st_mode & 0o077
+            or work.stat().st_uid!=os.getuid()):
+        raise RuntimeError("private synthetic fixture workspace required")
+    import penpal
+    assert "site-packages" in penpal.__file__,penpal.__file__
+    begin=time.monotonic()
+    if args.arm=="seed":
+        result=seed(args.work,args.records,args.partitions)
+    elif args.arm=="D":
+        result=pilot(args.work,args.records)
+    else:
+        result=ordinary(args.work,args.records,args.partitions,args.arm=="C")
+    result.update(arm=args.arm,worker_seconds=time.monotonic()-begin)
+    write(args.report,result)
+
+def workspace_bytes(root):
+    total=0
+    for p in root.rglob("*"):
+        try:
+            if p.is_file() and not p.is_symlink():
+                total+=p.stat().st_size
+        except FileNotFoundError:
+            # File was removed during a transient WAL/sidecar sample.
+            continue
+    return total
+
+def group_pids(pgid):
+    output=subprocess.check_output(["ps","-A","-o","pid=,pgid="],text=True)
+    return [int(p) for p,g in (line.split() for line in output.splitlines() if len(line.split())==2) if int(g)==pgid]
+
+def sample_group(pgid):
+    from penpal.foundation.mcp_census import native_sample,boot_token
+    boot=boot_token()
+    pids=group_pids(pgid)
+    samples=[]
+    for pid in pids:
+        before=native_sample(pid)
+        s=native_sample(pid)
+        after=native_sample(pid)
+        stable=all(v.state=="ok" and v.birth and v.birth==s.birth for v in (before,s,after))
+        samples.append({"pid":pid,"birth":s.birth if stable else None,"state":s.state if stable else "changed_or_unknown",
+                        "rss":s.rss if stable else None,"physical":s.footprint if stable else None})
+    # Scope is owned product process group only (no unrelated account).
+    complete=bool(boot and samples and set(group_pids(pgid))==set(pids) and all(r["state"]=="ok" and r["birth"] and r["rss"] for r in samples))
+    physical_complete=complete and all(r["physical"] for r in samples)
+    return {"boot":boot,"processes":samples,"rss_complete":complete,"physical_complete":bool(physical_complete),
+            "rss_total":sum(r["rss"] for r in samples) if complete else None,
+            "physical_total":sum(r["physical"] for r in samples) if physical_complete else None}
+
+def execute(python,arm,work,workspace,out,records,partitions,timeout,require_native):
+    env={k:v for k,v in os.environ.items() if k!="PYTHONPATH"}
+    log=out.with_suffix(".log");samplefile=out.with_suffix(".samples.jsonl")
+    start=time.monotonic();peak_rss=None;peak_physical=None;complete=0;physical=0;scheduled=0
+    maximum_disk=0;sustained=0;reason=None;residual=[]
+    with log.open("w") as stream,samplefile.open("w") as samples:
+        p=subprocess.Popen([str(python),str(Path(__file__).resolve()),"--worker",arm,
+                            "--work",str(work),"--report",str(out),"--records",str(records),
+                            "--partitions",str(partitions)],cwd=workspace,env=env,
+                           stdout=stream,stderr=subprocess.STDOUT,start_new_session=True)
+        try:
+            while p.poll() is None:
+                try:sample=sample_group(p.pid)
+                except (OSError,ValueError,subprocess.SubprocessError):
+                    sample={"boot":None,"processes":[],"rss_complete":False,"physical_complete":False,
+                            "rss_total":None,"physical_total":None,"reason":"group_sample_unavailable"}
+                scheduled+=1
+                sample["elapsed"]=time.monotonic()-start
+                maximum_disk=max(maximum_disk,workspace_bytes(workspace))
+                sample["workspace_bytes"]=maximum_disk
+                samples.write(json.dumps(sample)+"\n");samples.flush()
+                if sample["rss_complete"]:
+                    complete+=1
+                    peak_rss=max(peak_rss or 0,sample["rss_total"])
+                if sample["physical_complete"]:
+                    physical+=1
+                    peak_physical=max(peak_physical or 0,sample["physical_total"])
+                sustained=sustained+1 if sample["physical_total"] is not None and sample["physical_total"]>1536*MIB else 0
+                if (log.stat().st_size+samplefile.stat().st_size>16*MIB
+                        or any(r["rss"] is not None and r["rss"]>1024*MIB for r in sample["processes"])
+                        or sustained>=2 or (sample["physical_total"] or 0)>2048*MIB
+                        or maximum_disk>2048*MIB or time.monotonic()-start>timeout):
+                    reason="resource_redline";break
+                time.sleep(.25)
+        finally:
+            if p.poll() is None:
+                os.killpg(p.pid,signal.SIGTERM)
+                try:p.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    os.killpg(p.pid,signal.SIGKILL);p.wait()
+            residual=group_pids(p.pid)
+            if residual:
+                reason="residual_product_child"
+                try:os.killpg(p.pid,signal.SIGTERM)
+                except ProcessLookupError:pass
+                time.sleep(.25)
+                if group_pids(p.pid):
+                    try:os.killpg(p.pid,signal.SIGKILL)
+                    except ProcessLookupError:pass
+    maximum_disk=max(maximum_disk,workspace_bytes(workspace))
+    monitor={"scheduled":scheduled,"rss_complete":complete,"physical_complete":physical,"peak_group_rss":peak_rss,
+             "peak_group_physical":peak_physical,"peak_workspace_bytes":maximum_disk,
+             "wall_seconds":time.monotonic()-start,"exit":p.returncode,"residual_after_worker":residual,
+             "residual_after_cleanup":group_pids(p.pid)}
+    if reason or p.returncode!=0 or not out.exists():
+        write(out.with_suffix(".failed.json"),{**monitor,"reason":reason or "worker_failed"})
+        print_log_tail(log);raise RuntimeError(f"{arm} measured run failed")
+    report=json.loads(out.read_text());report["monitor"]=monitor
+    write(out,report)
+    if (report["maxrss_bytes"]>1024*MIB or not complete or maximum_disk>2048*MIB
+            or (peak_physical is not None and peak_physical>1536*MIB)
+            or (require_native and (physical!=scheduled or complete!=scheduled))):
+        raise RuntimeError(f"{arm} resource coverage or absolute redline")
+    return report
+
+def restore(seed_dir,work,db=True):
+    if work.exists():shutil.rmtree(work)  # only orchestrator-owned fixture root
+    home,source,dest=paths(work)
+    home.mkdir(parents=True,mode=0o700);source.parent.mkdir(parents=True)
+    shutil.copy2(seed_dir/"source.db",source)
+    if db:
+        dest.parent.mkdir(mode=0o700)
+        shutil.copy2(seed_dir/"penpal.db",dest)
+
+def compare(args):
+    if args.require_darwin and (sys.platform!="darwin" or platform.machine()!="arm64"):
+        raise RuntimeError("native arm64 runner required")
+    if args.require_darwin and (args.records!=128000 or args.partitions<1024 or args.reps!=5):
+        raise RuntimeError("native acceptance fixture count mismatch")
+    args.out.mkdir()
+    runner={"system":platform.system(),"machine":platform.machine(),"release":platform.release()}
+    if sys.platform=="darwin":
+        for key in ("hw.model","hw.memsize"):
+            runner[key]=subprocess.check_output(["/usr/sbin/sysctl","-n",key],text=True).strip()
+    write(args.out/"runner.json",runner)
+    write(args.out/"limits.json",{"records":args.records,"partitions":args.partitions,"reps":args.reps,
+          "relative":.2,"wall_cpu_noise_seconds":1,"rss_noise_mib":64,"worker_rss_mib":1024,
+          "aggregate_physical_mib":1536,"hard_physical_mib":2048,"workspace_mib":2048,
+          "request_timeout_seconds":5,"preview_p95_seconds":2,"seed_timeout_seconds":args.seed_timeout,
+          "worker_timeout_seconds":args.worker_timeout,"scope":"short synthetic; not 4h"})
+    with isolated_workspace() as workspace:
+        supervisor=workspace/"supervisor";supervisor.mkdir(mode=0o700)
+        os.environ.update(HOME=str(supervisor),PENPAL_ISOLATED="1")
+        work=workspace/"work";work.mkdir()
+        reports={a:[] for a in "ABCD"}
+        seed=execute(args.old,"seed",work,workspace,args.out/"seed.json",args.records,args.partitions,args.seed_timeout,args.require_darwin)
+        seed_dir=workspace/"seed";seed_dir.mkdir()
+        _,source,db=paths(work)
+        shutil.copy2(source,seed_dir/"source.db");shutil.copy2(db,seed_dir/"penpal.db")
+        for rep in range(args.reps):
+            for arm in ("A","B") if rep%2==0 else ("B","A"):
+                restore(seed_dir,work)
+                reports[arm].append(execute(args.old if arm=="A" else args.candidate,arm,work,workspace,
+                    args.out/f"{arm}-{rep}.json",args.records,args.partitions,args.worker_timeout,args.require_darwin))
+        restore(seed_dir,work)
+        reports["C"].append(execute(args.candidate,"C",work,workspace,args.out/"C.json",args.records,args.partitions,args.worker_timeout,args.require_darwin))
+        restore(seed_dir,work,db=False)
+        reports["D"].append(execute(args.candidate,"D",work,workspace,args.out/"D.json",args.records,args.partitions,args.worker_timeout,args.require_darwin))
+    assert not workspace.exists(),"isolated workspace cleanup incomplete"
+    # Compare fixed retained canonical and stable wire projections, explicitly
+    # allowing different observed stat clocks and M6's additional tool.
+    reference=reports["A"][0]
+    assert seed["signature"]["counts"]["material"]==args.records
+    for arm in "ABC":
+        for report in reports[arm]:
+            assert report["before"]["sha"]==seed["signature"]["sha"]
+            report["db_delta_bytes"]=report["db_bytes"]-seed["db_bytes"]
+            assert report["after"]["sha"]==reference["after"]["sha"]
+            assert report["after"]["cursor"]==reference["after"]["cursor"]
+            assert report["wire_signature"]==reference["wire_signature"]
+            if arm!="C":assert report["tools"]==reference["tools"]
+    failures=[]
+    comparison={}
+    for metric,floor in (("worker_seconds",1),("cpu_seconds",1),("maxrss_bytes",64*MIB)):
+        a=statistics.median(r[metric] for r in reports["A"]);b=statistics.median(r[metric] for r in reports["B"])
+        allowed=a+(max(a*.2,floor) if metric=="maxrss_bytes" else a*.2+floor)
+        comparison[metric]={"stock":a,"candidate":b,"allowed":allowed}
+        if b>allowed:failures.append(metric)
+    for arm in "CD":
+        for tool in ("get_event_evidence_preview","inspect"):
+            selected=sorted(x["seconds"] for report in reports[arm] for x in report["latency"]
+                            if x["tool"]==tool)
+            if not selected:continue
+            p95=selected[math.ceil(.95*len(selected))-1]
+            comparison[arm+"_"+tool+"_p95"]={"seconds":p95,"count":len(selected),"method":"nearest_rank"}
+            if p95>2:failures.append(arm+"_"+tool+"_latency")
+    write(args.out/"summary.json",{"scope":"short synthetic native" if args.require_darwin else "Linux rehearsal only",
+          "comparison":comparison,"failures":failures,"seed_records":args.records,"partitions":args.partitions,
+          "paired_reps":args.reps,"selected_profile_records":4,"workspace_cleanup":True,
+          "disk_delta_bytes":{arm:[r.get("db_delta_bytes") for r in group] for arm,group in reports.items()},
+          "status":"failed" if failures else "passed"})
+    if failures:raise RuntimeError("short scale budget exceeded")
+
+def main():
+    parsed=argparse.ArgumentParser()
+    parsed.add_argument("--worker",dest="arm",choices=["seed","A","B","C","D"])
+    parsed.add_argument("--work",type=Path);parsed.add_argument("--report",type=Path)
+    parsed.add_argument("--old",type=Path);parsed.add_argument("--candidate",type=Path);parsed.add_argument("--out",type=Path)
+    parsed.add_argument("--records",type=int,default=128000);parsed.add_argument("--partitions",type=int,default=1024)
+    parsed.add_argument("--reps",type=int,default=5);parsed.add_argument("--require-darwin",action="store_true")
+    parsed.add_argument("--seed-timeout",type=int,default=900);parsed.add_argument("--worker-timeout",type=int,default=120)
+    args=parsed.parse_args()
+    assert 3<=args.records<=128000 and 1<=args.partitions<=1024 and 1<=args.reps<=5
+    assert 1<=args.seed_timeout<=900 and 1<=args.worker_timeout<=120
+    if args.arm:worker(args)
+    else:compare(args)
+
+if __name__=="__main__":
+    main()
