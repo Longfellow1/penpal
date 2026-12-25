@@ -266,7 +266,7 @@ def _write_material(
     if not conn.in_transaction:
         raise RuntimeError("material persistence requires an active caller-owned transaction")
     from penpal.store.recorded_relation_owner import guard_material
-    guard_material(conn, event.source, event.source_locator or event.source, recording_ticket, event.native_partition_ref, event.evidence_locator, event.external_id)
+    guard_material(conn, event.source, event.source_locator or event.source, recording_ticket, event.native_partition_ref, event.evidence_locator, event.external_id,event.ordinary_route_stamp)
     # Candidate scope only. Never commit/rollback the caller's outer transaction.
     conn.execute("SAVEPOINT source_material_candidate")
     try:

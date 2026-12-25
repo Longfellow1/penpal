@@ -73,6 +73,8 @@ def import_source(
     if not source_writes_allowed(name):
         return ImportResult(source=name, status="skipped", reason="switched_off")
     if recorded_cohort is not None:
+        if batch_size!=DEFAULT_BATCH_SIZE or on_batch is not None:
+            return ImportResult(source=name,status=STATE_FAILED,reason="recorded_cohort_incompatible_batch")
         from penpal.store.recorded_relation_owner import RecordingRefused
         try:
             result=plugin.record_cohort(*recorded_cohort)
@@ -81,6 +83,34 @@ def import_source(
         except (AttributeError,OSError,ValueError,RuntimeError,sqlite3.Error):
             return ImportResult(source=name,status=STATE_FAILED,reason="recorded_cohort_incomplete")
         return ImportResult(source=name,status=STATE_DONE,batches=int(result.events>0),events=result.events)
+    # Exact prepared per-instance dispatch before ordinary read/ensure_source.
+    # Cursor-driven ordinary AiToolsSource ignores date windows, as does this
+    # same-source cursor owner. Whole-source atomic route cannot honor custom
+    # batch/on_batch contracts; refuse explicitly rather than silently ignore.
+    from penpal.store.recorded_stage import has_prepared_scope
+    if has_prepared_scope():
+        from penpal.sources.recorded_route import resolve_route
+        from penpal.store.recorded_relation_owner import RecordingRefused
+        try:
+            instances=plugin.discover()
+            routes=[r for instance in instances if (r:=resolve_route(plugin,instance,instances)) is not None]
+            if routes:
+                if len(routes)!=1 or len(instances)!=1 or batch_size!=DEFAULT_BATCH_SIZE or on_batch is not None:
+                    return ImportResult(source=name,status=STATE_FAILED,reason="recorded_cohort_incompatible_batch")
+                result=ImportResult(source=name,status=STATE_RUNNING)
+                _save_progress(result,STATE_RUNNING)
+                try:
+                    captured=routes[0].run(plugin)
+                    result.status=STATE_DONE
+                    result.batches=int(captured.events>0)
+                    result.events=captured.events
+                except (RecordingRefused,RuntimeError,ValueError,OSError,sqlite3.Error):
+                    result.status=STATE_FAILED
+                    result.reason="recorded_cohort_incomplete:owned_route"
+                _save_progress(result,result.status)
+                return result
+        except (RecordingRefused,RuntimeError,ValueError,OSError,sqlite3.Error):
+            return ImportResult(source=name,status=STATE_FAILED,reason="recorded_cohort_incomplete:owned_route")
     state = _probe(plugin)
     if not state.available:
         return ImportResult(source=name, status="skipped", reason=state.reason)

@@ -252,7 +252,7 @@ class Recorder:
             if _policy(conn)!=policy or self.lineage.read()!=epoch or _file_stamp(path)!=stamp:
                 raise RecordingRefused("admission observation changed")
             descriptor=json.dumps([str(path),*stamp[0][:2],schema_id])
-            conn.execute("""INSERT INTO recorded_owner VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1,0,?, ?,'whole','',?)""",
+            conn.execute("""INSERT INTO recorded_owner VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1,0,?, ?,'whole','',?,0)""",
                 (enrollment,"ai_tools",material[2],cursor[2],material_id,cursor_id,material[3],cursor[3],
                  descriptor,pin,partition,policy,epoch,namespace("ai_tools",material[2]),namespace("ai_tools",cursor[2]),digest(["native-evidence-file",str(path)])))
             return enrollment

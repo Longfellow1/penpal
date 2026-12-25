@@ -72,6 +72,17 @@ class NativePartitionRef:
     evidence_locator: str
 
 
+@dataclass(frozen=True)
+class OrdinaryRouteStamp:
+    """Transient actual cursor admission at source read, not source identity."""
+    enrollment: str
+    generation: int
+    cursor_id: int
+    prior_cursor: tuple | None
+    cursor_registration: tuple
+    material_registration: tuple | None
+
+
 @dataclass
 class SemanticEvent:
     time: datetime
@@ -90,6 +101,7 @@ class SemanticEvent:
     kind: str | None = None              # e.g. "message", "commit"
     source_declared_role: str | None = None  # explicit structured role claim; never default
     native_partition_ref: NativePartitionRef | None = field(default=None,repr=False,compare=False)
+    ordinary_route_stamp: OrdinaryRouteStamp | None = field(default=None,repr=False,compare=False)
 
     def __post_init__(self) -> None:
         if self.time.tzinfo is None or self.time.utcoffset() is None:
