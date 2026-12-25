@@ -72,6 +72,7 @@ class CohortCapture:
     receipt: str | None
     events: int
     cursor: dict
+    material_events: tuple = ()
 
 
 def _read_source(path,schema,enrollment):
@@ -215,7 +216,7 @@ class CohortRecorder(Recorder):
             if _cursor_row(conn,cursor_id)!=prior or _file_stamp(path)!=stamp or _policy(conn)!=policy:
                 raise RecordingRefused("baseline authority changed")
             descriptor=json.dumps([str(path),*stamp[0][:2],schema_id])
-            conn.execute("""INSERT INTO recorded_owner VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1,0,?,?, 'pending','',?)""",
+            conn.execute("""INSERT INTO recorded_owner VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1,0,?,?, 'pending','',?,0)""",
                          (enrollment,"ai_tools",m[2],c[2],material_id,cursor_id,m[3],c[3],
                           descriptor,schema[2],"",policy,epoch,namespace("ai_tools",m[2]),namespace("ai_tools",c[2]),digest(["native-evidence-file",str(path)])))
             conn.execute("INSERT INTO recorded_cohort_state VALUES(?,?,?,?)",(enrollment,json.dumps(census),json.dumps(prior),w))
@@ -341,4 +342,4 @@ class CohortRecorder(Recorder):
                              (json.dumps(census),json.dumps(current),candidate["watermark"],enrollment))
                 if _file_stamp(path)!=stamp or self.lineage.read()!=a["epoch"] or _policy(conn)!=a["policy"]:
                     raise RecordingRefused("coverage changed after cursor CAS")
-                return CohortCapture(receipt,len(events),candidate)
+                return CohortCapture(receipt,len(events),candidate,tuple(e for _,e in events))

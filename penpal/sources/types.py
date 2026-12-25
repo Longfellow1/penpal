@@ -18,6 +18,7 @@ from penpal.sources.availability import (
 )
 from penpal.utils.logging import get_logger
 from penpal.store.provenance import declared_role
+from penpal.store.recorded_relation_owner import OrdinaryRouteStamp as OrdinaryRouteStamp
 
 LOGGER = get_logger("sources.types")
 
@@ -90,6 +91,7 @@ class SemanticEvent:
     kind: str | None = None              # e.g. "message", "commit"
     source_declared_role: str | None = None  # explicit structured role claim; never default
     native_partition_ref: NativePartitionRef | None = field(default=None,repr=False,compare=False)
+    ordinary_route_stamp: OrdinaryRouteStamp | None = field(default=None,repr=False,compare=False)
 
     def __post_init__(self) -> None:
         if self.time.tzinfo is None or self.time.utcoffset() is None:

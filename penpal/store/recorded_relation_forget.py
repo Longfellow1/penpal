@@ -58,5 +58,5 @@ def apply_forget(conn,plan):
     for enrollment in plan.enrollments:
         for table in TABLES:
             conn.execute(f"DELETE FROM {table} WHERE enrollment=?",(enrollment,))
-        conn.execute("""UPDATE recorded_owner SET active=0,head=0,material_locator='',cursor_locator='',
+        conn.execute("""UPDATE recorded_owner SET active=0,head=0,route_generation=route_generation+1,material_locator='',cursor_locator='',
           descriptor='',manifest='',partition='',policy='',epoch='' WHERE enrollment=?""",(enrollment,))

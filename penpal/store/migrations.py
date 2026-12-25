@@ -31,7 +31,19 @@ from penpal.store.migration_v45 import migrate_v45
 
 LOGGER = logging.getLogger("penpal.store.migrations")
 
-SCHEMA_VERSION = 45
+# Default runtime/migration target remains v45. Optional reviewed feature
+# versions are only readable in their explicit prepared owner scope.
+DEFAULT_SCHEMA_VERSION = 45
+SCHEMA_VERSION = DEFAULT_SCHEMA_VERSION
+SUPPORTED_SCHEMA_VERSION = 46
+
+
+def _recorded_optional_v46(conn, *, lineage, expected_epoch, backup):
+    from penpal.store.recorded_stage import migrate_recorded_v46
+    migrate_recorded_v46(conn,lineage=lineage,expected_epoch=expected_epoch,backup=backup)
+
+
+OPTIONAL_MIGRATIONS = {46: _recorded_optional_v46}
 
 MIGRATIONS = [
     # v1
@@ -313,8 +325,9 @@ def run_migrations(conn: sqlite3.Connection):
     conn.commit()
     row = conn.execute("SELECT MAX(version) FROM _schema_version").fetchone()
     current = row[0] if row[0] is not None else 0
-    backup = _backup_before_migration(conn, current) if 0 < current < len(MIGRATIONS) else None
-    for i, step in enumerate(MIGRATIONS, start=1):
+    target=min(SCHEMA_VERSION,len(MIGRATIONS))
+    backup = _backup_before_migration(conn, current) if 0 < current < target else None
+    for i, step in enumerate(MIGRATIONS[:target], start=1):
         if i <= current:
             continue
         if callable(step):
@@ -337,6 +350,17 @@ def run_migrations(conn: sqlite3.Connection):
                 prune_backups(db_file, keep=MIGRATION_BACKUPS_KEEP)
         except OSError as exc:
             LOGGER.warning("pruning old migration backups failed: %s", type(exc).__name__)
+
+
+def apply_optional_migration(conn,version,*,lineage,expected_epoch,backup):
+    """Explicit prepared owner scope; never part of default migration traversal."""
+    step=OPTIONAL_MIGRATIONS.get(version)
+    if step is None or version>SUPPORTED_SCHEMA_VERSION or conn.in_transaction:
+        raise RuntimeError("optional migration unavailable")
+    current=conn.execute("SELECT MAX(version) FROM _schema_version").fetchone()[0]
+    if current!=DEFAULT_SCHEMA_VERSION or version<=current:
+        raise RuntimeError("optional migration requires ordinary base schema")
+    _apply_transactional(conn,version,lambda owned:step(owned,lineage=lineage,expected_epoch=expected_epoch,backup=backup))
 
 
 def _apply_transactional(conn: sqlite3.Connection, version: int, step) -> None:

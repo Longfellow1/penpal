@@ -21,8 +21,9 @@ from uuid import uuid4
 
 from penpal.store.recorded_relation_owner import installed, create_candidate_schema, RecordingRefused
 from penpal.store.native_relations import digest
+from penpal.store.migrations import SUPPORTED_SCHEMA_VERSION
 
-STAGED_VERSION=46
+STAGED_VERSION=SUPPORTED_SCHEMA_VERSION
 _STAGE=ContextVar("recorded_stage_scope",default=None)
 
 
@@ -154,7 +155,7 @@ def prepare(lineage: ManagedLineage):
     _isolated()
     from penpal.store.db import database_authority_stamp,get_conn,_migration_lock
     from penpal.store.backups import write_pre_migration_backup
-    from penpal.store.migrations import _apply_transactional
+    from penpal.store.migrations import apply_optional_migration
     stamp=database_authority_stamp()
     with lineage.locked(),_migration_lock(stamp[0]):
         if lineage.read() is None:
@@ -168,15 +169,45 @@ def prepare(lineage: ManagedLineage):
             raise RecordingRefused("backup required")
         artifact=StagedBackup(stamp[0],backup,_hash_file(backup))
         epoch=lineage.read()
-        def migration(owned):
-            create_candidate_schema(owned)
-            owned.execute("INSERT INTO recorded_stage_authority VALUES(1,?,?)",(epoch,_lineage_namespace(lineage)))
-            if lineage.read()!=epoch:
-                raise RecordingRefused("lineage changed during migration")
-        _apply_transactional(conn,STAGED_VERSION,migration)
+        apply_optional_migration(conn,STAGED_VERSION,lineage=lineage,expected_epoch=epoch,backup=artifact)
         if not installed(conn):
             raise RecordingRefused("staged proof unavailable")
         return artifact
+
+
+def migrate_recorded_v46(conn,*,lineage,expected_epoch,backup):
+    """Registered optional body; owner prepare owns transaction and backup."""
+    _isolated()
+    if not expected_epoch or lineage.read()!=expected_epoch or not conn.in_transaction:
+        raise RecordingRefused("optional migration lineage unavailable")
+    db=next((Path(r[2]) for r in conn.execute("PRAGMA database_list") if r[1]=="main" and r[2]),None)
+    if (not isinstance(backup,StagedBackup) or db!=backup.database or backup.path.parent!=db.parent
+            or not _regular(backup.path) or _hash_file(backup.path)!=backup.sha256):
+        raise RecordingRefused("verified optional migration backup required")
+    with closing(sqlite3.connect(backup.path.as_uri()+"?mode=ro",uri=True)) as old:
+        if old.execute("SELECT MAX(version) FROM _schema_version").fetchone()[0]!=45:
+            raise RecordingRefused("optional migration stock backup mismatch")
+    create_candidate_schema(conn)
+    conn.execute("INSERT INTO recorded_stage_authority VALUES(1,?,?)",(expected_epoch,_lineage_namespace(lineage)))
+    if lineage.read()!=expected_epoch:
+        raise RecordingRefused("lineage changed during migration")
+
+
+def has_prepared_scope():
+    return _STAGE.get() is not None
+
+
+def active_route_lineage(conn):
+    """Only an explicit matching prepared owner scope can run the host route."""
+    scope=_STAGE.get()
+    if scope is None:
+        return None
+    if conn.execute("SELECT MAX(version) FROM _schema_version").fetchone()[0]!=STAGED_VERSION:
+        return None
+    if not candidate_connection_allowed(conn,STAGED_VERSION):
+        raise RecordingRefused("prepared owner route unavailable")
+    require_private_connection(conn,scope[1])
+    return scope[1]
 
 
 def restore(lineage: ManagedLineage,backup: StagedBackup):

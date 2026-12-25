@@ -46,7 +46,26 @@ def get_cursor(source_id: int) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def save_cursor(source_id: int, cursor: dict[str, Any]) -> None:
+def read_cursor_admission(source_id:int,*,material_locator=None):
+    """Ordinary source reader captures a consistent route+cursor snapshot."""
+    conn=get_conn()
+    from penpal.store.recorded_relation_owner import installed,ordinary_admission
+    if not installed(conn):
+        return get_cursor(source_id),None
+    if conn.in_transaction:
+        raise RuntimeError("ordinary route requires independent read snapshot")
+    conn.execute("BEGIN")
+    try:
+        prior,stamp=ordinary_admission(conn,source_id,material_locator)
+        value=json.loads(prior[0]) if prior and prior[0] else {}
+        return value if isinstance(value,dict) else {},stamp
+    except json.JSONDecodeError:
+        return {},None
+    finally:
+        conn.rollback()
+
+
+def save_cursor(source_id: int, cursor: dict[str, Any], *, ordinary_stamp=None) -> None:
     now = _now()
     conn = get_conn()
     from penpal.store.recorded_relation_owner import installed, guard_cursor
@@ -57,7 +76,7 @@ def save_cursor(source_id: int, cursor: dict[str, Any]) -> None:
             raise RuntimeError("recorded cursor requires independent writer")
         with conn:
             conn.execute("BEGIN IMMEDIATE")
-            guard_cursor(conn, source_id)
+            guard_cursor(conn, source_id,ordinary_stamp)
             _save_cursor_rows(conn,source_id,cursor,now)
     else:
         _save_cursor_rows(conn,source_id,cursor,now)
@@ -77,7 +96,7 @@ def _save_cursor_rows(conn,source_id,cursor,now):
     )
 
 
-def record_sync_error(source_id: int, message: str) -> None:
+def record_sync_error(source_id: int, message: str, *, ordinary_stamp=None) -> None:
     conn = get_conn()
     from penpal.store.recorded_relation_owner import installed, guard_cursor
     if installed(conn):
@@ -86,7 +105,7 @@ def record_sync_error(source_id: int, message: str) -> None:
             raise RuntimeError("recorded cursor requires independent writer")
         with conn:
             conn.execute("BEGIN IMMEDIATE")
-            guard_cursor(conn,source_id)
+            guard_cursor(conn,source_id,ordinary_stamp)
             _record_sync_error_rows(conn,source_id,message)
     else:
         _record_sync_error_rows(conn,source_id,message)
