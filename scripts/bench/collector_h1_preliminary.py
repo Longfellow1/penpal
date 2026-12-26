@@ -1,4 +1,4 @@
-import os, sys, json, sqlite3, tempfile, hashlib, pathlib, datetime, dataclasses, time
+import os, sys, json, sqlite3, tempfile, hashlib, datetime, dataclasses
 from pathlib import Path
 UTC=datetime.timezone.utc
 NOW=datetime.datetime(2026,12,26,14,0,tzinfo=UTC)
@@ -13,7 +13,6 @@ from penpal.store.repository import set_state,get_state
 from penpal.sources import importer, registry, sink
 from penpal.sources.scheduler import SourcesScheduler
 from penpal.sources.plugins.ai_tools import AiToolsSource
-from penpal.store.sync_repo import get_cursor
 assert "stock-env" in penpal.__file__,penpal.__file__
 mode=sys.argv[1]
 db=HOME/".penpal/penpal.db";db.parent.mkdir(exist_ok=True);init_db(db)
