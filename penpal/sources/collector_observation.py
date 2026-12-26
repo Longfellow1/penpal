@@ -120,12 +120,16 @@ class BoundedObservationOwner(DataSource):
     def discover(self):
         return deepcopy(list(self._instances))
 
+    def _start_checkpoint(self, slot: Slot):
+        owner_id=ensure_source(self.name,slot.locator)
+        return Checkpoint(slot,owner_id,deepcopy(get_cursor(owner_id)))
+
     def read(self, instance: DataSourceInstance, since, until):
         if self.completed or instance not in self._instances or instance.locator in self.checkpoints:
             raise ObservationRefused("instance mismatch or session reuse")
         slot,t,h,root=self._plans[instance.locator]
-        owner_id=ensure_source(self.name,slot.locator)
-        checkpoint=Checkpoint(slot,owner_id,deepcopy(get_cursor(owner_id)))
+        checkpoint=self._start_checkpoint(slot)
+        owner_id=checkpoint.cursor_source_id
         self.checkpoints[slot.locator]=checkpoint
         reader=JsonlObservation(self._env,t,h,root,checkpoint.initial)
         try:
