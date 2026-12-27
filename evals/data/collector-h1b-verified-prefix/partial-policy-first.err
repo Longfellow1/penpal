@@ -1,0 +1,2 @@
+persist semantic event failed source=ai_tools ref=workbuddy:project/session/subagents/sub.jsonl:2: fixture second candidate failure
+sources scheduler scan incomplete plugin=ai_tools reason=verified-fixture events=2 since=2026-12-26T13:50:00+00:00; window kept
