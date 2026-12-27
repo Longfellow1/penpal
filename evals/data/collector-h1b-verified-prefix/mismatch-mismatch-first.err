@@ -1,0 +1,2 @@
+cursor commit failed for ai_tools: durable survivor missing or mismatched
+sources scheduler scan incomplete plugin=ai_tools reason=verified-fixture events=2 since=2026-12-26T13:50:00+00:00; window kept

@@ -1,0 +1,5 @@
+Traceback (most recent call last):
+  File "/workspace/scratch/c8a88dcb4783/receipt-20261227/verified_prefix_worker.py", line 16, in <module>
+    assert "site-packages" in penpal.__file__ or "candidate-installed" in penpal.__file__,penpal.__file__
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: /workspace/scratch/c8a88dcb4783/receipt-20261227/verified-installed/penpal/__init__.py

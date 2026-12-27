@@ -1,0 +1,2 @@
+read stream failed for ai_tools (workbuddy#1@/workspace/scratch/c8a88dcb4783/receipt-20261227/verified-final-unknown/home/.workbuddy/projects): unsupported raw disposition
+sources scheduler scan incomplete plugin=ai_tools reason=verified-fixture events=2 since=2026-12-26T13:50:00+00:00; window kept
