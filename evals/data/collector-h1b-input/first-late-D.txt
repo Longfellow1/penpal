@@ -1,0 +1,8 @@
+cursor commit failed for ai_tools: opened file type or byte cap
+sources scheduler scan incomplete plugin=ai_tools reason=h1-fixture events=4 since=2026-12-26T13:50:00+00:00; window kept
+persist semantic event failed source=ai_tools ref=workbuddy:project/session.jsonl:1: maximum recursion depth exceeded
+persist semantic event failed source=ai_tools ref=workbuddy:project/session.jsonl:2: maximum recursion depth exceeded
+persist semantic event failed source=ai_tools ref=workbuddy:project/session/subagents/sub.jsonl:1: maximum recursion depth exceeded
+persist semantic event failed source=ai_tools ref=workbuddy:project/session/subagents/sub.jsonl:2: maximum recursion depth exceeded
+persist semantic event failed source=ai_tools ref=workbuddy:project/session.jsonl:3: maximum recursion depth exceeded
+sources scheduler scan incomplete plugin=ai_tools reason=h1-fixture events=5 since=2026-12-26T13:50:01+00:00; window kept
