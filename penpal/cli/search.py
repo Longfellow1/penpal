@@ -79,7 +79,8 @@ def save(text, tag, plain):
         app_name=None,
     )
     from penpal.store.repository import insert_search_doc
-    insert_search_doc(doc)
+    if insert_search_doc(doc, event) == 0:
+        raise click.ClickException(T("笔记已变更或删除，未创建搜索索引。", "Note changed or was removed; no search index was created."))
 
     if not plain:
         console.print("[green]Saved.[/green]")

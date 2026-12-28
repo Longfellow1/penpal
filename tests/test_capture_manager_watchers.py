@@ -115,7 +115,7 @@ def test_manager_attaches_current_window_session_id_to_non_window_events(monkeyp
     monkeypatch.setattr(manager._policy, "apply", lambda event: event)
     monkeypatch.setattr(manager._aggregator, "process", lambda event: None)
     monkeypatch.setattr("penpal.capture.manager_events.insert_raw_event", lambda event: captured.append(event) or 1)
-    monkeypatch.setattr("penpal.capture.manager_events.insert_search_doc", lambda _doc: 1)
+    monkeypatch.setattr("penpal.capture.manager_events.insert_search_doc", lambda _doc, _parent=None: 1)
     monkeypatch.setattr("penpal.capture.manager_events.set_state", lambda *_args, **_kwargs: None)
 
     manager._process_event(
@@ -138,7 +138,7 @@ def test_manager_redacts_keyboard_chunk_content_before_persisting(monkeypatch):
     monkeypatch.setattr(manager._policy, "apply", lambda event: event)
     monkeypatch.setattr(manager._aggregator, "process", lambda event: None)
     monkeypatch.setattr("penpal.capture.manager_events.insert_raw_event", lambda event: captured.append(event) or 1)
-    monkeypatch.setattr("penpal.capture.manager_events.insert_search_doc", lambda _doc: 1)
+    monkeypatch.setattr("penpal.capture.manager_events.insert_search_doc", lambda _doc, _parent=None: 1)
     monkeypatch.setattr("penpal.capture.manager_events.set_state", lambda *_args, **_kwargs: None)
 
     manager._process_event(
@@ -161,7 +161,7 @@ def test_manager_keeps_keyboard_chunk_weight_high_for_chat_style_apps(monkeypatc
     monkeypatch.setattr(manager._policy, "apply", lambda event: event)
     monkeypatch.setattr(manager._aggregator, "process", lambda event: None)
     monkeypatch.setattr("penpal.capture.manager_events.insert_raw_event", lambda event: captured.append(event) or 1)
-    monkeypatch.setattr("penpal.capture.manager_events.insert_search_doc", lambda _doc: 1)
+    monkeypatch.setattr("penpal.capture.manager_events.insert_search_doc", lambda _doc, _parent=None: 1)
     monkeypatch.setattr("penpal.capture.manager_events.set_state", lambda *_args, **_kwargs: None)
 
     manager._process_event(
