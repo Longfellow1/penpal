@@ -7,7 +7,9 @@ import sqlite3
 import threading
 import time
 from concurrent.futures import ALL_COMPLETED, Future, ThreadPoolExecutor, wait
+from copy import deepcopy
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
@@ -20,10 +22,12 @@ from penpal.store.context_label import context_label
 from penpal.store.models import RawEvent
 from penpal.store.provenance import ProvenanceObservation, declared_role, encode as encode_provenance
 from penpal.store.repository import get_conn
+from penpal.store.db import database_authority_stamp
 from penpal.store.repository import RawEventDisposition, RawEventWriteResult, insert_raw_event_with_disposition
 from penpal.store.sync_repo import add_evidence_with_disposition, ensure_source
 from penpal.store.buckets import resolve_for_event
 from penpal.utils.text_filters import strip_invisible
+from penpal.utils.paths import DatabasePathConflict
 from penpal.utils.logging import get_logger
 
 LOGGER = get_logger("sources.sink")
@@ -93,13 +97,15 @@ def _comparable_metadata(value):
         return None
 
 
+_MATERIAL_FIELDS = ("source", "source_id", "external_id", "bucket", "event_type", "ts_start", "ts_end",
+                    "app_name", "window_title", "process_name", "content_text", "content_hash", "session_id",
+                    "speaker", "kind", "sensitivity_level", "skipped_reason", "semantic_weight", "user_present")
+
+
 def _exact_material(row, raw):
     if row is None:
         return False
-    fields = ("source", "source_id", "external_id", "bucket", "event_type", "ts_start", "ts_end",
-              "app_name", "window_title", "process_name", "content_text", "content_hash", "session_id",
-              "speaker", "kind", "sensitivity_level", "skipped_reason", "semantic_weight", "user_present")
-    return (all(row[field] == getattr(raw, field) for field in fields)
+    return (all(row[field] == getattr(raw, field) for field in _MATERIAL_FIELDS)
             and _comparable_metadata(row["metadata_json"]) == _comparable_metadata(raw.metadata_json)
             and row["provenance_observation_json"] == encode_provenance(raw.provenance))
 
@@ -318,6 +324,9 @@ def persist_semantic_event(
     # Preserve blocked path without opening database and recheck under writer.
     if not _source_write_permitted(event,raise_when_blocked):
         return 0
+    # Own one input version before canonical persistence. The caller may retain and
+    # mutate its SemanticEvent while deferred metadata work is pending.
+    event = deepcopy(event)
     conn=get_conn()
     if conn.in_transaction:
         raise RuntimeError("persist_semantic_event cannot own an already-active transaction")
@@ -334,10 +343,19 @@ def persist_semantic_event(
         return 0
     row_id=material.raw_write.row_id
     if material.raw_write.disposition is RawEventDisposition.INSERTED:
+        # Keep deferred work bound to the immutable material just committed, not a reusable
+        # SQLite ID or a mutable SemanticEvent owned by the importer.
+        try:
+            parent = _NamedEntityParent(database_authority_stamp(conn), _backfill_digest(material.raw_event))
+        except DatabasePathConflict:
+            LOGGER.warning("named entity backfill skipped: database authority changed")
+            return row_id
+        snapshot = replace(material.event, source=material.raw_event.source,
+                           intent=material.raw_event.content_text or "")
         if async_named_entities:
-            _submit_named_entity_backfill(row_id,material.event)
+            _submit_named_entity_backfill(row_id, snapshot, parent)
         else:
-            _backfill_named_entities(row_id,material.event)
+            _backfill_named_entities(row_id, snapshot, parent)
     return row_id
 
 
@@ -443,8 +461,32 @@ def _entities_payload(
     return entities
 
 
-def _submit_named_entity_backfill(row_id: int, event: SemanticEvent) -> None:
-    future = _ENTITY_BACKFILL_EXECUTOR.submit(_backfill_named_entities, row_id, event)
+@dataclass(frozen=True)
+class _NamedEntityParent:
+    store: tuple[Path, tuple[int, int]]
+    digest: str
+
+
+def _backfill_digest(raw: RawEvent | sqlite3.Row) -> str:
+    """Bind the exact retained parent (including bucket and creation), ignoring only this projection.
+
+    A digest avoids retaining a second copy of the entire raw row in the deferred queue.
+    """
+    fields = (*_MATERIAL_FIELDS, "created_at")
+    if isinstance(raw, RawEvent):
+        values = [getattr(raw, field) for field in fields]
+        metadata = raw.metadata_json
+        provenance = encode_provenance(raw.provenance)
+    else:
+        values = [raw[field] for field in fields]
+        metadata = raw["metadata_json"]
+        provenance = raw["provenance_observation_json"]
+    values.extend((_comparable_metadata(metadata), provenance))
+    return hashlib.sha256(json.dumps(values, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _submit_named_entity_backfill(row_id: int, event: SemanticEvent, parent: _NamedEntityParent) -> None:
+    future = _ENTITY_BACKFILL_EXECUTOR.submit(_backfill_named_entities, row_id, event, parent)
     with _PENDING_LOCK:
         _PENDING_BACKFILL.add(future)
 
@@ -455,44 +497,38 @@ def _submit_named_entity_backfill(row_id: int, event: SemanticEvent) -> None:
     future.add_done_callback(_remove)
 
 
-def _backfill_named_entities(row_id: int, event: SemanticEvent) -> None:
+def _backfill_named_entities(row_id: int, event: SemanticEvent, parent: _NamedEntityParent) -> None:
     named_entities = _dedupe_keep_order(extract_named_entities(event))
     if not named_entities:
         return
 
-    conn = get_conn()
-    row = conn.execute("SELECT metadata_json FROM raw_events WHERE id = ?", (row_id,)).fetchone()
-    if row is None:
-        return
-
-    raw_metadata = row["metadata_json"]
-    payload: dict[str, Any] = {}
-    if isinstance(raw_metadata, str) and raw_metadata.strip():
-        try:
-            parsed = json.loads(raw_metadata)
-        except json.JSONDecodeError:
-            parsed = {}
-        if isinstance(parsed, dict):
-            payload = dict(parsed)
-
-    entities_raw = payload.get("entities")
-    if isinstance(entities_raw, dict):
-        entities = dict(entities_raw)
-    else:
-        entities = {}
-    current_named_entities = entities.get("named_entities")
-    combined = list(named_entities)
-    if isinstance(current_named_entities, list):
-        for value in current_named_entities:
-            if isinstance(value, str):
-                combined.append(value)
-    entities["named_entities"] = _dedupe_keep_order(combined)
-    payload["entities"] = entities
-    conn.execute(
-        "UPDATE raw_events SET metadata_json = ? WHERE id = ?",
-        (json.dumps(payload, ensure_ascii=False), row_id),
-    )
-    conn.commit()
+    try:
+        conn = get_conn()
+        database_authority_stamp(conn, expected=parent.store)
+        if conn.in_transaction:
+            raise RuntimeError("named entity backfill requires an owned transaction")
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            database_authority_stamp(conn, expected=parent.store)
+            row = conn.execute("SELECT * FROM raw_events WHERE id = ?", (row_id,)).fetchone()
+            if row is None or _backfill_digest(row) != parent.digest:
+                return
+            if not source_writes_allowed(row["source"], conn=conn):
+                return
+            payload = json.loads(row["metadata_json"])
+            entities = payload.get("entities")
+            # Never overwrite a projection another writer has already made, including an
+            # explicit empty result. An absent result is not evidence of an empty extraction.
+            if not isinstance(entities, dict) or "named_entities" in entities:
+                return
+            entities["named_entities"] = named_entities
+            conn.execute(
+                "UPDATE raw_events SET metadata_json = ? WHERE id = ?",
+                (json.dumps(payload, ensure_ascii=False), row_id),
+            )
+            database_authority_stamp(conn, expected=parent.store)
+    except DatabasePathConflict:
+        LOGGER.warning("named entity backfill skipped: database authority changed")
 
 
 def _extract_commit_hash(event: SemanticEvent, metadata: dict[str, Any]) -> str | None:

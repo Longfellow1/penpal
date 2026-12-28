@@ -153,7 +153,7 @@ def test_hung_backfill_does_not_block_stop_beyond_timeout(
 
     hang_event = threading.Event()
 
-    def _hung_backfill(row_id: int, event: SemanticEvent) -> None:
+    def _hung_backfill(row_id: int, event: SemanticEvent, parent: Any) -> None:
         hang_event.wait(timeout=5.0)
 
     monkeypatch.setattr("penpal.sources.sink._backfill_named_entities", _hung_backfill)
