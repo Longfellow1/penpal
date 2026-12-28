@@ -142,7 +142,7 @@ def test_wrapper_dispatches_backfill_only_after_commit(monkeypatch, own_db):
     c = get_conn()
     before = counts(c)
     calls = []
-    def submitted(row, redacted):
+    def submitted(row, redacted, parent):
         assert not c.in_transaction
         with closing(observer(own_db)) as other:
             assert counts(other) == tuple(n+1 for n in before)
