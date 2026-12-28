@@ -546,15 +546,44 @@ def get_session_by_id(session_id: str) -> Optional[dict]:
 
 # ── SearchDoc ─────────────────────────────────────────────────────────────────
 
-def insert_search_doc(doc: SearchDoc) -> int:
+def insert_search_doc(doc: SearchDoc, expected_parent: RawEvent | None = None) -> int:
+    """Store a legacy document or a checked raw-event projection.
+
+    Capture/manual callers supply the raw event just persisted. Serialize their parent check
+    with purge so a delayed projection cannot recreate a purged record's searchable text.
+    A missing/changed parent is an intentional no-op (0), not a lost raw event. Legacy callers
+    without a parent retain their existing contract; not a restore-incarnation guarantee.
+    """
     conn = get_conn()
-    cur = conn.execute(
-        """INSERT INTO search_docs (ref_type, ref_id, title, body, tags, app_name, created_at)
-           VALUES (?,?,?,?,?,?,?)""",
-        (doc.ref_type, doc.ref_id, doc.title, doc.body, doc.tags, doc.app_name, doc.created_at),
-    )
-    conn.commit()
-    return cur.lastrowid
+    checked = expected_parent is not None
+    if checked:
+        if conn.in_transaction:
+            raise RuntimeError("Checked search document requires an owned transaction")
+        if doc.ref_type not in ("manual", "clipboard") or doc.ref_type != expected_parent.source:
+            raise ValueError("Search document parent source mismatch")
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        if checked:
+            parent = conn.execute(
+                """SELECT 1 FROM raw_events WHERE id = ? AND source = ? AND event_type = ?
+                   AND ts_start = ? AND content_hash IS ? AND content_text IS ?""",
+                (doc.ref_id, expected_parent.source, expected_parent.event_type,
+                 expected_parent.ts_start, expected_parent.content_hash, expected_parent.content_text),
+            ).fetchone()
+            if parent is None:
+                conn.rollback()
+                return 0
+        cur = conn.execute(
+            """INSERT INTO search_docs (ref_type, ref_id, title, body, tags, app_name, created_at)
+               VALUES (?,?,?,?,?,?,?)""",
+            (doc.ref_type, doc.ref_id, doc.title, doc.body, doc.tags, doc.app_name, doc.created_at),
+        )
+        conn.commit()
+        return cur.lastrowid
+    except BaseException:
+        if checked and conn.in_transaction:
+            conn.rollback()
+        raise
 
 
 def search_docs_fts(query: str, app_name: Optional[str] = None, limit: int = 50) -> list[dict]:

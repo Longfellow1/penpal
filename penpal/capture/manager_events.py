@@ -457,7 +457,7 @@ def _process_event(manager, event: RawEvent):
             tags=tags,
             app_name=result.app_name,
         )
-        _retry_storage_call(manager, insert_search_doc, doc)
+        _retry_storage_call(manager, insert_search_doc, doc, result)
 
     _retry_storage_call(manager, set_state, "last_flush", datetime.now(timezone.utc).isoformat())
     manager._leave_storage_error()
