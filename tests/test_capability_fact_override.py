@@ -20,7 +20,8 @@ def _mock_probe_denied_ax(monkeypatch) -> None:
 
 def _mock_runtime(monkeypatch, components: dict[str, Component], *, emits: dict[str, str] | None = None,
                   state: RuntimeState = RuntimeState.RUNNING) -> None:
-    progress = {f"emit.{name}": Progress(1, stamp) for name, stamp in (emits or {}).items()}
+    progress = {f"persist.{name}" if name == "ax_text" else f"emit.{name}": Progress(1, stamp)
+                for name, stamp in (emits or {}).items()}
     status = RuntimeStatus(state, components=components, progress=progress)
     monkeypatch.setattr("penpal.capabilities.builtin._common.evaluate", lambda: status)
 

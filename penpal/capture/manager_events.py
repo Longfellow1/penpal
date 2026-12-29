@@ -181,11 +181,18 @@ def _drain_queue(manager):
             events.append(manager._queue.get_nowait())
         except queue.Empty:
             break
-    for event in events:
+    from penpal.capture.watchers.ax_text import AXDelivery
+    for item in events:
+        delivery = item if isinstance(item, AXDelivery) else None
+        event = delivery.event if delivery is not None else item
         try:
-            manager._process_event(event)
+            status = manager._process_event(event)
         except Exception as exc:
             _handle_event_failure(manager, event, exc)
+            # AX event IDs are assigned only after the committed receipt below.
+            status = "receipt_unknown" if delivery is not None and event.id is not None else "storage_failed"
+        if delivery is not None:
+            delivery.acknowledge(status or "unknown")
 
 
 def _handle_event_failure(manager, event: RawEvent, exc: Exception) -> None:
@@ -279,18 +286,18 @@ def _process_event(manager, event: RawEvent):
     # Write gate (#28): global pause or a switched-off source writes nothing new.
     if not _retry_storage_call(manager, source_writes_allowed, event.source):
         manager._count_gate_hit(event, "paused_or_disabled")
-        return
+        return "policy_denied"
 
     if manager._storage_write_blocked():
         manager._storage_dropped += 1
         manager._write_runtime_record()  # throttled: one record write per interval, not one per dropped event
-        return
+        return "storage_failed"
     event.speaker = _derive_speaker(event)
 
     manager._note_browser_page(event)
     if manager._is_blacklisted(event):
         logger.debug("Event blacklisted: %s/%s", event.source, event.event_type)
-        return
+        return "policy_denied"
 
     if _should_drop_browser_event(event, manager.config.privacy.url_deny_hosts):
         logger.debug(
@@ -316,7 +323,7 @@ def _process_event(manager, event: RawEvent):
     if verdict is not None:
         manager._count_gate_hit(event, verdict.reason)
         if verdict.action != METADATA_ONLY:
-            return
+            return "policy_denied"
 
     if event.source != "window" and is_system_overlay(
         event.app_name, event.process_name
@@ -336,7 +343,7 @@ def _process_event(manager, event: RawEvent):
     result = manager._policy.apply(event)
     if result is None:
         logger.debug(f"Event denied by policy: {event.source}/{event.event_type}")
-        return
+        return "policy_denied"
 
     # 2. Desensitize content
     text_dropped_reason: str | None = None
@@ -427,7 +434,7 @@ def _process_event(manager, event: RawEvent):
             original, validate=lambda receipt: _current_fusion_receipt(receipt, original))
         fusion = fusion_plan.result
         if not fusion.persist:
-            return
+            return "fusion_duplicate"
         if fusion.event is not None:
             result = fusion.event
     if result.session_id is None and result.event_type not in {
@@ -460,9 +467,9 @@ def _process_event(manager, event: RawEvent):
     except Exception as exc:
         manager._storage_dropped += 1
         manager._enter_storage_error(_storage_error_code(exc))
-        return
+        return "storage_failed"
     receipt = None
-    if fusion_plan is not None:
+    if fusion_plan is not None or result.source == "ax_text":
         try:
             receipt = committed_capture_receipt(result, row_id)
         except Exception as exc:
@@ -471,22 +478,22 @@ def _process_event(manager, event: RawEvent):
             logger.warning("fusion receipt unavailable: %s", type(exc).__name__)
             receipt = None
         if receipt is not None:
-            if used_merge:
+            if used_merge and fusion_plan is not None:
                 manager._fusion.commit(fusion_plan, receipt)
             # Stale merge during write: safe raw committed, do not publish the invalid plan.
         else:
             logger.warning("fusion receipt not confirmed")
             # A row may have committed but cannot be attributed to this
             # capture. No success counter or search-doc parent assertion.
-            return
+            return "receipt_unknown"
     if type(row_id) is not int or row_id <= 0:
         logger.warning("capture returned no row")
-        return
+        return "receipt_unknown"
     manager._leave_storage_error()
     result.id = row_id
     event.id = row_id
     manager._record_runtime_event(result)
-
+    ax_status = "durable" if result.content_text else "metadata_only"
     # 5. Index searchable content
     if result.source in ("clipboard", "manual") and result.content_text:
         tags = None
@@ -509,8 +516,15 @@ def _process_event(manager, event: RawEvent):
         else:
             _retry_storage_call(manager, insert_search_doc, doc)
 
+    if result.source == "ax_text":
+        try:
+            _retry_storage_call(manager, set_state, "last_flush", datetime.now(timezone.utc).isoformat())
+        except Exception as exc:
+            manager._enter_storage_error(_storage_error_code(exc))
+        return ax_status
     _retry_storage_call(manager, set_state, "last_flush", datetime.now(timezone.utc).isoformat())
     manager._leave_storage_error()
+    return None
 
 
 def _current_window_session_id(manager) -> str | None:
