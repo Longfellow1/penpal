@@ -226,7 +226,7 @@ def launchd_label_loaded(label: str) -> bool:
 
 
 def watcher_recently_emitted(status: RuntimeStatus, name: str, now: datetime | None = None) -> bool:
-    progress = status.progress.get(f"emit.{name}")
+    progress = status.progress.get(f"persist.{name}" if name == "ax_text" else f"emit.{name}")
     last_done_at = getattr(progress, "last_done_at", None)
     age = _seconds_since(last_done_at, now or datetime.now(timezone.utc))
     return age is not None and age <= WATCHER_PERMISSION_EVIDENCE_SEC

@@ -141,6 +141,10 @@ class BaseWatcher(abc.ABC):
 
     def emit(self, event: RawEvent):
         """Put event onto shared queue."""
+        self._queue.put(event)
+        self._mark_emit()
+
+    def _mark_emit(self):
         now = time.monotonic()
         self._last_emit_at_mono = now
         self._last_beat_at_mono = now
@@ -149,7 +153,6 @@ class BaseWatcher(abc.ABC):
         self._last_emit_at = timestamp
         self._beat_seq += 1
         self._emit_seq += 1
-        self._queue.put(event)
 
     def beat(self) -> None:
         """Signal thread liveness without emitting an event.

@@ -92,15 +92,8 @@ def test_read_frontmost_ax_text_returns_empty_text_safely_when_unavailable():
         application_services_module=_FakeApplicationServicesMissingText(),
     )
 
-    assert payload == {
-        "text": "",
-        "selected_text": None,
-        "value_text": None,
-        "title_text": None,
-        "app_name": "Notes",
-        "window_title": "window title",
-        "process_name": "com.apple.Notes",
-    }
+    # A generic AX error is not proven empty and must not expose the old payload.
+    assert payload is None
 
 
 class _FakeLoginWindow:

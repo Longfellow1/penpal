@@ -43,7 +43,19 @@ def _watcher_failure_detail(entry: Any | None) -> str | None:
         return "缺少系统权限"
     if entry.state == "storage_error":
         return "采集存储错误"
-    return None
+    # Closed metadata-only codes: never surface arbitrary watcher exception text.
+    ax_unknown = {
+        "ax_read_focus_unknown": "前台应用无法确认",
+        "ax_read_native_error": "辅助功能读取失败",
+        "ax_read_stalled": "辅助功能读取超时",
+        "ax_read_not_attempted": "尚未完成采集检查",
+        "ax_delivery_stalled": "采集交付未确认",
+        "ax_delivery_queue_loss": "采集队列拒绝",
+        "ax_delivery_storage_failed": "采集写入失败",
+        "ax_delivery_receipt_unknown": "采集持久化结果未知",
+        "ax_delivery_unknown": "采集结果未知",
+    }
+    return ax_unknown.get(entry.detail)
 
 
 def _watcher_alerts(
@@ -72,7 +84,7 @@ def _watcher_alerts(
                 )
             )
             continue
-        if tier == "standard":
+        if tier == "standard" or source == "ax_text":
             alerts.append(
                 render_alert(
                     level="warn",

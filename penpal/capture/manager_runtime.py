@@ -95,6 +95,35 @@ def _component_snapshot(manager) -> dict[str, Component]:
                 if health.get("heartbeat_gave_up")
                 else "crash_retries_exhausted"
             )
+        if name == "ax_text" and "ax_read_status" in health:
+            for prefix, kind in (("persist.ax_text", "body"), ("persist_title.ax_text", "title")):
+                durable_at = health.get(kind + "_durable_at")
+                if isinstance(durable_at, str):
+                    manager._runtime_progress[prefix] = Progress(
+                        int(health.get(kind + "_durable_seq") or 0), durable_at)
+                else:
+                    manager._runtime_progress.pop(prefix, None)
+            if state == "running":
+                read = health["ax_read_status"]
+                delivery = health.get("ax_delivery_status")
+                age = health.get("ax_pending_age")
+                read_age = health.get("ax_read_age")
+                if read_age is not None and read_age > 30:
+                    state, detail = "idle", "ax_read_stalled"
+                elif age is not None and age > 30:
+                    state, detail = "idle", "ax_delivery_stalled"
+                elif read == "permission_denied":
+                    state, detail = "missing_permission", "ax_permission_denied"
+                elif read in {"focus_unknown", "native_error", "not_attempted"}:
+                    state, detail = "idle", "ax_read_" + read
+                elif delivery in {"queue_loss", "storage_failed", "receipt_unknown", "unknown"}:
+                    state, detail = "idle", "ax_delivery_" + delivery
+                elif read in {"empty", "unsupported", "title_only", "blocked"}:
+                    state, detail = "idle", "ax_read_" + read
+                elif delivery in {"pending", "policy_denied", "metadata_only"}:
+                    state, detail = "idle", "ax_delivery_" + delivery
+                else:
+                    detail = "ax_delivery_" + str(delivery)
         components[name] = Component(state, detail)
     components["storage"] = (
         Component("storage_error", manager._storage_error)
