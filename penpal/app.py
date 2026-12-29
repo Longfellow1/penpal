@@ -267,6 +267,49 @@ def _spawn_self_check_supervisor(interval_sec: float = 60.0, registry: Capabilit
     logger.info(f"self-check supervisor running (interval={interval_sec}s)")
 
 
+# Keep Cocoa's main-thread event sources serviced during the daemon's idle wait.
+# This is not a foreground-app attestation: capture still needs a qualified
+# focus identity and typed native-read outcomes.
+def _build_daemon_idle():
+    if sys.platform != "darwin":
+        return time.sleep
+
+    from AppKit import NSWorkspace
+    from Foundation import NSDate, NSDefaultRunLoopMode, NSRunLoop
+
+    if threading.current_thread() is not threading.main_thread():
+        raise RuntimeError("native daemon run loop requires the main thread")
+    with autorelease_pool():
+        # Initialize the workspace on the main thread before starting workers.
+        NSWorkspace.sharedWorkspace()
+
+    def run_mode(seconds):
+        with autorelease_pool():
+            return NSRunLoop.currentRunLoop().runMode_beforeDate_(
+                NSDefaultRunLoopMode, NSDate.dateWithTimeIntervalSinceNow_(seconds)
+            )
+
+    def idle(seconds):
+        _service_daemon_runloop(seconds, run_mode)
+
+    return idle
+
+
+def _service_daemon_runloop(seconds, run_mode, *, monotonic=time.monotonic, sleep=time.sleep):
+    """Service native callbacks in bounded slices; do not spin on an empty mode."""
+    deadline = monotonic() + max(0.0, seconds)
+    while (remaining := deadline - monotonic()) > 0:
+        interval = min(0.1, remaining)
+        started = monotonic()
+        serviced = run_mode(interval)
+        if not serviced:
+            # A run loop with no input sources may return immediately.
+            # Preserve the daemon scheduler's cadence and avoid CPU spin.
+            rest = interval - (monotonic() - started)
+            if rest > 0:
+                sleep(rest)
+
+
 def run(config: Optional[Config] = None, *, config_path: str | Path | None = None):
     """
     Main daemon execution: starts CaptureManager, blocks until SIGTERM/SIGINT.
@@ -359,6 +402,7 @@ def run(config: Optional[Config] = None, *, config_path: str | Path | None = Non
     signal.signal(signal.SIGINT, _shutdown)
 
     try:
+        daemon_idle = _build_daemon_idle()
         manager.start()
         logger.info("Penpal daemon running")
 
@@ -401,7 +445,7 @@ def run(config: Optional[Config] = None, *, config_path: str | Path | None = Non
                 next_mcp_sample = now_monotonic + MEMORY_SAMPLE_INTERVAL_SEC
             if _check_memory(memory_guard, manager, now_monotonic) is not None:
                 _stop_and_reload(scheduler, manager, lock)
-            time.sleep(1)
+            daemon_idle(1)
     except Exception as e:
         logger.error("Fatal error: %s", type(e).__name__)
         try:
