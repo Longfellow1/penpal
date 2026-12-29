@@ -6,6 +6,7 @@ import json
 import queue
 import time
 from datetime import datetime, timezone
+from dataclasses import replace
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -28,6 +29,8 @@ from penpal.capture.user_presence import is_user_present
 from penpal.foundation.desensitizer import desensitize, desensitize_json_value, truncate
 from penpal.store.models import RawEvent, SearchDoc
 from penpal.store.repository import insert_raw_event, insert_search_doc, set_state
+from penpal.store.capture_receipts import (committed_capture_receipt, capture_receipt_compatible,
+    persist_capture_with_prior, insert_capture_doc_if_current)
 from penpal.utils.logging import get_logger
 
 logger = get_logger("manager")
@@ -264,6 +267,14 @@ def _count_gate_hit(manager, event: RawEvent, reason: str) -> None:
     logger.debug("capture gate: %s (%s)", reason, event.source)  # never log content
 
 
+def _current_fusion_receipt(receipt, event):
+    try:
+        return capture_receipt_compatible(receipt, event)
+    except Exception as exc:
+        logger.warning("fusion receipt revalidation unavailable: %s", type(exc).__name__)
+        return "stale"
+
+
 def _process_event(manager, event: RawEvent):
     # Write gate (#28): global pause or a switched-off source writes nothing new.
     if not _retry_storage_call(manager, source_writes_allowed, event.source):
@@ -329,6 +340,9 @@ def _process_event(manager, event: RawEvent):
 
     # 2. Desensitize content
     text_dropped_reason: str | None = None
+    fusion_plan = None
+    premerge_metadata = None
+    fusion_enabled = False
     if verdict is not None:  # metadata-only: keep app + time, null the content
         text_dropped_reason = verdict.reason
         result.content_text = None
@@ -355,11 +369,7 @@ def _process_event(manager, event: RawEvent):
             result.content_text = truncate(
                 result.content_text, manager.config.clipboard.max_text_length
             )
-            fusion = manager._fusion.fuse(result)
-            if not fusion.persist:
-                return
-            if fusion.event is not None:
-                result = fusion.event
+            fusion_enabled = True
     elif result.content_text:
         result.content_text = _sanitize_content_text(
             result.content_text,
@@ -370,11 +380,7 @@ def _process_event(manager, event: RawEvent):
         result.content_text = truncate(
             result.content_text, manager.config.clipboard.max_text_length
         )
-        fusion = manager._fusion.fuse(result)
-        if not fusion.persist:
-            return
-        if fusion.event is not None:
-            result = fusion.event
+        fusion_enabled = True
 
     if result.window_title:
         result.window_title = desensitize(
@@ -412,6 +418,18 @@ def _process_event(manager, event: RawEvent):
         else manager.config.privacy.redact_tokens,
     )
 
+    if fusion_enabled:
+        # Original post-policy title and metadata are the bucket input. Never
+        # stamp this preview bucket on the incoming row.
+        original = result
+        premerge_metadata = original.metadata_json
+        fusion_plan = manager._fusion.plan(
+            original, validate=lambda receipt: _current_fusion_receipt(receipt, original))
+        fusion = fusion_plan.result
+        if not fusion.persist:
+            return
+        if fusion.event is not None:
+            result = fusion.event
     if result.session_id is None and result.event_type not in {
         "idle_start",
         "idle_end",
@@ -430,10 +448,39 @@ def _process_event(manager, event: RawEvent):
 
     # 5. Persist raw event
     try:
-        row_id = _retry_storage_call(manager, insert_raw_event, result)
+        used_merge = True
+        if fusion_plan is not None and fusion_plan.merge_prior is not None:
+            # Only metadata was inherited by fusion; all other fields already
+            # represent the incoming event. Sanitize original metadata equally.
+            fallback = replace(result, metadata_json=premerge_metadata)
+            row_id, result, used_merge = _retry_storage_call(
+                manager, persist_capture_with_prior, result, fallback, fusion_plan.merge_prior)
+        else:
+            row_id = _retry_storage_call(manager, insert_raw_event, result)
     except Exception as exc:
         manager._storage_dropped += 1
         manager._enter_storage_error(_storage_error_code(exc))
+        return
+    receipt = None
+    if fusion_plan is not None:
+        try:
+            receipt = committed_capture_receipt(result, row_id)
+        except Exception as exc:
+            # Raw may already be durable. Do not claim it was lost, roll it
+            # back, or seed fusion from an ambiguous receipt.
+            logger.warning("fusion receipt unavailable: %s", type(exc).__name__)
+            receipt = None
+        if receipt is not None:
+            if used_merge:
+                manager._fusion.commit(fusion_plan, receipt)
+            # Stale merge during write: safe raw committed, do not publish the invalid plan.
+        else:
+            logger.warning("fusion receipt not confirmed")
+            # A row may have committed but cannot be attributed to this
+            # capture. No success counter or search-doc parent assertion.
+            return
+    if type(row_id) is not int or row_id <= 0:
+        logger.warning("capture returned no row")
         return
     manager._leave_storage_error()
     result.id = row_id
@@ -457,7 +504,10 @@ def _process_event(manager, event: RawEvent):
             tags=tags,
             app_name=result.app_name,
         )
-        _retry_storage_call(manager, insert_search_doc, doc)
+        if receipt is not None:
+            _retry_storage_call(manager, insert_capture_doc_if_current, doc, receipt)
+        else:
+            _retry_storage_call(manager, insert_search_doc, doc)
 
     _retry_storage_call(manager, set_state, "last_flush", datetime.now(timezone.utc).isoformat())
     manager._leave_storage_error()
