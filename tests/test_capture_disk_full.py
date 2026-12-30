@@ -215,7 +215,9 @@ def test_index_failure_does_not_count_saved_raw_event_as_lost(mgr, monkeypatch):
     def broken(*args):
         raise sqlite3.OperationalError("synthetic failure")
 
-    monkeypatch.setattr(event_module, "insert_search_doc", broken)
+    # Capture indexing now validates raw/evidence under the store transaction
+    # before invoking the same repository writer. Fault that actual writer.
+    monkeypatch.setattr("penpal.store.repository.insert_search_doc", broken)
     mgr._queue.put(_event(1))
     mgr._drain_queue()
     assert _row_count() == 1
