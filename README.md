@@ -15,6 +15,8 @@ Penpal MCP 是面向 macOS AI Agent 的本地优先记忆层，也是 stdio MCP 
 [![Tests](https://img.shields.io/badge/tests-1443%20collected-blue.svg)](tests/)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![Glama MCP score](https://glama.ai/mcp/servers/Longfellow1/penpal/badges/score.svg)](https://glama.ai/mcp/servers/Longfellow1/penpal)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-longfellow1-penpal-5dd678ca/badge.svg)](https://www.tensorblock.co/mcp/servers/github-longfellow1-penpal-5dd678ca)
+
 
 ---
 
