@@ -16,6 +16,7 @@ Penpal MCP is a local-first memory layer and stdio MCP server for AI agents on m
 [![macOS](https://img.shields.io/badge/macOS-12+-lightgrey.svg)](https://www.apple.com/macos/)
 [![Tests](https://img.shields.io/badge/tests-1443%20collected-blue.svg)](https://github.com/Longfellow1/penpal/tree/main/tests/)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](https://github.com/Longfellow1/penpal/blob/main/LICENSE)
+[![Glama MCP score](https://glama.ai/mcp/servers/Longfellow1/penpal/badges/score.svg)](https://glama.ai/mcp/servers/Longfellow1/penpal)
 
 ---
 
