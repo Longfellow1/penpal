@@ -81,6 +81,9 @@ Changelog = "https://github.com/Longfellow1/penpal/blob/main/CHANGELOG.md"
 
 [project.scripts]
 penpal = "penpal.cli:main"
+# Owner-only, read-only diagnostic; deliberately avoids normal initialization.
+penpal-verify-evidence = "penpal.verify_evidence_cli:main"
+penpal-event-preview = "penpal.recorded_pilot_cli:main"
 # MCP clients start PyPI servers by package name (`uvx penpal-mcp`); same as `penpal mcp serve`.
 penpal-mcp = "penpal.cli:mcp_serve_main"
 

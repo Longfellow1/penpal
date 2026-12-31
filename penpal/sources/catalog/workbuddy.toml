@@ -15,6 +15,7 @@ glob = "~/.workbuddy/projects/*/*.jsonl"
 fields = { message_id = "id", conversation_id = "sessionId", role = "role", content = "content", created_at = "timestamp", workspace = "cwd" }
 timestamp = "unix_ms"
 cursor = "file_offset"
+retained_line_read = true
 keep_roles = ["user", "assistant"]
 min_parse_rate = 0.9
 
@@ -24,6 +25,7 @@ glob = "~/.workbuddy/projects/*/*/subagents/*.jsonl"
 fields = { message_id = "id", conversation_id = "sessionId", role = "role", content = "content", created_at = "timestamp", workspace = "cwd" }
 timestamp = "unix_ms"
 cursor = "file_offset"
+retained_line_read = true
 keep_roles = ["user", "assistant"]
 min_parse_rate = 0.9
 

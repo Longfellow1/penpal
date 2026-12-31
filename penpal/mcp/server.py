@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from typing import Annotated, Any, Callable, Optional
 
 from mcp.server.fastmcp import FastMCP
@@ -145,10 +146,33 @@ def build_server(
     experimental_judgment_assets: bool = False,
     experimental_trace_rollup: bool = False,
     projection_generations: dict | None = None,
+    recorded_lineage=None,
+    recorded_gate=None,
+    lifecycle_preview_lineage=None,
 ) -> FastMCP:
     """Token and client id are read at call time and checked against the DB on every call, so a
     revoked / rotated token takes effect immediately. The client id comes from env PENPAL_CLIENT
     in the Host config; over stdio it is self-declared, not proven (see penpal.mcp.auth)."""
+    if lifecycle_preview_lineage is not None:
+        from penpal.sources.recorded_lifecycle_access import _home,_lineage
+        from penpal.store.db import get_conn,database_authority_stamp
+        from penpal.store.recorded_stage import ManagedLineage,has_prepared_scope
+        from penpal.store.recorded_lifecycle import _actual_profile
+        from penpal.store.recorded_relation_owner import RecordingRefused
+        if (not experimental_event_preview or recorded_lineage is not None or recorded_gate is not None
+                or os.environ.get("PENPAL_DEV")=="1" or has_prepared_scope() or type(lifecycle_preview_lineage) is not ManagedLineage):
+            raise RecordingRefused("isolated lifecycle preview unavailable")
+        _lineage(lifecycle_preview_lineage.path)
+        if not database_authority_stamp()[0].is_relative_to(_home()) or not _actual_profile(get_conn()):
+            raise RecordingRefused("isolated lifecycle preview unavailable")
+    if recorded_gate is not None and recorded_lineage is None:
+        raise ValueError("recorded gate requires prepared lineage")
+    if recorded_lineage is not None:
+        from penpal.store.db import get_conn
+        from penpal.store.recorded_stage import active_route_lineage,has_prepared_scope
+        from penpal.store.recorded_relation_owner import RecordingRefused
+        if not experimental_event_preview or not has_prepared_scope() or active_route_lineage(get_conn()) is not recorded_lineage:
+            raise RecordingRefused("recorded preview requires explicit prepared stage")
     server = FastMCP("penpal", instructions=INSTRUCTIONS)
     # FastMCP has no version argument; without this, serverInfo.version is the MCP SDK's.
     server._mcp_server.version = __version__
@@ -213,14 +237,27 @@ def build_server(
             "identity or outcomes. Missing context remains unknown; use get_evidence or get_timeline "
             "for original evidence or continuation. Read-only; no original-file probing. An explicit "
             "scoped context index is required for context expansion; without it returns anchor only."
+            if recorded_lineage is None and lifecycle_preview_lineage is None else
+            ("Private staged recorded source declaration navigator. " if recorded_lineage is not None
+             else "Isolated lifecycle recorded source declaration navigator. ") +
+            "Supply authorized captured evidence "
+            "handle. Shows only bounded exact captured relation witnesses and visible excerpts, not event "
+            "membership, author identity, outcomes or current source state. Missing proof is unknown. "
+            "No original file read; no source expansion."
         ))
         def get_event_evidence_preview(
             evidence_id: Annotated[Any, Field(json_schema_extra={"type": "string", "description": "Authorized evd_ identifier."})],
             context_turns: Annotated[Any, Field(json_schema_extra={"type": "integer", "minimum": 0, "maximum": 4})] = 2,
             max_chars: Annotated[Any, Field(json_schema_extra={"type": "integer", "minimum": 1024, "maximum": 6000})] = 6000,
         ) -> CallToolResult:
-            payload = tools.get_event_evidence_preview(token_provider(), evidence_id, context_turns, max_chars,
-                                                        client=client_provider())
+            kwargs={"client":client_provider()}
+            if lifecycle_preview_lineage is not None:
+                kwargs["lifecycle_preview_lineage"]=lifecycle_preview_lineage
+            if recorded_lineage is not None:
+                kwargs["recorded_lineage"]=recorded_lineage
+                if recorded_gate is not None:
+                    kwargs["recorded_gate"]=recorded_gate
+            payload = tools.get_event_evidence_preview(token_provider(), evidence_id, context_turns, max_chars,**kwargs)
             # Preserve the explicit JSON payload cap and no extra global health context.
             return _result(payload, include_capture_health=False)
 
@@ -420,7 +457,7 @@ def build_server(
 
 def serve_stdio(*, parent_pid: int | None = None, experimental_event_preview: bool = False,
                 experimental_judgment_assets: bool = False, experimental_trace_rollup: bool = False,
-                projection_generations: dict | None = None) -> None:
+                projection_generations: dict | None = None,lifecycle_preview_lineage=None) -> None:
     from penpal.mcp.transport import serve_stdio as run_stdio
 
     opts = {}
@@ -432,5 +469,7 @@ def serve_stdio(*, parent_pid: int | None = None, experimental_event_preview: bo
         opts["experimental_trace_rollup"] = True
     if projection_generations is not None:
         opts["projection_generations"] = projection_generations
+    if lifecycle_preview_lineage is not None:
+        opts["lifecycle_preview_lineage"]=lifecycle_preview_lineage
     server = build_server(**opts)
     run_stdio(server, parent_pid=parent_pid)

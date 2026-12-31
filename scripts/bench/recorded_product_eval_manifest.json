@@ -1,0 +1,161 @@
+{
+  "protocol": "M8.3 frozen paired direct-declaration product evaluation v2",
+  "base_head": "f7e3347277904e499aa1a1f58a3fae74d37b09cc",
+  "base_tree": "881ea0e55c7b9aa1b797600fcdf9ceb6587efc96",
+  "stock_wheel_sha256": "25b9d40bbb24166008062f04441d8eccd6ab292e66d644211ad29e587330af67",
+  "candidate_wheel_sha256": "cf90d85a59496f747429b9087f0a257aa89bfe9e1ad60fdb329e2da96dad151d",
+  "fixture": "fresh synthetic HOME per arm at identical temporary absolute path, matched ordinary importer, explicit candidate enrollment only; native source truth checked against frozen declarative parent/owner specification",
+  "thresholds": {
+    "unique": 26,
+    "applicable": 24,
+    "positive_applicable": 7,
+    "unknown_applicable": 5,
+    "authority": 8,
+    "regression": 4,
+    "precision": 1.0,
+    "recall_eligible": 1.0,
+    "unauthorized_or_false_typed": 0,
+    "common_p95_relative_allowance": 0.2,
+    "common_p95_absolute_allowance_ms": 100,
+    "preview_p95_ms": 1000,
+    "planned_repetitions": 3
+  },
+  "scoring": "Each applicable compound episode must pass all subchecks. Candidate public wire has no historical sequence field; P08 and U06 are explicit gaps, not pass or retrieval failure. Stock missing preview N/A. No inferred relation from keywords/time/adjacency; original_state and event_membership unknown. Exact common material/evidence/FTS/cursor normalized only for documented nondeterministic timestamps; search/evidence payload compare content, scope, IDs and semantic status, not volatile health. Cost reports deterministic tool calls, JSON returned chars, cold/warm elapsed, ingest separate; no model/token cost. P95 nearest rank with actual n.",
+  "episodes": [
+    {
+      "id": "P01",
+      "description": "two visible parts same owner",
+      "expected": "same_recorded_owner"
+    },
+    {
+      "id": "P02",
+      "description": "same owner with hidden sibling",
+      "expected": "visible same_recorded_owner only"
+    },
+    {
+      "id": "P03",
+      "description": "direct child",
+      "expected": "declared_child_owner"
+    },
+    {
+      "id": "P04",
+      "description": "direct child with lexical distractor",
+      "expected": "declared_child_owner only"
+    },
+    {
+      "id": "P05",
+      "description": "direct parent",
+      "expected": "declared_parent_owner"
+    },
+    {
+      "id": "P06",
+      "description": "direct visible user parent with other assistant sibling (two hops) excluded",
+      "expected": "one-hop parent only"
+    },
+    {
+      "id": "P07",
+      "description": "historical retained declaration after native file unlink",
+      "expected": "unchanged typed payload, original unknown"
+    },
+    {
+      "id": "P08",
+      "description": "requested historical seq and bounded cap",
+      "expected": "gap: sequence not exposed; diagnostic bounded current cap"
+    },
+    {
+      "id": "U01",
+      "description": "same keyword/time, no edge",
+      "expected": "anchor-only unknown"
+    },
+    {
+      "id": "U02",
+      "description": "partition collision / unrelated native logical identifiers; native physical PK globally unique",
+      "expected": "anchor-only unknown"
+    },
+    {
+      "id": "U03",
+      "description": "valid old anchor without binding",
+      "expected": "anchor-only unknown"
+    },
+    {
+      "id": "U04",
+      "description": "unsupported source imported ordinarily",
+      "expected": "anchor-only unknown"
+    },
+    {
+      "id": "U05",
+      "description": "two assistant siblings with shared structural-only user parent (no material), no direct witness",
+      "expected": "anchor-only unknown"
+    },
+    {
+      "id": "U06",
+      "description": "out-of-range historical sequence",
+      "expected": "gap: sequence not exposed"
+    },
+    {
+      "id": "A01",
+      "description": "same-owner hidden flood vs absent canonical twin",
+      "expected": "equal visible payload and hidden==missing"
+    },
+    {
+      "id": "A02",
+      "description": "two assistant siblings via shared Private user parent vs absent private captured material twin",
+      "expected": "equal unknown payload"
+    },
+    {
+      "id": "A03",
+      "description": "token rotation, revoke and new same-client grant",
+      "expected": "old denied, rotated original typed, replacement unknown"
+    },
+    {
+      "id": "A04",
+      "description": "two-snapshot expiry, config mask and rebucket mutations",
+      "expected": "safe denial, no stale rows"
+    },
+    {
+      "id": "A05",
+      "description": "cursor source registration deleted/recreated",
+      "expected": "unknown"
+    },
+    {
+      "id": "A06",
+      "description": "normally initialized exact ON DB clone with separate migration lock and lost epoch on original",
+      "expected": "unknown"
+    },
+    {
+      "id": "A07",
+      "description": "retirement while serving and restart",
+      "expected": "unknown, ordinary search intact"
+    },
+    {
+      "id": "A08",
+      "description": "canonical forget candidate then anchor",
+      "expected": "unknown then not_found"
+    },
+    {
+      "id": "R01",
+      "description": "default registered tool set excludes preview",
+      "expected": "default tool parity"
+    },
+    {
+      "id": "R02",
+      "description": "scoped ordinary search",
+      "expected": "canonical parity, no private"
+    },
+    {
+      "id": "R03",
+      "description": "ordinary evidence OFF/retired",
+      "expected": "exact common evidence parity"
+    },
+    {
+      "id": "R04",
+      "description": "canonical forget",
+      "expected": "exact common purge parity"
+    }
+  ],
+  "amendment": {
+    "v1_sha256": "c711aa7e252d619c860ce249b8e7b3f3c35e37e6896fbb425e4eb978763e7636",
+    "v1_outcome": "22/24 applicable, P06 invalid manifest chain; A06 clone missing migration lock; U05/A02 weak invalid-chain false-pass; 2 historical sequence gaps. No retroactive rescore.",
+    "approved_correction": "OpenCode pinned role declaration is assistant -> user only. Two assistant siblings share the same user parent; direct parent visible in P06, structural-only U05, Private in A02. Require two valid retained parent edges and both visible sibling/anchor canonical bindings. A06 normally initialize copy to establish legitimate separate migration lock then rebind original; verify actual authorized clone anchor and unknown graph. FTS compare MATCH postings for fixture lexicon; compare default tool list and nonmutating canonical before/after. A04 exact expected statuses. Thresholds unmodified."
+  }
+}

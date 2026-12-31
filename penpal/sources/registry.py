@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime, timezone
 from typing import Iterable, Iterator
 from urllib.parse import urlsplit
@@ -164,9 +165,27 @@ def read_all(
     cleaning_config = load_cleaning_config()
     deny_hosts = Config.load().privacy.url_deny_hosts
 
+    already_recorded=[]
+    routed_plugins=set();ordinary_plugins=set()
+    from penpal.sources.recorded_route import resolve_route
+    from penpal.store.recorded_relation_owner import RecordingRefused
     for plugin in selected:
         instances = discovered.get(plugin.name, [])
         for instance in instances:
+            if persist_raw_events:
+                try:
+                    route=resolve_route(plugin,instance,instances)
+                    if route is not None:
+                        routed_plugins.add(plugin.name)
+                        result=route.run(plugin)
+                        already_recorded.extend(result.material_events)
+                        continue
+                except (RecordingRefused,RuntimeError,ValueError,OSError,sqlite3.Error):
+                    routed_plugins.add(plugin.name)
+                    persist_failed.add(plugin.name)
+                    LOGGER.warning("recorded cohort route incomplete for %s",plugin.name)
+                    continue
+            ordinary_plugins.add(plugin.name)
             try:
                 stream = plugin.read(instance, since_utc, until_utc)
             except Exception as exc:
@@ -186,9 +205,12 @@ def read_all(
     except Exception as exc:  # pragma: no cover - defensive
         LOGGER.warning("L4 dedup failed: %s", exc)
         deduped = events
-    deduped.sort(key=lambda event: event.time)
-    for event in deduped:
-        if persist_raw_events:
+    # Only ordinary material goes through the normal sink. Coordinator
+    # returned actual accepted events *after* owning commit/cursor barrier.
+    ordered=sorted([(event,False) for event in deduped]+[(event,True) for event in already_recorded],
+                   key=lambda pair:pair[0].time)
+    for event,already_stored in ordered:
+        if persist_raw_events and not already_stored:
             try:
                 persist_semantic_event(event, raise_when_blocked=True)
             except SourceMaterialConflict:
@@ -206,12 +228,22 @@ def read_all(
 
     # Incremental plugins advance their resume cursor only after storage.
     if persist_raw_events:
+        from penpal.store.recorded_relation_owner import RecordingRefused
         for plugin in selected:
+            if plugin.name in routed_plugins and plugin.name not in ordinary_plugins:
+                continue
             commit = getattr(plugin, "commit_cursors", None)
             if commit is None:
                 continue
             try:
                 commit(failed=plugin.name in persist_failed)
+            except RecordingRefused:
+                # Explicitly staged cohort owns the cursor. Ordinary data
+                # may have been stored, but the scan cannot report complete.
+                persist_failed.add(plugin.name)
+                if failures is not None:
+                    failures.add(plugin.name)
+                LOGGER.warning("recorded cohort owns ordinary cursor for %s",plugin.name)
             except Exception as exc:  # pragma: no cover - defensive
                 LOGGER.warning("cursor commit failed for %s: %s", plugin.name, exc)
 

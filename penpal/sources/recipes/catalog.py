@@ -55,6 +55,7 @@ _ALLOWED_HISTORY_KEYS = {
     "declared_role_record_type",
     "native_witness_rules",
     "native_status_rules",
+    "retained_line_read",
 }
 _ALLOWED_FIELDS_KEYS = {
     "message_id",
@@ -226,6 +227,7 @@ class HistoryRecipe:
     declared_role_record_type: str = ""
     native_witness_rules: tuple[NativeWitnessRule, ...] = ()
     native_status_rules: tuple[NativeStatusRule, ...] = ()
+    retained_line_read: bool = False
 
 
 @dataclass(frozen=True)
@@ -468,6 +470,12 @@ def parse_recipe_dict(data: dict[str, Any], origin: str = "<memory>") -> ToolRec
             if not (0.0 <= min_parse_rate <= 1.0):
                 raise ValueError(f"{origin}: history[{idx}].min_parse_rate must be between 0.0 and 1.0")
 
+            retained_line_read = h.get("retained_line_read", False)
+            if type(retained_line_read) is not bool or (
+                    retained_line_read and (fmt != "jsonl" or cursor != "file_offset"
+                                            or ts == "file_mtime")):
+                raise ValueError("retained line read requires JSONL, file offsets and record timestamps")
+
             history_entries.append(
                 HistoryRecipe(
                     format=fmt,
@@ -485,6 +493,7 @@ def parse_recipe_dict(data: dict[str, Any], origin: str = "<memory>") -> ToolRec
                     declared_role_record_type=declared_role_record_type,
                     native_witness_rules=native_witness_rules,
                     native_status_rules=native_status_rules,
+                    retained_line_read=retained_line_read,
                 )
             )
 
@@ -545,7 +554,7 @@ def _role_schema_snapshot(tool: ToolRecipe, history: NativeRecipe) -> tuple:
         history.compression, history.records_path, history.query,
         tuple(sorted(history.fields.items())), tuple(sorted(history.role_map.items())),
         history.timestamp, history.cursor, tuple(history.keep_roles), history.min_parse_rate,
-        history.declared_role_field, history.declared_role_record_type,
+        history.declared_role_field, history.declared_role_record_type, history.retained_line_read,
         tuple((r.kind, r.record_id_path, r.link_path, r.record_type_path, r.record_type,
                r.envelope_type, r.header_type, r.header_id_path) for r in history.native_witness_rules),
         tuple(tuple(getattr(r, k) for k in NativeStatusRule.__dataclass_fields__)

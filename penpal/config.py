@@ -348,9 +348,14 @@ def read_toml(path: Path | str) -> dict:
 
 def read_config(path: Path | str) -> Config:
     """Read and validate a Penpal config file from an explicit path."""
+    return config_from_mapping(read_toml(path))
+
+
+def config_from_mapping(data: dict) -> Config:
+    """Validate one loaded config snapshot without reopening a path."""
     from penpal.utils.paths import resolve_legacy_data_path
 
-    config = Config.model_validate(read_toml(path))
+    config = Config.model_validate(data)
     # A path still under the old ~/.keypulse means the same place under ~/.penpal (as in 0.4).
     for field in ("db_path", "log_path"):
         setattr(config.app, field, resolve_legacy_data_path(getattr(config.app, field)))

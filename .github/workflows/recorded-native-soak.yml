@@ -1,0 +1,127 @@
+name: recorded-native-soak
+# Deliberate same-repository Draft opt-in only; no push or release work.
+on:
+  pull_request:
+    types: [labeled]
+permissions:
+  contents: read
+jobs:
+  native-arm:
+    if: >-
+      github.event.label.name == 'native-recorded-soak' &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: macos-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [B, C]
+    steps:
+      - name: Check out immutable candidate
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build exact package and verify installed bytes
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          test "$(uname -m)" = arm64
+          OUT="$RUNNER_TEMP/recorded-native-soak"
+          mkdir "$OUT"
+          printf 'runner=%s\nhead=%s\ntree=%s\n' "$RUNNER_NAME" "$EXPECTED" "$(git rev-parse HEAD^{tree})" > "$OUT/identity.txt"
+          sw_vers >> "$OUT/identity.txt"
+          uname -m >> "$OUT/identity.txt"
+          sysctl hw.model hw.memsize >> "$OUT/identity.txt"
+          python --version >> "$OUT/identity.txt"
+          python -m pip install build twine
+          python -m build --wheel --sdist --outdir "$OUT/dist"
+          python -m twine check "$OUT"/dist/*
+          shasum -a 256 "$OUT"/dist/* >> "$OUT/identity.txt"
+          mkdir "$OUT/stock"
+          python -m pip download --only-binary=:all: --no-deps --dest "$OUT/stock" penpal-mcp==0.6.0
+          printf '%s  %s\n' '25b9d40bbb24166008062f04441d8eccd6ab292e66d644211ad29e587330af67' "$(find "$OUT/stock" -name '*.whl')" | shasum -a 256 -c
+          python -m venv "$OUT/stock-env"
+          python -m venv "$OUT/candidate"
+          "$OUT/stock-env/bin/python" -m pip install "$OUT"/stock/*.whl pytest
+          "$OUT/stock-env/bin/python" -m pip freeze | grep -viE '^penpal[-_]mcp([[:space:]]+@|==)' > "$OUT/dependencies.txt"
+          "$OUT/candidate/bin/python" -m pip install -r "$OUT/dependencies.txt"
+          "$OUT/candidate/bin/python" -m pip install --force-reinstall --no-deps "$OUT"/dist/*.whl
+          "$OUT/candidate/bin/python" -m pip check
+          "$OUT/candidate/bin/python" -I - "$OUT"/dist/*.whl <<'PY'
+          import pathlib,sys,zipfile,penpal
+          installed=pathlib.Path(penpal.__file__).parent
+          assert 'site-packages' in str(installed)
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              files=[n for n in z.namelist() if n.startswith('penpal/') and not n.endswith('/')]
+              assert files and all((installed/pathlib.Path(n).relative_to('penpal')).read_bytes()==z.read(n)==pathlib.Path(n).read_bytes() for n in files)
+          print('installed byte parity:',len(files))
+          PY
+      - name: Run four-hour fixed-window actual importer and SDK stdio
+        timeout-minutes: 300
+        env:
+          ARM: ${{ matrix.arm }}
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/recorded-native-soak"
+          env -u PYTHONPATH "$OUT/candidate/bin/python" scripts/bench/test_recorded_soak_contract.py
+          env -u PYTHONPATH "$OUT/candidate/bin/python" scripts/bench/recorded_soak_fixture.py \
+            --arm "$ARM" --out "$OUT/evidence"
+      - name: Bound and scrub evidence before artifact upload
+        id: safe
+        if: always()
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/recorded-native-soak"
+          # Fixed synthetic JSON/JSONL only. No DB, source bodies, raw logs or credentials.
+          if [ -d "$OUT/evidence" ]; then
+            python - "$OUT/evidence" <<'PY'
+          import pathlib,re,sys
+          root=pathlib.Path(sys.argv[1])
+          files=[p for p in root.iterdir() if p.suffix in ('.json','.jsonl')]
+          assert sum(p.stat().st_size for p in files) <= 24*1024*1024
+          for p in files:
+              if re.search(rb'kp_[A-Za-z0-9_-]{35,}',p.read_bytes()):
+                  raise RuntimeError('possible credential in evidence')
+          PY
+          fi
+      - name: Upload bounded synthetic evidence
+        if: always() && steps.safe.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-soak-${{ matrix.arm }}-${{ github.event.pull_request.head.sha }}
+          path: |
+            ${{ runner.temp }}/recorded-native-soak/identity.txt
+            ${{ runner.temp }}/recorded-native-soak/dependencies.txt
+            ${{ runner.temp }}/recorded-native-soak/evidence/*.json
+            ${{ runner.temp }}/recorded-native-soak/evidence/*.jsonl
+          retention-days: 14
+          if-no-files-found: warn
+  compare:
+    needs: native-arm
+    if: >-
+      needs.native-arm.result == 'success' &&
+      github.event.label.name == 'native-recorded-soak' &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-soak-*-${{ github.event.pull_request.head.sha }}
+          path: evidence
+      - name: Compare logical canonical signatures and actual outcome
+        run: python3 scripts/bench/recorded_soak_report.py evidence/native-soak-B-* evidence/native-soak-C-*

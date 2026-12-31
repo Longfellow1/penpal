@@ -23,8 +23,7 @@ from penpal.i18n import T
 from penpal.utils.lock import SingleInstanceLock
 from penpal.utils.paths import DatabasePathConflict, get_daemon_lock_path, get_pid_path
 from penpal.utils.logging import setup_logging, get_logger
-from penpal.store.db import DatabaseSchemaTooNewError, init_db, read_schema_version
-from penpal.store.migrations import SCHEMA_VERSION
+from penpal.store.db import DatabaseSchemaTooNewError, init_db, read_schema_version, canonical_supported_schema
 from penpal.runtime.evaluate import current_identity, loaded_identity
 from penpal.sources.scheduler import SourcesScheduler
 from penpal.services.capability_monitor import (
@@ -86,7 +85,7 @@ def _sleep_on_schema_too_new(
             logger.warning("identity check failed during schema_too_new suspension: %s", type(exc).__name__)
 
         rec = read_schema_version(config.db_path_expanded)
-        if rec is not None and rec <= SCHEMA_VERSION:
+        if rec is not None and rec <= canonical_supported_schema(config.db_path_expanded,rec):
             logger.info("database schema became supported (schema=%d); reloading daemon", rec)
             lock.release()
             _reload_in_place()
@@ -219,7 +218,7 @@ def _suspend_for_new_schema(config: Config, config_path: str | Path | None,
                             lock: SingleInstanceLock, recorded_schema: int) -> None:
     logger.error(
         "database schema is newer than this daemon supports; refusing database writes "
-        "(recorded=%s supported=%s)", recorded_schema, SCHEMA_VERSION,
+        "(recorded=%s supported=%s)", recorded_schema, canonical_supported_schema(config.db_path_expanded,recorded_schema),
     )
     from penpal.runtime.evaluate import write_schema_too_new_record
 
@@ -227,7 +226,7 @@ def _suspend_for_new_schema(config: Config, config_path: str | Path | None,
         write_schema_too_new_record(
             config.db_path_expanded,
             recorded_schema=recorded_schema,
-            supported_schema=SCHEMA_VERSION,
+            supported_schema=canonical_supported_schema(config.db_path_expanded,recorded_schema),
             pid=os.getpid(),
         )
         _sleep_on_schema_too_new(config, config_path, lock)
@@ -292,7 +291,7 @@ def run(config: Optional[Config] = None, *, config_path: str | Path | None = Non
 
     try:
         recorded_schema = read_schema_version(config.db_path_expanded)
-        if recorded_schema is not None and recorded_schema > SCHEMA_VERSION:
+        if recorded_schema is not None and recorded_schema > canonical_supported_schema(config.db_path_expanded,recorded_schema):
             _suspend_for_new_schema(config, config_path, lock, recorded_schema)
             return
         init_db(config.db_path_expanded)

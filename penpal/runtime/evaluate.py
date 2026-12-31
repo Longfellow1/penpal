@@ -29,7 +29,7 @@ from penpal.foundation.runtime_record import (
     write_record,
 )
 from penpal.i18n import T
-from penpal.store.db import read_schema_version
+from penpal.store.db import read_schema_version, canonical_supported_schema
 from penpal.utils.paths import DatabasePathConflict
 from penpal.store.migrations import SCHEMA_VERSION
 
@@ -94,12 +94,19 @@ def current_identity(
 ) -> RuntimeIdentity:
     """Resolve the one installed identity shared by the evaluator and runtime consumers."""
     current_config = _identity_config(config, config_path)
+    installed=_installed_fingerprint()
+    recorded=read_schema_version(current_config.db_path_expanded)
+    supported=canonical_supported_schema(current_config.db_path_expanded,recorded)
+    # Loaded code can prove its own compatible profile, not a different
+    # installation whose capability has not been executed.
+    if installed!=_code_fingerprint():
+        supported=SCHEMA_VERSION
     return make_identity(
-        code_fingerprint=_installed_fingerprint(),
+        code_fingerprint=installed,
         package_version=installed_package_version(),
         config_fingerprint=config_fingerprint(Path(config_path) if config_path is not None else None),
-        database_schema_version=read_schema_version(current_config.db_path_expanded),
-        supported_schema_version=SCHEMA_VERSION,
+        database_schema_version=recorded,
+        supported_schema_version=supported,
     )
 
 
@@ -110,12 +117,13 @@ def loaded_identity(
 ) -> RuntimeIdentity:
     """Resolve the identity captured from this process's loaded package at import time."""
     current_config = _identity_config(config, config_path)
+    recorded=read_schema_version(current_config.db_path_expanded)
     return make_identity(
         code_fingerprint=_code_fingerprint(),
         package_version=loaded_package_version(),
         config_fingerprint=config_fingerprint(Path(config_path) if config_path is not None else None),
-        database_schema_version=read_schema_version(current_config.db_path_expanded),
-        supported_schema_version=SCHEMA_VERSION,
+        database_schema_version=recorded,
+        supported_schema_version=canonical_supported_schema(current_config.db_path_expanded,recorded),
     )
 
 

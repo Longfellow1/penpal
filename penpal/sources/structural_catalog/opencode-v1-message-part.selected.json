@@ -1,0 +1,11 @@
+{
+  "schema_id": "opencode-v1-message-part",
+  "manifest_sha256": "2862f9133e6ac5bd28c579b3a6a3d3d03b4d09d3913f9532d776b81ffd658f93",
+  "query_fingerprint": "85ba18260452337cf748df0677253bd15ab9458a17b35e1dd3c5d6fed281cb41",
+  "query": "SELECT p.id AS message_id,m.session_id AS conversation_id,\njson_extract(m.data,'$.role') AS role,json_extract(p.data,'$.text') AS content,\nCOALESCE(json_extract(m.data,'$.time.created'),m.time_created) AS created_at,s.directory AS workspace\nFROM part p INDEXED BY part_session_idx\nCROSS JOIN message m ON m.id=p.message_id AND m.session_id=p.session_id\nCROSS JOIN session s ON s.id=m.session_id\nWHERE p.session_id=? AND json_extract(p.data,'$.type')='text'\nAND json_extract(p.data,'$.synthetic') IS NULL AND json_extract(p.data,'$.ignored') IS NULL\nORDER BY created_at ASC,p.id ASC LIMIT ?",
+  "searches": [
+    "p USING INDEX part_session_idx",
+    "m USING INDEX sqlite_autoindex_message_1",
+    "s USING INDEX sqlite_autoindex_session_1"
+  ]
+}
